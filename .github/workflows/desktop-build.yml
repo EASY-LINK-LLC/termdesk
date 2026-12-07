@@ -65,3 +65,45 @@ jobs:
           path: ${{ matrix.archive }}
           archive: false
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: TermDesk-*.zip
+          merge-multiple: true
+          skip-decompress: true
+          path: installers
+
+      - name: Publish both installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          files=("installers/TermDesk-$version-mac-arm64.zip" "installers/TermDesk-$version-windows-x64.zip")
+          for file in "${files[@]}"; do unzip -tq "$file"; done
+
+          current_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq '.sha')
+          [[ "$current_sha" == "$GITHUB_SHA" ]] || { echo "Tag has moved: $tag"; exit 1; }
+
+          if release=$(gh release view "$tag" --json isDraft,assets); then
+            if [[ $(jq -r '.isDraft' <<< "$release") == false ]]; then
+              for file in "${files[@]}"; do
+                jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name and .state == "uploaded")' <<< "$release"
+              done
+              exit 0
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --title "TermDesk $tag" --generate-notes
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          gh release edit "$tag" --draft=false

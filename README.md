@@ -15,7 +15,7 @@ npm run dev
 
 推送到 `main`、`master` 或推送 `v` 开头的标签，GitHub Actions 会分别构建 macOS ARM64 和 Windows x64。工作流进入默认分支后，也可以在 **Actions → Build TermDesk → Run workflow** 手动触发。
 
-构建成功后，打开该次运行的 **Artifacts**，下载对应平台的 ZIP。
+发布版本时，将 `package.json` 的版本与标签对应（例如 `0.2.0` 对应 `v0.2.0`），然后推送该标签。两个平台都构建成功后，工作流会把两个 ZIP 发布到 [GitHub Releases](https://github.com/EASY-LINK-LLC/termdesk/releases)。分支构建和手动构建的 ZIP 可在该次 Actions 运行的 **Artifacts** 中下载。
 
 - **macOS（Apple Silicon）**：解压 `TermDesk-<版本>-mac-arm64.zip`，将 `TermDesk.app` 拖入「应用程序」。
 - **Windows x64**：解压 `TermDesk-<版本>-windows-x64.zip`，双击其中的 `TermDesk-<版本>-windows-x64-setup.exe`，按安装向导完成安装。
