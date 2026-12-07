@@ -1,0 +1,245 @@
+'use strict'
+// Execute the real Mac main-process certificate flow with fake Electron/helpers.
+// Only the trust store uses the filesystem, under this test's temporary root.
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const { EventEmitter } = require('node:events')
+const fs = require('node:fs')
+const fsp = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
+const { pathToFileURL } = require('node:url')
+const vm = require('node:vm')
+
+const root = join(__dirname, '..')
+const request = { host: '192.0.2.1', port: 3389, username: 'fixture', domain: '', password: '', width: 800, height: 600, network: 'auto' }
+const fingerprint = Array(32).fill('aa').join(':'), changedFingerprint = Array(32).fill('bb').join(':')
+const copy = value => JSON.parse(JSON.stringify(value))
+const settle = async () => { for (let index = 0; index < 3; index++) await new Promise(resolve => setImmediate(resolve)) }
+async function until(predicate, description) {
+  const expires = Date.now() + 3000
+  while (Date.now() < expires) { const value = predicate(); if (value) return value; await new Promise(resolve => setTimeout(resolve, 5)) }
+  throw new Error('Timed out waiting for ' + description)
+}
+async function temporary(t) {
+  const base = await fsp.realpath(await fsp.mkdtemp(join(tmpdir(), 'termdesk-rdp-certificate-flow-')))
+  t.after(() => fsp.rm(base, { recursive: true, force: true }))
+  return base
+}
+function realStore(filename) { return require('../certificate-trust.cjs').createCertificateTrustStore(filename) }
+function trustPath(base) { return join(base, 'app-data', 'TermDesk RDP Prototype', 'known-rdp-certificates-v1.json') }
+async function rawTrust(filename) { try { return await fsp.readFile(filename, 'utf8') } catch (error) { if (error.code === 'ENOENT') return null; throw error } }
+
+async function bridge(t, base, settings = {}) {
+  const handlers = new Map(), events = [], children = [], timers = new Set(), dialogs = [], approvalCalls = [], checkCalls = [], startupErrors = [], paths = new Map([['appData', join(base, 'app-data')]])
+  let window, focused = true, startupExit = null, gate = settings.checkGate
+  class FakeWindow extends EventEmitter {
+    constructor() {
+      super(); window = this
+      this.webContents = new EventEmitter()
+      Object.assign(this.webContents, { mainFrame: { url: pathToFileURL(join(root, '.generated/renderer/index.html')).href }, isDestroyed: () => false, send: (_channel, value) => events.push(copy(value)), setWindowOpenHandler() {}, setIgnoreMenuShortcuts() {} })
+    }
+    isDestroyed() { return false }
+    isMinimized() { return false }
+    isFocused() { return focused }
+    getBounds() { return { x: 0, y: 0, width: 1000, height: 700 } }
+    getContentSize() { return [1000, 700] }
+    getNativeWindowHandle() { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(123n); return bytes }
+    setMenu() {}
+    loadFile() { return Promise.resolve() }
+  }
+  function spawn() {
+    const child = new EventEmitter()
+    child.exitCode = null; child.signalCode = null; child.writes = []
+    child.stdin = new EventEmitter(); child.stdout = new EventEmitter(); child.stderr = new EventEmitter()
+    Object.assign(child.stdin, { destroyed: false, writableLength: 0, write(data, callback) { child.writes.push(JSON.parse(data.toString())); callback?.(); return true }, destroy() { this.destroyed = true }, end() { this.destroyed = true } })
+    child.kill = () => { if (child.exitCode !== null) return true; child.exitCode = 0; child.emit('exit', 0); child.emit('close', 0); return true }
+    children.push(child); return child
+  }
+  const app = new EventEmitter(), screen = new EventEmitter()
+  Object.assign(app, { setName() {}, getPath(name) { assert.ok(paths.has(name), 'unexpected app path request: ' + name); return paths.get(name) }, setPath(name, value) { paths.set(name, value) }, whenReady: () => Promise.resolve(), exit(code) { startupExit = code }, quit() {} })
+  screen.getDisplayMatching = () => ({ scaleFactor: settings.scaleFactor ?? 1 })
+  const electron = {
+    app, BrowserWindow: FakeWindow, ipcMain: { handle: (name, handler) => handlers.set(name, handler), on: (name, handler) => handlers.set(name, handler) }, powerMonitor: new EventEmitter(), screen,
+    clipboard: { readText() { throw new Error('real clipboard must not be read') }, writeText() { throw new Error('real clipboard must not be written') } },
+    dialog: { showMessageBox(_window, options) { return new Promise(resolve => { dialogs.push({ options, resolve }) }) } }
+  }
+  const controllerStub = { activate() {}, cancelPending() {}, disposeSession() {}, observe: async () => {}, dispose: async () => {} }
+  const sandbox = {
+    require(name) {
+      if (name === 'electron') return electron
+      if (name === 'node:child_process') return { spawn }
+      if (name === 'node:fs') return { ...fs, existsSync: filename => filename === join(root, 'native/macos/out/termdesk-freerdp') || fs.existsSync(filename), mkdtempSync: () => fs.mkdtempSync(join(base, 'termdesk-rdp-prototype-')) }
+      if (name.endsWith('.node')) throw new Error('native addons disabled in certificate flow fixture')
+      if (name === './clipboard.cjs') return { createClipboardController: () => controllerStub }
+      if (name === './file-drag.cjs') return { createFileDragController: () => ({ start() {}, cancelSession() {}, dispose() {} }) }
+      if (name === './certificate-trust.cjs') return { createCertificateTrustStore(filename) {
+        assert.equal(filename, trustPath(base))
+        const store = realStore(filename)
+        return { async check(...args) { checkCalls.push(args); const value = await store.check(...args); if (gate) { const paused = gate; gate = null; await paused }; return value }, async approve(...args) { approvalCalls.push(args); return store.approve(...args) } }
+      } }
+      return name.startsWith('./') ? require(join(root, name)) : require(name)
+    },
+    __dirname: root, process: { platform: 'darwin', env: {}, versions: { electron: 'fixture' } }, console: { error: message => startupErrors.push(String(message)) }, Buffer, AbortController,
+    setTimeout(callback) { const timer = { callback, unref() {} }; timers.add(timer); return timer }, clearTimeout(timer) { timers.delete(timer) }
+  }
+  const fixtureRequire=sandbox.require
+  sandbox.require=name=>{
+    if(name!=='./runtime.cjs')return fixtureRequire(name)
+    const runtimeModule={exports:{}}
+    vm.runInNewContext(require('node:fs').readFileSync(join(root,'runtime.cjs'),'utf8'),{...sandbox,module:runtimeModule},{filename:'rdp-shared-runtime-fixture.cjs'})
+    return runtimeModule.exports
+  }
+  vm.runInNewContext(fs.readFileSync(join(root, 'main.cjs'), 'utf8'), sandbox, { filename: 'rdp-certificate-flow-fixture.cjs' })
+  await settle()
+  assert.deepEqual(startupErrors, [])
+  assert.equal(startupExit, null)
+  assert.ok(window)
+  const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame }
+  const call = (name, value) => handlers.get(`rdp-prototype:${name}`)(event, value)
+  async function connect(overrides = {}) { const { id } = await call('connect', { ...request, ...overrides }); const child = children.at(-1); await call('bounds', { id, rect: { x: 10, y: 48, width: 800, height: 600 }, visible: true, focused: true }); return { id, child } }
+  function native(child, value) { const header = Buffer.from(JSON.stringify({ ...value, bytes: 0 })), prefix = Buffer.alloc(4); prefix.writeUInt32BE(header.length); child.stdout.emit('data', Buffer.concat([prefix, header])) }
+  function certificate(connection, value = fingerprint, changed = false) { native(connection.child, { type: 'certificate', fingerprint: value, changed }) }
+  function decision(connection) { return connection.child.writes.find(packet => packet.type === 'certificate-decision') }
+  t.after(async () => { focused = false; for (const dialog of dialogs) dialog.resolve({ response: 0 }); for (const child of children) child.kill(); timers.clear(); await settle() })
+  return { call, connect, certificate, decision, dialogs, events, approvalCalls, checkCalls, paths, window, focus(value) { focused = value; window.emit(value ? 'focus' : 'blur') } }
+}
+
+test('Mac connect and visible bounds follow the display density when moving a window', async t => {
+  const settings = { scaleFactor: 2 }
+  const mock = await bridge(t, await temporary(t), settings)
+  const { child } = await mock.connect()
+  assert.equal(child.writes.find(packet => packet.type === 'connect').scaleFactor, 2)
+  const bounds = () => child.writes.filter(packet => packet.type === 'bounds' && packet.visible).at(-1).rect
+  assert.deepEqual(bounds(), { x: 10, y: 48, width: 800, height: 600, scaleFactor: 2 })
+  settings.scaleFactor = 1
+  mock.window.emit('move')
+  assert.equal(bounds().scaleFactor, 1)
+})
+
+test('first approval persists outside temporary userData and matching reconnects and fresh main instances skip the dialog', async t => {
+  const base = await temporary(t), mock = await bridge(t, base), first = await mock.connect()
+  mock.certificate(first)
+  const dialog = await until(() => mock.dialogs[0], 'initial certificate dialog')
+  assert.equal(dialog.options.buttons[1], '信任并连接')
+  assert.equal(await rawTrust(trustPath(base)), null)
+  dialog.resolve({ response: 1 })
+  await until(() => mock.decision(first)?.accept === true, 'approved helper decision')
+  assert.equal(await realStore(trustPath(base)).check(request.host, request.port, fingerprint), 'trusted')
+  assert.ok(await rawTrust(trustPath(base)))
+  assert.ok(!trustPath(base).startsWith(mock.paths.get('userData')))
+  await mock.call('close', first.id)
+  const second = await mock.connect({ username: 'different-fixture-user' })
+  mock.certificate(second)
+  await until(() => mock.decision(second)?.accept === true, 'trusted reconnect decision')
+  assert.equal(mock.dialogs.length, 1)
+  const reopened = await bridge(t, base), third = await reopened.connect()
+  assert.notEqual(reopened.paths.get('userData'), mock.paths.get('userData'))
+  reopened.certificate(third)
+  await until(() => reopened.decision(third)?.accept === true, 'trusted fresh-instance decision')
+  assert.equal(reopened.dialogs.length, 0)
+})
+
+test('a changed fingerprint requires confirmation and cancellation keeps the previous pin', async t => {
+  const base = await temporary(t), store = realStore(trustPath(base))
+  await store.approve(request.host, request.port, fingerprint)
+  const before = await rawTrust(trustPath(base)), mock = await bridge(t, base), connection = await mock.connect()
+  mock.certificate(connection, changedFingerprint, false)
+  const dialog = await until(() => mock.dialogs[0], 'changed certificate dialog')
+  assert.match(dialog.options.message, /证书发生变化/)
+  assert.equal(dialog.options.buttons[1], '更新信任并连接')
+  dialog.resolve({ response: 0 })
+  await until(() => mock.decision(connection)?.accept === false, 'rejected changed certificate decision')
+  assert.equal(await store.check(request.host, request.port, fingerprint), 'trusted')
+  assert.equal(await store.check(request.host, request.port, changedFingerprint), 'changed')
+  assert.equal(await rawTrust(trustPath(base)), before)
+  assert.equal(mock.approvalCalls.length, 0)
+})
+
+test('a fingerprint trusted at one endpoint does not authorize another host or port', async t => {
+  const base = await temporary(t), store = realStore(trustPath(base))
+  await store.approve(request.host, request.port, fingerprint)
+  const mock = await bridge(t, base)
+  for (const endpoint of [{ host: '192.0.2.2' }, { port: 3390 }]) {
+    const beforeDialogs = mock.dialogs.length, connection = await mock.connect(endpoint)
+    mock.certificate(connection)
+    const dialog = await until(() => mock.dialogs[beforeDialogs], 'isolated endpoint dialog')
+    dialog.resolve({ response: 0 })
+    await until(() => mock.decision(connection)?.accept === false, 'isolated endpoint rejection')
+    assert.equal(await store.check(endpoint.host || request.host, endpoint.port || request.port, fingerprint), 'new')
+    await mock.call('close', connection.id)
+  }
+  assert.equal(mock.dialogs.length, 2)
+})
+
+test('a pending background connection rechecks newly saved trust when selected', async t => {
+  const base = await temporary(t), mock = await bridge(t, base), background = await mock.connect(), foreground = await mock.connect()
+  mock.certificate(background)
+  mock.certificate(foreground)
+  const dialog = await until(() => mock.dialogs[0], 'foreground certificate dialog')
+  assert.equal(mock.dialogs.length, 1)
+  dialog.resolve({ response: 1 })
+  await until(() => mock.decision(foreground)?.accept === true, 'foreground approval')
+  await mock.call('activate', background.id)
+  await until(() => mock.decision(background)?.accept === true, 'background trusted decision')
+  assert.equal(mock.dialogs.length, 1)
+  assert.equal(mock.approvalCalls.length, 1)
+})
+
+for (const action of ['suspend', 'close', 'switch-tab']) test(`a dialog response after ${action} cannot accept or save trust`, async t => {
+  const base = await temporary(t), mock = await bridge(t, base), connection = await mock.connect()
+  let other
+  if (action === 'switch-tab') { other = await mock.connect({ host: '192.0.2.2' }); await mock.call('activate', connection.id) }
+  mock.certificate(connection)
+  const dialog = await until(() => mock.dialogs[0], 'pending certificate dialog')
+  if (action === 'suspend') await mock.call('suspend', { locked: true })
+  else if (action === 'close') await mock.call('close', connection.id)
+  else await mock.call('activate', other.id)
+  assert.equal(dialog.options.signal.aborted, true)
+  dialog.resolve({ response: 1 })
+  if (action === 'suspend') {
+    await settle()
+    assert.equal(connection.child.exitCode, null)
+    assert.equal(mock.decision(connection), undefined)
+    await mock.call('suspend', {locked:false})
+    const resumed=await until(()=>mock.dialogs[1], 'certificate prompt after unlock')
+    resumed.resolve({response:0})
+    await until(()=>mock.decision(connection)?.accept===false,'explicit rejection after unlock')
+  }
+  if (action === 'switch-tab') await until(() => mock.decision(connection)?.accept === false, 'cancelled helper decision')
+  else await settle()
+  assert.equal(connection.child.writes.some(packet => packet.type === 'certificate-decision' && packet.accept), false)
+  assert.equal(mock.approvalCalls.length, 0)
+  assert.equal(await rawTrust(trustPath(base)), null)
+})
+
+test('losing window focus while trust is being read defers the dialog until focus returns', async t => {
+  let resumeCheck
+  const gate = new Promise(resolve => { resumeCheck = resolve })
+  const base = await temporary(t), mock = await bridge(t, base, { checkGate: gate }), connection = await mock.connect()
+  mock.certificate(connection)
+  await until(() => mock.checkCalls.length === 1, 'pending trust read')
+  mock.focus(false)
+  resumeCheck()
+  await settle()
+  assert.equal(mock.dialogs.length, 0)
+  assert.equal(mock.decision(connection), undefined)
+  mock.focus(true)
+  const dialog = await until(() => mock.dialogs[0], 'focused certificate dialog')
+  dialog.resolve({ response: 1 })
+  await until(() => mock.decision(connection)?.accept === true, 'focused approval')
+  assert.equal(mock.approvalCalls.length, 1)
+})
+
+test('a corrupt persistent trust file fails closed without an approval dialog or overwriting evidence', async t => {
+  const base = await temporary(t), filename = trustPath(base)
+  await fsp.mkdir(join(base, 'app-data', 'TermDesk RDP Prototype'), { recursive: true })
+  await fsp.writeFile(filename, '{broken-fixture-json', { mode: 0o600 })
+  const mock = await bridge(t, base), connection = await mock.connect()
+  mock.certificate(connection)
+  await until(() => mock.events.some(event => event.id === connection.id && event.code === 'certificate-trust-unavailable'), 'controlled unavailable trust error')
+  assert.equal(mock.dialogs.length, 0)
+  assert.equal(mock.approvalCalls.length, 0)
+  assert.equal(connection.child.writes.some(packet => packet.type === 'certificate-decision' && packet.accept), false)
+  assert.equal(await rawTrust(filename), '{broken-fixture-json')
+})

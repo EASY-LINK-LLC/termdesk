@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict'
+// Fixture-only DOM checks. Never launch Electron or read the system clipboard.
+import { createServer } from 'vite'
+import vue from '@vitejs/plugin-vue'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { join, resolve } from 'node:path'
+
+const project = fileURLToPath(new URL('../../../', import.meta.url))
+const root = join(project, 'prototypes/rdp/renderer')
+const playwrightLocation = process.env.TERMDESK_PLAYWRIGHT_MODULE || join(project, 'node_modules/playwright/index.mjs')
+const { chromium } = await import(playwrightLocation.startsWith('file:') ? playwrightLocation : pathToFileURL(resolve(playwrightLocation)).href)
+const executablePath = process.env.TERMDESK_CHROMIUM_EXECUTABLE || undefined
+const server = await createServer({ configFile: false, root, base: './', plugins: [vue()], resolve: { alias: { '@renderer': join(project, 'src/renderer'), '@shared': join(project, 'src/shared') } }, server: { host: '127.0.0.1', port: 0 } })
+let browser
+try {
+  await server.listen()
+  browser = await chromium.launch({ headless: true, executablePath })
+  for (const [platform, rendering] of [['darwin', 'frames'], ['win32', 'native']]) for (const width of [800, 1440]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 } })
+    const errors = []; page.on('pageerror', error => errors.push(error.message))
+    await page.addInitScript(({ platform, rendering }) => {
+      const test = window.__rdpCheck = { inputs: [], requests: [], listeners: [], clipboardCalls: [], dropCalls: [], dragCalls: [], releases: [], bounds: [], order: [] }
+      const emit = value => test.listeners.forEach(listener => listener(value)); test.emit = emit
+      window.rdpPrototype = {
+        info: async () => ({ platform, backend: 'fixture', rendering, available: true }),
+        connect: async value => { test.requests.push(value); setTimeout(() => emit({ id: 'fixture-session', type: 'state', state: 'connected' }), 0); return { id: 'fixture-session' } },
+        activate: async () => {}, bounds: async value => { test.bounds.push(value) }, close: async () => {}, command: async () => {}, suspend: async () => {}, onEvent: listener => { test.listeners.push(listener); return () => {} }, present: async () => {},
+        input: async value => { test.inputs.push(value); test.order.push(`input:${value.scanCode}:${value.down}`) }, releaseInput: async id => { test.releases.push(id) },
+        clipboard: async value => { test.clipboardCalls.push(value); test.order.push(`clipboard:${value.action}`); if (value.action === 'copy-intent') { await new Promise((resolve, reject) => { test.completeCopyIntent = fail => fail ? reject(new Error('fixture-copy-intent-failed')) : resolve() }); return }; emit({ id: value.id, type: 'clipboard-status', state: 'busy' }); await new Promise(resolve => { test.completeClipboard = () => { emit({ id: value.id, type: 'clipboard-status', state: 'ready' }); resolve() } }) },
+        dropFiles: async (id, files) => { test.dropCalls.push({ id, files: files.map(file => ({ name: file.name, size: file.size })) }) },
+        startFileDrag: id => { test.dragCalls.push(id) }
+      }
+    }, { platform, rendering })
+    await page.goto(server.resolvedUrls.local[0])
+    await page.locator('#rdp-host').fill('fixture.invalid')
+    await page.locator('#rdp-connect').click()
+    await page.locator('.rdp-tab[data-state="connected"]').waitFor()
+    const viewport = page.locator('.rdp-native-viewport')
+    if (rendering === 'frames') {
+      await viewport.click({ position: { x: 50, y: 50 } })
+      await page.waitForFunction(() => document.activeElement?.classList.contains('rdp-input-host'))
+      await page.keyboard.type('ab')
+      await page.waitForFunction(() => window.__rdpCheck.inputs.filter(input => input.kind === 'text').length === 2)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.filter(input => input.kind === 'text').map(input => input.text)), ['a', 'b'])
+      await page.evaluate(() => { window.__rdpCheck.inputs.length = 0 })
+      await page.locator('.rdp-input-host').evaluate(host => {
+        for (let count = 0; count < 2; count++) {
+          host.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+          host.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertCompositionText', data: '中', isComposing: true }))
+          host.value = '中'; host.dispatchEvent(new InputEvent('input', { bubbles: true, data: '中', isComposing: true }))
+          host.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中文' }))
+          host.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: '中文' }))
+          host.dispatchEvent(new InputEvent('input', { bubbles: true, data: '中文' }))
+        }
+      })
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length === 2)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.kind, input.text])), [['text', '中文'], ['text', '中文']])
+      await page.evaluate(() => { window.__rdpCheck.inputs.length = 0 })
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length === 2)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.scanCode, input.down])), [[1, true], [1, false]])
+      assert.equal(await page.locator('.rdp-input-host').evaluate(host => document.activeElement === host), true)
+      await page.evaluate(() => { window.__rdpCheck.inputs.length = 0 })
+      await page.keyboard.press('Meta+c')
+      await page.waitForFunction(() => window.__rdpCheck.clipboardCalls.at(-1)?.action === 'copy-intent')
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.scanCode, input.down])), [[0x1d, true]])
+      await page.evaluate(() => window.__rdpCheck.completeCopyIntent(false))
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length === 4)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.scanCode, input.down])), [[0x1d, true], [0x2e, true], [0x2e, false], [0x1d, false]])
+      assert.equal(await page.evaluate(() => window.__rdpCheck.clipboardCalls.at(-1).action), 'copy-intent')
+      assert.equal(await page.evaluate(() => window.__rdpCheck.order.indexOf('clipboard:copy-intent') < window.__rdpCheck.order.indexOf('input:46:true')), true)
+      await page.evaluate(() => { window.__rdpCheck.inputs.length = 0; window.__rdpCheck.completeCopyIntent = null })
+      await page.keyboard.press('Meta+x')
+      await page.waitForFunction(() => typeof window.__rdpCheck.completeCopyIntent === 'function')
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.scanCode, input.down])), [[0x1d, true]])
+      await page.evaluate(() => window.__rdpCheck.completeCopyIntent(true))
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length === 4)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.scanCode, input.down])), [[0x1d, true], [0x2d, true], [0x2d, false], [0x1d, false]])
+      await page.evaluate(() => { window.__rdpCheck.inputs.length = 0 })
+      await page.keyboard.press('Meta+v')
+      await page.waitForFunction(() => window.__rdpCheck.clipboardCalls.at(-1)?.action === 'to-remote')
+      assert.equal(await page.locator('.rdp-input-host').evaluate(host => document.activeElement === host), true)
+      await page.keyboard.type('queued')
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.kind, input.scanCode, input.down])), [['key', 0x1d, true]])
+      await page.evaluate(() => window.__rdpCheck.completeClipboard())
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length === 8)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.slice(0, 2).map(input => [input.scanCode, input.down])), [[0x1d, true], [0x1d, false]])
+      assert.equal(await page.evaluate(() => window.__rdpCheck.inputs.filter(input => input.kind === 'text').map(input => input.text).join('')), 'queued')
+      await page.keyboard.down('Control'); await page.keyboard.down('Alt'); await page.keyboard.down('Shift')
+      await page.waitForFunction(() => document.activeElement?.id === 'rdp-toolbar-toggle')
+      await page.keyboard.up('Shift'); await page.keyboard.up('Alt'); await page.keyboard.up('Control')
+      const sent = await page.evaluate(() => window.__rdpCheck.inputs.length)
+      await page.keyboard.type('local-only')
+      assert.equal(await page.evaluate(() => window.__rdpCheck.inputs.length), sent)
+    }
+    const clipboardBase = await page.evaluate(() => window.__rdpCheck.clipboardCalls.length)
+    await page.locator('#rdp-toolbar-toggle').click()
+    await page.getByRole('button', { name: '粘贴到远端', exact: true }).click()
+    await page.waitForFunction(base => window.__rdpCheck.clipboardCalls.length === base + 1, clipboardBase)
+    assert.equal(await page.getByRole('button', { name: '粘贴到远端', exact: true }).isDisabled(), true)
+    assert.equal(await page.getByRole('button', { name: '复制到本机', exact: true }).isDisabled(), true)
+    await page.evaluate(() => window.__rdpCheck.completeClipboard())
+    await page.waitForFunction(() => !document.querySelector('.rdp-session-toolbar .button:disabled'))
+    assert.deepEqual(await page.evaluate(base => window.__rdpCheck.clipboardCalls[base], clipboardBase), { id: 'fixture-session', action: 'to-remote' })
+    const transfer = await page.evaluateHandle(() => { const data = new DataTransfer(); data.items.add(new File(['fixture-only'], 'fixture-drop.txt', { type: 'text/plain' })); return data })
+    await page.locator('.rdp-file-dropzone').dispatchEvent('drop', { dataTransfer: transfer })
+    await page.waitForFunction(() => window.__rdpCheck.dropCalls.length === 1)
+    assert.deepEqual(await page.evaluate(() => window.__rdpCheck.dropCalls[0]), { id: 'fixture-session', files: [{ name: 'fixture-drop.txt', size: 12 }] })
+    await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'clipboard-files', generation: 1, files: [{ index: 0, name: 'remote-fixture.txt', size: 42, directory: false, localPath: 'C:\\fixture-only\\private' }] }))
+    await page.locator('.rdp-clipboard-filebar').waitFor()
+    assert.match(await page.locator('.rdp-clipboard-filebar').innerText(), /remote-fixture.txt/)
+    assert.equal(await page.evaluate(() => document.body.innerHTML.includes('C:\\fixture-only\\private')), false)
+    assert.equal(await page.evaluate(() => window.__rdpCheck.clipboardCalls.length), clipboardBase + 1)
+    assert.equal(await page.evaluate(() => window.__rdpCheck.dragCalls.length), 0)
+    await page.locator('.rdp-file-drag').dispatchEvent('dragstart')
+    assert.deepEqual(await page.evaluate(() => window.__rdpCheck.dragCalls), ['fixture-session'])
+    await page.locator('.rdp-clipboard-filebar').getByRole('button', { name: '复制到本机', exact: true }).click()
+    await page.waitForFunction(base => window.__rdpCheck.clipboardCalls.length === base + 2, clipboardBase)
+    assert.deepEqual(await page.evaluate(base => window.__rdpCheck.clipboardCalls[base + 1], clipboardBase), { id: 'fixture-session', action: 'to-local' })
+    await page.evaluate(() => window.__rdpCheck.completeClipboard())
+    await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'clipboard-files', generation: 2, files: [] }))
+    await page.locator('.rdp-clipboard-filebar').waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('.operation-tip.success').count(), 0)
+    assert.deepEqual(errors, [])
+    await page.close()
+    process.stdout.write(`Passed ${platform}/${rendering} ${width}px fixture DOM input/clipboard checks.\n`)
+  }
+} finally { await browser?.close(); await server.close() }

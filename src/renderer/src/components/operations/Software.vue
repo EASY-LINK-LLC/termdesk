@@ -1,0 +1,118 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { softwareNames, type SoftwareCatalog, type SoftwareChoice, type SoftwareId } from '../../../../shared/software'
+import type { OpsResponse } from '../../../../shared/operations'
+import { terminalRootRequired } from '../../../../shared/ssh'
+import RootSessionNotice from '../RootSessionNotice.vue'
+import { read, errorText } from './client'
+import ToolHeader from './ToolHeader.vue'
+import SoftwareConfig from './SoftwareConfig.vue'
+import Dialog from '../ui/Dialog.vue'
+import Select from '../ui/Select.vue'
+import Button from '../ui/Button.vue'
+
+const props=defineProps<{session:string;product:SoftwareId;visible:boolean;inventory?:OpsResponse['softwareInventory'];inventoryError:string}>()
+const emit=defineEmits<{back:[];terminal:[];refresh:[]}>()
+const configOpen=ref(false),removeOpen=ref(false),removal=ref<string[]>([])
+const installed=computed(()=>props.inventory?.products[props.product]??{})
+const catalog=ref<SoftwareCatalog>(), selection=ref('')
+const loading=ref(false), submitting=ref(false), error=ref(''), message=ref('')
+const labels={install:'确认安装',same:'已安装',upgrade:'确认升级',downgrade:'确认降级',complete:'确认补全安装'}
+let revision=0,disposed=false
+onBeforeUnmount(()=>{disposed=true;revision++})
+function choiceId(choice:SoftwareChoice){return choice.name+'='+choice.version}
+const options=computed(()=>catalog.value?.choices.map(c=>({
+  value:choiceId(c),label:(props.product==='postgresql'?c.name+' · ':'')+c.version+(c.preferred?'（软件源默认）':'')
+}))??[])
+const selected=computed(()=>catalog.value?.choices.find(c=>choiceId(c)===selection.value))
+async function refresh(){
+  const request=++revision
+  catalog.value=undefined;selection.value='';error.value='';message.value='';loading.value=true
+  try{
+    const result=await read(props.session,'softwareVersions',{product:props.product})
+    if(request!==revision)return
+    catalog.value=result
+    const choice=result.choices.find(c=>c.preferred)??result.choices[0]
+    if(choice)selection.value=choiceId(choice)
+  }catch(e){if(request===revision)error.value=errorText(e)}
+  finally{if(request===revision)loading.value=false}
+}
+async function install(){
+  const choice=selected.value,manager=catalog.value?.manager
+  if(!props.inventory?.terminalRoot||!choice||!manager||choice.action==='same'||submitting.value)return
+  submitting.value=true;error.value='';message.value=''
+  try{
+    message.value='正在从官方源安装，请在终端查看进度。'
+    emit('terminal')
+    await read(props.session,'softwareInstall',{product:props.product,manager,choice:{...choice,packages:{...choice.packages}}})
+    if(disposed)return
+    await refresh()
+    emit('refresh')
+    message.value=softwareNames[props.product]+' 安装完成'
+  }catch(e){message.value='';submissionError(e)}
+  finally{submitting.value=false}
+}
+function submissionError(e:unknown){
+  const text=errorText(e)
+  if(text===terminalRootRequired)emit('refresh')
+  else error.value=text
+}
+function reviewRemoval(){
+  removal.value=Object.keys(installed.value)
+  removeOpen.value=true
+}
+async function remove(){
+  if(!props.inventory?.terminalRoot||!removal.value.length||submitting.value)return
+  const packages=Object.fromEntries(removal.value.map(name=>[name,installed.value[name]]))
+  submitting.value=true;error.value='';message.value=''
+  removeOpen.value=false
+  try{
+    await read(props.session,'softwareRemove',{product:props.product,manager:props.inventory.manager,packages})
+    message.value='已提交卸载。请在终端核对包管理器列出的变更，结束后刷新。'
+    emit('terminal')
+  }catch(e){submissionError(e)}
+  finally{submitting.value=false}
+}
+watch(()=>props.visible,visible=>{if(!visible){removeOpen.value=false;configOpen.value=false}})
+watch([()=>props.product,()=>props.session],refresh,{immediate:true})
+</script>
+
+<template>
+  <ToolHeader :title="softwareNames[product]" back-label="返回软件列表" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="emit('back')" @refresh="emit('refresh');refresh()"/>
+  <div class="software-form">
+    <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
+    <p v-else-if="inventory?.terminalRoot===null" class="op-note">请回到空闲终端后刷新权限。</p>
+    <div class="software-actions"><Button size="sm" @click="configOpen=true">生成配置</Button><Button v-if="Object.keys(installed).length" size="sm" :disabled="submitting||!inventory?.terminalRoot" @click="reviewRemoval">卸载…</Button></div>
+    <p v-if="product==='docker'" class="op-note">包含 Docker Compose 插件</p>
+    <p v-if="loading" class="op-note" role="status">正在同步官方软件源并查询版本…</p>
+    <p v-if="inventoryError" class="op-error" role="status">{{inventoryError}}</p>
+    <section v-if="inventory"><h3>已装版本</h3>
+        <div v-if="Object.keys(installed).length" class="op-box"><div v-for="(version,name) in installed" :key="name" class="package-line"><span>{{name}}</span><code>{{version}}</code></div></div>
+        <p v-else class="op-note">包管理器中未安装</p>
+      </section>
+    <template v-if="catalog">
+      <label v-if="options.length">目标版本<Select v-model="selection" label="目标版本" :options="options" :disabled="submitting" @update:model-value="message='';error=''"/></label>
+      <p v-else class="op-note">{{catalog.reason}}</p>
+      <template v-if="selected">
+        <section><h3>本次软件包</h3><div class="op-box"><div v-for="(version,name) in selected.packages" :key="name" class="package-line"><span>{{name}}</span><code>{{version}}</code></div></div></section>
+        <div class="op-actions"><Button variant="primary" size="sm" :disabled="submitting||!inventory?.terminalRoot||selected.action==='same'" @click="install">{{submitting?'处理中…':labels[selected.action]}}</Button></div>
+      </template>
+    </template>
+    <p v-if="error" class="op-error" role="alert">{{error}}</p><p v-if="message" class="op-note" role="status">{{message}}</p>
+  </div>
+  <SoftwareConfig v-if="visible&&configOpen" :product="product" @close="configOpen=false"/>
+  <Dialog :open="visible&&removeOpen" :title="'卸载 '+softwareNames[product]" description="选择要卸载的软件包。运行中的服务可能停止，包管理器会在终端列出受影响的依赖。" @update:open="removeOpen=false">
+    <div class="software-remove"><label v-for="(version,name) in installed" :key="name"><input v-model="removal" type="checkbox" :value="name"/><span>{{name}}</span><code>{{version}}</code></label></div>
+    <template #footer><Button @click="removeOpen=false">取消</Button><Button variant="destructive" :disabled="!inventory?.terminalRoot||!removal.length||submitting" @click="remove">确认卸载</Button></template>
+  </Dialog>
+</template>
+
+<style scoped>
+.software-actions,.software-remove label{display:flex;align-items:center;gap:8px}.software-remove label{padding:6px 0;overflow-wrap:anywhere}.software-remove code{margin-left:auto}.software-form{display:grid;gap:12px}
+.software-form label{display:grid;gap:6px}
+.software-form h3{margin:0 0 6px}
+.software-form .op-note,.software-form .op-actions{margin:0}
+.package-line{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:8px 10px;overflow-wrap:anywhere}
+.package-line+.package-line{border-top:1px solid var(--toolbar-divider)}
+.package-line code{min-width:0;text-align:right;font-size:12px;color:var(--muted-foreground)}
+</style>

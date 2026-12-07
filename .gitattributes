@@ -1,0 +1,2 @@
+# The npm postinstall script applies this diff against LF-normalized ssh2 sources.
+*.patch text eol=lf

@@ -1,0 +1,162 @@
+<script setup lang="ts">
+import {
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogOverlay,
+  DialogPortal,
+  DialogRoot,
+  DialogTitle,
+} from "reka-ui";
+import { computed, ref, watch, onBeforeUnmount, type Component } from "vue";
+import { X } from "@lucide/vue";
+import { securityState, securityPreview } from '../../security';
+const props = defineProps<{
+  open: boolean;
+  title: string;
+  titleIcon?: Component;
+  appearance?: 'credential';
+  description?: string;
+  wide?: boolean;
+  busy?: boolean;
+  container?: HTMLElement;
+}>();
+const emit = defineEmits<{ "update:open": [value: boolean]; "open-auto-focus": [event: Event]; "close-auto-focus": [event: Event] }>();
+const locked = computed(() => !securityPreview && securityState.locked);
+const visible = computed(() => props.open && !locked.value);
+const scrolling = ref(false);
+let previousFocus: HTMLElement | null = null;
+let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+function hideScrollbar() {
+  clearTimeout(scrollTimer);
+  scrolling.value = false;
+}
+function onScroll() {
+  scrolling.value = true;
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(hideScrollbar, 800);
+}
+watch(visible, open => {
+  hideScrollbar();
+  if (open && props.container) previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}, { immediate: true });
+function closeAutoFocus(event: Event) {
+  if (locked.value) { event.preventDefault(); return; }
+  emit('close-auto-focus', event);
+  if (!props.container || event.defaultPrevented) return;
+  event.preventDefault();
+  const candidates = [previousFocus, props.container.querySelector<HTMLElement>('[role="grid"]'), ...props.container.querySelectorAll<HTMLElement>('button,input')];
+  candidates.find(target => target?.isConnected && target.getClientRects().length && !target.matches(':disabled'))?.focus({ preventScroll: true });
+}
+onBeforeUnmount(hideScrollbar);
+</script>
+<template>
+  <DialogRoot :open="visible" @update:open="!busy && !locked && $emit('update:open', $event)"
+    ><DialogPortal :to="container"
+      ><DialogOverlay class="dialog-overlay" :class="{ 'dialog-contained-overlay': container, 'credential-overlay': appearance === 'credential' }" /><DialogContent
+        v-bind="description ? {} : { 'aria-describedby': undefined }"
+        class="dialog-content"
+        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential' }"
+        @open-auto-focus="emit('open-auto-focus', $event)"
+        @close-auto-focus="closeAutoFocus"
+ @pointer-down-outside="$event.preventDefault()"
+ @escape-key-down="busy && $event.preventDefault()"
+        ><header class="dialog-header">
+          <div>
+            <DialogTitle class="dialog-title" :class="{ 'with-icon': titleIcon }"><component :is="titleIcon" v-if="titleIcon" aria-hidden="true" />{{ title }}</DialogTitle
+            ><DialogDescription v-if="description" class="dialog-description">{{
+              description
+            }}</DialogDescription>
+          </div>
+          <DialogClose class="dialog-close" :disabled="busy" aria-label="关闭弹窗"
+            ><X aria-hidden="true"
+          /></DialogClose>
+        </header>
+        <div
+          class="dialog-body"
+          :class="{ 'is-scrolling': scrolling }"
+          @scroll.passive="onScroll"
+        >
+          <slot />
+        </div>
+        <footer v-if="$slots.footer" class="dialog-footer">
+          <slot name="footer" /></footer></DialogContent></DialogPortal
+  ></DialogRoot>
+</template>
+<style scoped>
+.dialog-title.with-icon{display:flex;align-items:center;gap:12px}
+.dialog-title.with-icon svg{width:26px;height:26px;color:var(--primary)}
+.dialog-contained-overlay{position:absolute;inset:0;backdrop-filter:none;background:var(--overlay)}
+.dialog-contained-content{position:absolute;width:min(500px,calc(100% - 40px));max-height:calc(100% - 40px);border:0;border-radius:20px;background:var(--dialog-background,var(--card));color:var(--dialog-foreground,var(--foreground));box-shadow:none;overflow:hidden}
+.dialog-contained-content .dialog-header{padding:24px 28px;background:var(--dialog-header-background,var(--surface));border-bottom:0}
+.dialog-contained-content .dialog-title{font-size:18px;font-weight:500}
+.dialog-contained-content .dialog-close{color:var(--dialog-foreground,var(--foreground))}
+.dialog-contained-content .dialog-body{padding:28px;font-size:14px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-wrap}
+@media(max-width:540px){.dialog-contained-content{width:calc(100% - 24px);max-height:calc(100% - 24px);border-radius:14px}.dialog-contained-content .dialog-header,.dialog-contained-content .dialog-body{padding:20px}}
+
+.credential-overlay {
+  background: light-dark(rgb(96 108 126 / 38%), var(--overlay));
+}
+.credential-dialog {
+  width: min(484px, calc(100vw - 32px));
+  border: 1px solid light-dark(#afb4bc, var(--border));
+  border-radius: 17px;
+  background: linear-gradient(light-dark(#fff, var(--card)), light-dark(#fafbfc, var(--card)));
+  color: light-dark(#202328, var(--foreground));
+  box-shadow: 0 14px 30px rgb(27 38 56 / 22%);
+}
+.credential-dialog .dialog-header {
+  position: relative;
+  padding: 22px 20px 0 76px;
+  min-height: 64px;
+  background: transparent;
+}
+.credential-dialog .dialog-header > div { min-width: 0; }
+.credential-dialog .dialog-title { font-size: 19px; line-height: 24px; }
+.credential-dialog .dialog-title > svg {
+  position: absolute;
+  inset: 23px auto auto 24px;
+  width: 40px;
+  height: 40px;
+  padding: 8px;
+  border: 1px solid light-dark(#bdd3ef, var(--border));
+  border-radius: 11px;
+  color: light-dark(#2665ad, #90c0ff);
+  background: light-dark(#e4efff, #253850);
+}
+.credential-dialog .dialog-description {
+  margin: 2px 0 0;
+  color: light-dark(#59626d, var(--muted-foreground));
+  font: 12.5px/18px ui-monospace, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+.credential-dialog .dialog-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-top: -7px;
+  padding: 0;
+  color: light-dark(#646c76, var(--muted-foreground));
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--muted) 50%, transparent 52%);
+}
+.credential-dialog .dialog-close svg { width: 12px; height: 12px; stroke-width: 2; }
+.credential-dialog .dialog-close:hover { background-color: var(--muted); }
+.credential-dialog .dialog-body { padding: 20px 24px 0; }
+.credential-dialog .dialog-footer { padding: 19px 24px 20px; border: 0; background: transparent; }
+.credential-dialog .dialog-footer :deep(.button) { height: 32px; }
+.credential-dialog .dialog-footer :deep(.button.primary) {
+ min-width: 102px;
+ height: 32px;
+ padding: 0 12px;
+ background: linear-gradient(#1878ee, #0564d7);
+ border-color: #0663cc;
+ color: #fff;
+ font-size: 13px;
+ font-weight: 600;
+}
+.credential-dialog .dialog-footer :deep(.button.primary:hover:not(:disabled)) { background: #055cbf; }
+.credential-dialog .dialog-footer :deep(.button svg) { width: 15px; height: 15px; }
+</style>

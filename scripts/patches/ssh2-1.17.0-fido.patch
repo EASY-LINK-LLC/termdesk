@@ -1,0 +1,99 @@
+--- keyParser.js
++++ keyParser.js
+@@ -1460,7 +1460,21 @@
+     if (type !== undefined) {
+       data = binaryKeyParser.readRaw();
+       if (data !== undefined) {
+-        ret = parseDER(data, type, '', type);
++        // Agent-only OpenSSH security key identity. Retain its complete public blob,
++        // including the application string, for SSH_MSG_USERAUTH_REQUEST.
++        if (type === 'sk-ecdsa-sha2-nistp256@openssh.com'
++            || type === 'sk-ssh-ed25519@openssh.com') {
++          const ecdsa = type === 'sk-ecdsa-sha2-nistp256@openssh.com';
++          const curve = ecdsa ? readString(data, 0, true) : undefined;
++          const point = readString(data, data._pos || 0);
++          const rp = point && readString(data, data._pos, true);
++          if ((!ecdsa || curve === 'nistp256') && point
++              && (ecdsa ? point.length === 65 && point[0] === 4 : point.length === 32)
++              && rp && rp.startsWith('ssh:') && data._pos === data.length)
++            ret = new OpenSSH_Public(type, '', null, origBuffer, null);
++        } else {
++          ret = parseDER(data, type, '', type);
++        }
+         // Ignore potentially useless errors in case the data was not actually
+         // in the binary format
+         if (ret instanceof Error)
+--- Protocol.js
++++ Protocol.js
+@@ -734,7 +734,11 @@
+       writeUInt32BE(packet, algoLen, p += 4);
+       packet.utf8Write(keyAlgo, p += 4, algoLen);
+ 
+-      writeUInt32BE(packet, sigLen, p += algoLen);
++      // The security-key agent supplies signature bytes followed by the flags
++      // and counter. OpenSSH places those five bytes outside the inner string.
++      const securityKey = keyType === 'sk-ecdsa-sha2-nistp256@openssh.com'
++                          || keyType === 'sk-ssh-ed25519@openssh.com';
++      writeUInt32BE(packet, securityKey ? sigLen - 5 : sigLen, p += algoLen);
+       packet.set(signature, p += 4);
+ 
+       // Servers shouldn't send packet type 60 in response to signed publickey
+--- ../agent.js
++++ ../agent.js
+@@ -1003,6 +1003,8 @@
+       writeUInt32BE(buf, sigFormatLen, p += 4);
+       buf.utf8Write(sigFormat, p += 4, sigFormatLen);
+-      writeUInt32BE(buf, signature.length, p += sigFormatLen);
++      const securityKey = sigFormat === 'sk-ecdsa-sha2-nistp256@openssh.com'
++                          || sigFormat === 'sk-ssh-ed25519@openssh.com';
++      writeUInt32BE(buf, securityKey ? signature.length - 5 : signature.length, p += sigFormatLen);
+       signature.copy(buf, p += 4);
+--- keyParser.js
++++ keyParser.js
+@@ -429,4 +429,13 @@
+   isPrivateKey: function isPrivateKey() {
+     return (this[SYM_PRIV_PEM] !== null);
++  },
++  // Only called for a key parsed and owned by a TermDesk login attempt.
++  ownPrivatePEM: function ownPrivatePEM() {
++    const bytes = Buffer.from(this[SYM_PRIV_PEM]);
++    this[SYM_PRIV_PEM] = bytes;
++    return () => {
++      bytes.fill(0);
++      this[SYM_PRIV_PEM] = null;
++    };
+   },
+   getPrivatePEM: function getPrivatePEM() {
+--- ../client.js
++++ ../client.js
+@@ -255,4 +255,21 @@
+     this._remoteVer = undefined;
+     let privateKey;
++    let clearPEM;
++    if (typeof cfg.registerAuthCleanup === 'function') {
++      // connect() retains cfg for socket setup. Drop credentials from our own
++      // copy once parsed, without modifying the caller's options.
++      cfg = { ...cfg };
++      if (this.config.password !== undefined)
++        this.config.password = Buffer.from(this.config.password);
++      cfg.password = undefined;
++      cfg.privateKey = undefined;
++      cfg.registerAuthCleanup(() => {
++        if (Buffer.isBuffer(this.config.password))
++          this.config.password.fill(0);
++        this.config.password = this.config.privateKey = cfg.passphrase = undefined;
++        if (clearPEM) clearPEM();
++        clearPEM = privateKey = undefined;
++      });
++    }
+ 
+     if (this.config.privateKey) {
+--- ../client.js
++++ ../client.js
+@@ -273,1 +273,6 @@
++    if (typeof cfg.registerAuthCleanup === 'function') {
++      if (privateKey) clearPEM = privateKey.ownPrivatePEM();
++      this.config.privateKey = cfg.passphrase = undefined;
++    }
++
+     let hostVerifier;

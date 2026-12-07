@@ -1,0 +1,112 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { DesktopApi } from '../shared/model'
+import type { NativeDragEvent, Transfer } from '../shared/files'
+import type { SshEvent } from '../shared/ssh'
+import type { RdpListing } from '../shared/rdp'
+let fileListSequence=0
+const api: DesktopApi = {
+  vmrack:{
+    connection:()=>ipcRenderer.invoke('vmrack:connection'),list:(revision,account)=>ipcRenderer.invoke('vmrack:list',revision,account),
+    disconnect:(revision,id)=>ipcRenderer.invoke('vmrack:disconnect',revision,id),developer:()=>ipcRenderer.invoke('vmrack:developer'),
+    onChange:callback=>{const listener=()=>callback();ipcRenderer.on('vmrack:changed',listener);return()=>ipcRenderer.removeListener('vmrack:changed',listener)}
+  },
+  serial: {
+    list: () => ipcRenderer.invoke('serial:list'),
+    open: (id, path, settings) => ipcRenderer.invoke('serial:open', id, path, settings),
+    write: (id, data) => ipcRenderer.invoke('serial:write', id, data),
+    close: id => ipcRenderer.invoke('serial:close', id),
+    onEvent: callback => {
+      const listener = (_event: Electron.IpcRendererEvent, event: import('../shared/serial').SerialEvent) => callback(event)
+      ipcRenderer.on('serial:event', listener)
+      return () => ipcRenderer.removeListener('serial:event', listener)
+    }
+  },
+  fido:{removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),manage:request=>ipcRenderer.invoke('fido:manage',request)},
+  rdp:{
+    info:()=>ipcRenderer.invoke('rdp:info'),connect:input=>ipcRenderer.invoke('rdp:connect',input),
+    activate:id=>ipcRenderer.invoke('rdp:activate',id),bounds:input=>ipcRenderer.invoke('rdp:bounds',input),close:id=>ipcRenderer.invoke('rdp:close',id),
+    command:input=>ipcRenderer.invoke('rdp:command',input),input:value=>ipcRenderer.invoke('rdp:input',value),releaseInput:id=>ipcRenderer.invoke('rdp:release-input',id),
+    clipboard:input=>ipcRenderer.invoke('rdp:clipboard',input),present:input=>ipcRenderer.invoke('rdp:present',input),obstruct:value=>ipcRenderer.invoke('rdp:obstruct',value),
+    dropFiles:(id,files)=>{if(!Array.isArray(files)||!files.length||files.length>64)throw new Error('每次最多放入 64 个文件或目录');const paths=files.map(file=>{const path=webUtils.getPathForFile(file);if(!path)throw new Error('请从系统文件管理器拖入实际文件');return path});return ipcRenderer.invoke('rdp:drop-files',{id,paths})},
+    fileList:async(input,onPreview)=>{
+      if(!onPreview)return ipcRenderer.invoke('rdp:file-list',input)
+      const sequence=++fileListSequence
+      const listener=(_event:Electron.IpcRendererEvent,key:number,listing:RdpListing)=>{if(key===sequence)onPreview(listing)}
+      ipcRenderer.on('rdp:file-list-preview',listener)
+      try{return await ipcRenderer.invoke('rdp:file-list',{...input,sequence})}
+      finally{ipcRenderer.removeListener('rdp:file-list-preview',listener)}
+    },
+    fileMutate:input=>ipcRenderer.invoke('rdp:file-mutate',input),
+    fileCopy:input=>ipcRenderer.invoke('rdp:file-copy',input),
+    sendFilePlugin:id=>ipcRenderer.invoke('rdp:send-file-plugin',id),
+    sendLocalFiles:input=>ipcRenderer.invoke('rdp:send-local-files',input),
+    receiveFiles:input=>ipcRenderer.invoke('rdp:receive-files',input),
+    startFileDrag:id=>ipcRenderer.send('rdp:file-drag',id),
+    onEvent:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:import('../../prototypes/rdp/renderer/model').PrototypeEvent)=>callback(value);ipcRenderer.on('rdp:event',listener);return()=>ipcRenderer.removeListener('rdp:event',listener)}
+  },
+  hostSystems:{list:()=>ipcRenderer.invoke('host-systems:list'),onChange:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/hostSystems').HostSystemSnapshot)=>callback(value);ipcRenderer.on('host-systems:changed',listener);return()=>ipcRenderer.removeListener('host-systems:changed',listener)}},
+  security:{beginTask:(kind,token)=>ipcRenderer.invoke('security:begin',kind,token),endTask:token=>ipcRenderer.invoke('security:end',token),focusTask:()=>ipcRenderer.invoke('security:focus'),
+    pair:(role,token)=>ipcRenderer.invoke('security:pair',role,token),useHardware:(current,minutes,token)=>ipcRenderer.invoke('security:hardware',current,minutes,token),
+    openDatabaseDirectory:()=>ipcRenderer.invoke('database:open-directory'),
+    onYubiKeyPrompt:callback=>{
+      const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/security').YubiKeyPromptEvent)=>callback(value)
+      ipcRenderer.on('security:yubikey-prompt',listener)
+      return ()=>ipcRenderer.removeListener('security:yubikey-prompt',listener)
+    },
+    cancelOperation:id=>ipcRenderer.invoke('security:cancel',id),exportDatabase:token=>ipcRenderer.invoke('database:export',token),
+    selectBackup:token=>ipcRenderer.invoke('database:select',token),importBackup:(password,token)=>ipcRenderer.invoke('database:import',password,token),status:()=>ipcRenderer.invoke('security:status'),setup:(password,minutes)=>ipcRenderer.invoke('security:setup',password,minutes),unlock:password=>ipcRenderer.invoke('security:unlock',password),migrate:password=>ipcRenderer.invoke('security:migrate',password),lock:()=>ipcRenderer.invoke('security:lock'),setLockMinutes:minutes=>ipcRenderer.invoke('security:minutes',minutes),changePassword:(currentPassword,nextPassword,token)=>ipcRenderer.invoke('security:password',currentPassword,nextPassword,token),activity:()=>ipcRenderer.send('security:activity'),onChange:callback=>{const listener=(_event:Electron.IpcRendererEvent,state:import('../shared/security').SecurityState)=>callback(state);ipcRenderer.on('security:state',listener);return()=>ipcRenderer.removeListener('security:state',listener)}},
+  window:{platform:process.platform,setTitleBarColors:colors=>ipcRenderer.invoke('window:titlebar-colors',colors),bootstrap:()=>ipcRenderer.invoke('window:bootstrap'),create:()=>ipcRenderer.invoke('window:create'),duplicate:host=>ipcRenderer.invoke('window:duplicate',host),onGeometry:callback=>{let active=true;const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/window').WindowGeometry)=>{if(active)callback(value)};ipcRenderer.on('window:geometry',listener);void ipcRenderer.invoke('window:geometry').then(value=>{if(active)callback(value)}).catch(()=>{});return()=>{active=false;ipcRenderer.removeListener('window:geometry',listener)}}},
+  load: async () => (await ipcRenderer.invoke('workspace:load')).data,
+  snapshot: () => ipcRenderer.invoke('workspace:load'),
+  save: (data,base) => ipcRenderer.invoke('workspace:save',data,base),
+  onWorkspaceChange: callback => {
+    const listener = (_event:Electron.IpcRendererEvent, snapshot:import('../shared/model').WorkspaceSnapshot) => callback(snapshot)
+    ipcRenderer.on('workspace:changed',listener)
+    return () => ipcRenderer.removeListener('workspace:changed',listener)
+  },
+  onVaultChange: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('vault:changed',listener)
+    return () => ipcRenderer.removeListener('vault:changed',listener)
+  },
+  snippets:{list:()=>ipcRenderer.invoke('snippets:list'),save:input=>ipcRenderer.invoke('snippets:save',input),remove:(id,updatedAt)=>ipcRenderer.invoke('snippets:remove',id,updatedAt)},
+  vault:{exportCredential:(id,revision,password)=>ipcRenderer.invoke('vault:export-credential',id,revision,password),revealRootPassword:hostId=>ipcRenderer.invoke('vault:reveal-root',hostId),unbind:hostId=>ipcRenderer.invoke('vault:unbind',hostId),available:()=>ipcRenderer.invoke('vault:available'),list:includeFido=>ipcRenderer.invoke('vault:list',includeFido),save:input=>ipcRenderer.invoke('vault:save',input),update:(id,input)=>ipcRenderer.invoke('vault:update',id,input),generate:(name,passphrase,username)=>ipcRenderer.invoke('vault:generate',name,passphrase,username),rename:(id,name)=>ipcRenderer.invoke('vault:rename',id,name),remove:(id,revision)=>ipcRenderer.invoke('vault:remove',id,revision),publicKey:id=>ipcRenderer.invoke('vault:public',id),forHost:host=>ipcRenderer.invoke('vault:host',host),bind:(host,id,expectedId,alternates)=>ipcRenderer.invoke('vault:bind',host,id,expectedId,alternates)},
+  files: {
+    defaultLocal:()=>ipcRenderer.invoke('files:default-local'),
+    chooseLocal:()=>ipcRenderer.invoke('files:choose'),localList:(root,path)=>ipcRenderer.invoke('files:local',root,path),localAncestor:(root,levels)=>ipcRenderer.invoke('files:local-ancestor',root,levels),remoteList:(session,path)=>ipcRenderer.invoke('files:remote',session,path),
+    mutate:(session,action,path,name)=>ipcRenderer.invoke('files:mutate',session,action,path,name),transfer:request=>ipcRenderer.invoke('files:transfer',request),transfers:()=>ipcRenderer.invoke('files:transfers'),cancel:id=>ipcRenderer.invoke('files:cancel',id),
+    uploadDropped:(session,remoteDir,files)=>{
+      if(!Array.isArray(files)||!files.length||files.length>200)throw new Error('每次最多拖入 200 个文件或目录')
+      const paths=files.map(file=>{let path='';try{path=webUtils.getPathForFile(file)}catch{/* Only native files carry a disk-backed path. */}if(!path)throw new Error('请从 Finder 或系统文件管理器拖入实际文件或目录');return path})
+      return ipcRenderer.invoke('files:upload-dropped',session,remoteDir,paths)
+    },
+    nativeDragAvailable:()=>ipcRenderer.sendSync('files:native-drag-available')===true,
+    startRemoteDrag:(token,session,remoteDir,items)=>{ipcRenderer.send('files:start-native-drag',token,session,remoteDir,items);return true},
+    cancelRemoteDrag:token=>ipcRenderer.send('files:cancel-native-drag',token),
+    onNativeDrag:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:NativeDragEvent)=>callback(value);ipcRenderer.on('files:native-drag-event',listener);return()=>ipcRenderer.removeListener('files:native-drag-event',listener)},
+    chmod:(session,path,mode)=>ipcRenderer.invoke('files:chmod',session,path,mode),previewText:(session,path)=>ipcRenderer.invoke('files:preview-text',session,path),openRemote:(session,path,chooseApp=false)=>ipcRenderer.invoke('files:open-remote',session,path,chooseApp),
+    onTransfer:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:Transfer)=>callback(value);ipcRenderer.on('files:event',listener);return()=>ipcRenderer.removeListener('files:event',listener)}
+  },
+  ssh: {
+    create: (host,mode) => ipcRenderer.invoke('ssh:create',host,mode), connect: (id,credentials) => ipcRenderer.invoke('ssh:connect',id,credentials),
+    loginAccountAdminEnabled:id=>ipcRenderer.invoke('ssh:login-account-admin-enabled',id),
+    terminalAccountRoot:id=>ipcRenderer.invoke('ssh:terminal-account-root',id),
+    configureLoginAccount:(id,username,ids,admin)=>ipcRenderer.invoke('ssh:configure-login-account',id,username,ids,admin),
+    isRootSession:id=>ipcRenderer.invoke('ssh:is-root-session',id),
+    listLinuxUsers:id=>ipcRenderer.invoke('ssh:list-linux-users',id),
+    removeLinuxUser:(id,user)=>ipcRenderer.invoke('ssh:remove-linux-user',id,user),
+    createAccount: (id,input) => ipcRenderer.invoke('ssh:create-account',id,input),
+    enableAccountSu: (id,username) => ipcRenderer.invoke('ssh:enable-account-su',id,username),
+    retryAccountKey: (id,username,rootPassword) => ipcRenderer.invoke('ssh:retry-account-key',id,username,rootPassword),
+    operation:(id,kind,input)=>ipcRenderer.invoke('ssh:operation',id,kind,input),
+    cancelScan:id=>ipcRenderer.invoke('ssh:cancel-scan',id),
+    history: id => ipcRenderer.invoke('ssh:history',id),
+    confirmElevation:(id,requestId,password)=>ipcRenderer.invoke('ssh:confirm-elevation',id,requestId,password),
+    cancelElevation:(id,requestId)=>ipcRenderer.invoke('ssh:cancel-elevation',id,requestId),
+    submitPin:(id,pin)=>ipcRenderer.invoke('ssh:fido-pin',id,pin),
+    chooseKey: () => ipcRenderer.invoke('ssh:key'), write: (id,data) => ipcRenderer.invoke('ssh:write',id,data), resize: (id,cols,rows) => ipcRenderer.invoke('ssh:resize',id,cols,rows),
+    ack: (id,bytes) => ipcRenderer.send('ssh:ack',id,bytes), close: id => ipcRenderer.invoke('ssh:close',id),
+    onEvent: callback => {const listener=(_event:Electron.IpcRendererEvent,value:SshEvent)=>callback(value);ipcRenderer.on('ssh:event',listener);return()=>ipcRenderer.removeListener('ssh:event',listener)}
+  }
+}
+contextBridge.exposeInMainWorld('termdesk',api)

@@ -1,0 +1,35 @@
+.ops-panel{color:var(--foreground);font-size:13px;padding:0 14px 18px;overflow:auto;min-height:0;container-type:inline-size}
+.firewall-panel { display: flex; flex: 1; flex-direction: column; }
+.firewall-panel > * { flex-shrink: 0; }
+.ops-panel.firewall-panel > .current-firewall-rules { flex: 1 0 8rem; max-height: none; }
+.ops-panel.ops-subpage{padding-inline:10px}.ops-subpage .tool-header{margin-bottom:10px}
+.ops-panel h3{font-size:13px;margin:20px 0 8px;font-weight:600;overflow-wrap:anywhere}.ops-panel h4{margin:0;padding:8px 10px;color:var(--muted-foreground)}
+.op-note,.op-caption,.op-field small,.op-row small,.op-rule small,.op-ssh small{font-size:12px;color:var(--muted-foreground)}.op-row svg,.net-table svg{width:15px;height:15px}.op-note{margin:8px 0;line-height:1.6}.op-box>.op-note{padding:0 10px}
+.op-caption,.op-field,.op-rule,.op-dir,.op-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.op-caption{margin:14px 0 7px}.op-caption strong,.op-field strong{color:var(--foreground);font-weight:550}.op-field{min-height:36px;overflow-wrap:anywhere}.op-field>.input{max-width:65%}
+.ops-panel > .firewall-status:first-child,
+.ops-panel > section:first-child > h3:first-child{margin-top:0}
+.op-box,.op-log{border:1px solid var(--toolbar-divider);border-radius:8px;background:var(--toolbar-control-background);overflow:hidden}.op-scroll{max-height:245px;overflow:auto}
+.op-row,.op-mount{width:100%;text-align:left;color:var(--foreground);background:transparent;padding:9px 10px}.op-row{display:flex;gap:8px;align-items:center;min-height:39px}.op-row>span{flex:1;min-width:0;overflow-wrap:anywhere}.op-row small{max-width:50%;text-align:right}.op-row+.op-row,.op-dir+.op-dir,.op-mount+.op-mount,.op-rule+.op-rule{border-top:1px solid var(--toolbar-divider)}.op-row:hover,.op-mount:hover{background:var(--menu-hover)}.ops-panel .chosen{box-shadow:inset 2px 0 var(--success);background:var(--toolbar-active-background)}
+.op-dir>.op-row{flex:1;min-width:0}.op-rule{padding:8px 10px;overflow-wrap:anywhere}.op-rule small,.op-ssh small{display:block}.op-actions{flex-wrap:wrap;justify-content:flex-end;margin:10px 0}.op-actions>.input{width:auto;flex:1;min-width:85px}.ops-panel .input,.fw-fields .input{height:32px;font-size:13px}.ops-panel .button.sm{min-height:28px;height:auto;padding:4px 8px}
+.op-error{color:var(--destructive);font-size:13px;overflow-wrap:anywhere}.op-log{padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:42vh;overflow:auto;font:12px/1.6 'Source Code Pro',monospace}
+.op-mount{display:grid;grid-template-columns:1fr auto;gap:4px}.op-mount>progress{grid-column:span 2;width:100%;height:5px;accent-color:var(--primary)}.op-mount small{color:var(--muted-foreground)}
+.op-ssh{display:flex;align-items:center;gap:10px;margin-top:9px;padding:10px;background:var(--control-background);border-radius:8px}
+.net-table table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}.net-table th,.net-table td{padding:9px 5px;text-align:right}.net-table th:first-child{text-align:left}.net-table thead{color:var(--muted-foreground);font-size:12px}.net-table th svg{vertical-align:middle}.net-table .live{background:color-mix(in srgb,var(--success) 13%,var(--toolbar-background));color:var(--foreground);font-weight:650}.net-table td.live{font-size:16px}.net-table tr+tr{border-top:1px solid var(--toolbar-divider)}
+@container(max-width:330px){.net-table td,.net-table th{font-size:11px;padding:8px 3px}.net-table td.live{font-size:13px}.net-table th svg{display:none}}
+.fw-fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}.fw-fields label{min-width:0;display:grid;gap:4px}.fw-fields .wide{grid-column:span 2}
+
+.fw-fields.fw-rule-fields { grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 16px; }
+.fw-rule-fields > label:nth-last-child(2):nth-child(odd) { grid-column:1 / -1; }
+.fw-rule-fields .input { height:32px; font-size:13px; font-weight:400; }
+@media (max-width:420px) {
+  .fw-fields.fw-rule-fields { grid-template-columns:1fr; gap:12px; }
+  .fw-rule-fields .wide { grid-column:1 / -1; }
+}
+
+.ops-panel .op-state{padding:1px 6px;border-radius:5px;line-height:1.5}
+.ops-panel .op-state.running{background:color-mix(in srgb,var(--success) 14%,transparent);color:color-mix(in srgb,var(--success) 65%,var(--foreground))}
+.ops-panel .op-state.warning{background:color-mix(in srgb,var(--warning) 13%,transparent);color:color-mix(in srgb,var(--warning) 70%,var(--foreground))}
+.ops-panel .op-state.error{background:color-mix(in srgb,var(--destructive) 13%,transparent);color:color-mix(in srgb,var(--destructive) 60%,var(--foreground))}
+.op-mount progress.high{accent-color:var(--warning)}
+.net-table .live{color:color-mix(in srgb,var(--success) 48%,var(--foreground))}

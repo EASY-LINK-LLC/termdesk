@@ -1,0 +1,484 @@
+import { accountLoginKeys, isFidoReference } from '../shared/vault'
+import { atFirewallShellPrompt, readTerminalFirewall, runTerminalCommand, type FirewallTerminalCapture } from './terminalFirewall'
+import { applyInRootTerminal, confirmFirewallConnection } from './firewallActivation'
+import { tuningTerminalScript, directoryScanScript, parseOperationResult, runOperation } from './operations'
+import { reviewedInstall, submitOfficialInstall, waitForInstall, removeCommand, softwareProduct } from './softwareInstall'
+import type { SoftwareRemoval, SoftwareSelection } from '../shared/software'
+import type { OpsKind, OpsResponse } from '../shared/operations'
+import { sudoNamespace, SudoAgent } from './sudoAgent'
+import { SoftwareSudoAgent, type ElevationKeys } from './softwareSudoAgent'
+import { FidoAgent, type HardwareIdentity } from './fidoAgent'
+import type { DocumentStore } from './workspaceDatabase'
+import { Client, type ConnectConfig, type SFTPWrapper, type ClientChannel } from 'ssh2'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { readFile, writeFile, rename, mkdir } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import type { Host } from '../shared/model'
+import { terminalRootRequired, yubikeyInsertPrompt, yubikeyTouchPrompt, type Credentials, type ElevationStage, type SshEvent, type SessionMode, type SessionState } from '../shared/ssh'
+import { runTerminalAccountScript, foregroundShellUid, existingAccountScript, loginAccountAdminEnabled, terminalIsRoot, withVerifiedTerminalScript } from './terminalAccount'
+import { authenticateSshPort, probeSshPort } from './sshPortMigration'
+import { isRootSession, listLinuxUsers, removeLinuxUser, checkCleanupResult, terminalCleanupScript, LinuxAccountOperations, type RootDraft } from './linuxAccount'
+import type { InitializedLogin, LinuxAccountInput, LinuxUser } from '../shared/linuxAccount'
+import { readRemoteSystem } from './remoteSystem'
+
+export class HostTrust {
+  private queue = Promise.resolve()
+  constructor(private file: string, private confirm: (address: string, fingerprint: string, previous?: string) => Promise<boolean>, private database?:DocumentStore) {}
+  async verify(host: Host, key: Buffer): Promise<boolean> {
+    const fingerprint = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
+    const address = `[${host.address.toLowerCase()}]:${host.port}`
+    let accepted = false
+    const operation = this.queue.then(async () => {
+      let known: Record<string,string> = {}
+      try { const value: unknown = JSON.parse(this.database?(this.database.read('known-hosts-v1.json')??'{}'):await readFile(this.file,'utf8')); if (!value || Array.isArray(value) || typeof value !== 'object' || !Object.values(value).every(v => typeof v === 'string')) throw Error(); known = value as Record<string,string> } catch(error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('信任记录读取失败，已阻止连接') }
+      if (Object.hasOwn(known,address) && known[address] === fingerprint) { accepted = true; return }
+      if (!await this.confirm(address, fingerprint, known[address])) return
+      known[address] = fingerprint
+      if(this.database){this.database.write('known-hosts-v1.json',JSON.stringify(known));accepted=true;return}
+      await mkdir(dirname(this.file),{recursive:true})
+      await writeFile(this.file+'.tmp',JSON.stringify(known,null,2),{mode:0o600})
+      await rename(this.file+'.tmp',this.file)
+      accepted = true
+    })
+    this.queue = operation.catch(() => {})
+    await operation
+    return accepted
+  }
+}
+interface Session { firewallCapture?:FirewallTerminalCapture; editingInput?:boolean; inputRevision?:number; promptLine?:string; operations?:Map<OpsKind,AbortController>; portLogin?:{agent?:FidoAgent;cancel:()=>void}; clearAuth?:()=>void; shellRootVerified?:boolean; terminalAccount?:AbortController; hostKey?:Buffer; sudoAgent?:SudoAgent|SoftwareSudoAgent; accounts?: LinuxAccountOperations; hardware?:FidoAgent; host: Host; mode: SessionMode; client?: Client; channel?: ClientChannel; state: SessionState; cols: number; rows: number; pending: number; inputBytes: number; sftp?: Promise<SFTPWrapper>; systemProbed?: boolean; systemProbe?: AbortController; fail?: (message:string)=>void }
+export class SshSessions {
+  private sessions = new Map<string,Session>()
+  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string,login:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[])=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}>, private elevationKeys?:ElevationKeys) {}
+  create(host: Host, mode: SessionMode = 'terminal') { if (this.sessions.size >= 32) throw new Error('最多同时打开 32 个 SSH 会话'); const id = randomUUID(); this.sessions.set(id,{host,mode,state:'idle',cols:100,rows:30,pending:0,inputBytes:0}); return id }
+  private get(id: string) { const session=this.sessions.get(id); if (!session) throw new Error('会话不存在或已关闭'); return session }
+  private state(id:string,state:SessionState,message:string) {
+    const session=this.sessions.get(id)
+    if(!session)return
+    session.state=state
+    if(state==='closed'||state==='error'){this.releaseLogin(session);session.portLogin?.cancel();session.accounts?.close();session.terminalAccount?.abort();session.systemProbe?.abort();session.sudoAgent?.close()}
+    if(state==='closed'||state==='error'||state==='connected'){
+      session.hardware?.cancel()
+      session.hardware=undefined
+    }
+    this.emit({id,type:'state',state,message})
+  }
+  private releaseLogin(session:Session) {
+    session.clearAuth?.()
+    session.clearAuth=undefined
+  }
+  private detectSystem(id:string,session:Session) {
+    if(session.systemProbed||session.state!=='connected'||!session.client)return
+    session.systemProbed=true
+    const probe=new AbortController();session.systemProbe=probe
+    void readRemoteSystem(session.client,probe.signal).then(system=>{
+      if(system&&!probe.signal.aborted&&this.sessions.get(id)===session&&session.state==='connected')this.emit({id,type:'system',system})
+    }).finally(()=>{if(session.systemProbe===probe)session.systemProbe=undefined}).catch(()=>{/* System metadata must not affect an established connection. */})
+  }
+  connect(id: string, credentials: Credentials, privateKey?: Buffer, hardware?:HardwareIdentity) {
+    const s=this.get(id)
+    if (s.client) throw new Error('会话已开始，请创建新会话重连')
+    if (s.host.auth === 'key' && !privateKey && !hardware) throw new Error('请选择私钥文件')
+    const client = new Client(); s.client=client
+    const fail=(message: string) => { if (!this.sessions.has(id) || s.state === 'error' || s.state === 'closed') return; this.state(id,'error',message); client.destroy() }
+    s.fail=fail
+    if(hardware)s.hardware=new FidoAgent(hardware,()=>{
+      this.state(id,'authenticating','请输入 YubiKey 的 FIDO2 PIN')
+      this.emit({id,type:'fido-pin'})
+    },()=>this.state(id,'authenticating',yubikeyTouchPrompt),()=>this.state(id,'authenticating',yubikeyInsertPrompt))
+    this.state(id,'connecting','正在连接服务器')
+    client.on('error',(error: Error & {level?: string; code?: string}) => {
+      const message = hardware && error.level==='agent' ? error.message : hardware && error.level==='client-authentication' ? '服务器未接受 YubiKey 公钥，请检查登录账号和 authorized_keys' : error.level === 'client-authentication' ? '认证失败，请检查用户名、密码或私钥' : error.code === 'ECONNREFUSED' ? '连接被拒绝，请检查地址、端口和 SSH 服务' : error.code === 'ENOTFOUND' ? '无法解析主机地址' : error.level === 'client-timeout' || error.code === 'ETIMEDOUT' ? '连接超时，请检查网络和防火墙' : 'SSH 连接失败，请检查网络、认证信息或私钥格式'
+      fail(message)
+    })
+    client.on('end',()=>{if(s.state!=='error'&&s.state!=='closed'){this.state(id,'closed','服务器已结束连接，请重新连接');client.destroy()}})
+    client.on('close',() => { if (s.state !== 'error' && s.state !== 'closed') this.state(id,'closed','连接已断开') })
+    client.on('ready',() => {
+      this.releaseLogin(s)
+      if (!this.sessions.has(id) || s.state === 'closed' || s.state === 'error') return
+      if (s.mode === 'sftp') { this.state(id,'connected','SSH 已认证，等待打开 SFTP'); this.detectSystem(id,s); return }
+      this.state(id,'authenticating','认证成功，正在打开终端')
+      const pty = {term:'xterm-256color',cols:s.cols,rows:s.rows}
+      const receiveShell = (error: Error | undefined, channel: ClientChannel) => {
+        if (error) { fail('无法打开远程交互终端'); return }
+        if (!this.sessions.has(id) || s.state === 'closed' || s.state === 'error') {channel.destroy();return}
+        s.channel=channel
+        this.state(id,'connected','已连接')
+        const output = (chunk: Buffer) => {
+          if(this.sessions.get(id)!==s||s.state!=='connected')return
+          if (chunk.length) {
+            const tail = chunk.subarray(-1024).toString('latin1')
+            s.promptLine = ((s.promptLine ?? '') + tail).slice(-1024).split('\n').pop()
+          }
+          for(let i=0;i<chunk.length;i+=32768){const part=chunk.subarray(i,i+32768);s.pending+=part.length;this.emit({id,type:'data',data:part.toString('base64'),bytes:part.length})}
+          if(s.pending>262144){channel.pause();channel.stderr.pause()}
+        }
+        channel.on('data',(chunk:Buffer)=>output(s.firewallCapture?.output(chunk) ?? chunk));channel.stderr.on('data',output)
+        channel.on('error',()=>fail('终端通道异常'))
+        channel.on('close',()=>{if(s.state!=='error' && s.state!=='closed')this.state(id,'closed','远程终端已退出');client.end()})
+        this.detectSystem(id,s)
+      }
+      if(hardware?.sudo && s.hardware){
+        const sudo = new SudoAgent(s.hardware.selectedIdentity,()=>sudoNamespace(s.hostKey!,s.host.username),stage=>this.emit({id,type:'elevation',stage}))
+        s.sudoAgent=sudo
+        s.hardware.getStream=cb=>sudo.stream(cb)
+      }
+      const shellOptions = {agentForward:true, env:{}}
+      if(s.sudoAgent)client.shell(pty,shellOptions,(error,channel)=>{
+        if(error && s.state==='authenticating')client.shell(pty,receiveShell)
+        else receiveShell(error,channel)
+      })
+      else client.shell(pty,receiveShell)
+    })
+    try {
+      let software:SoftwareSudoAgent|undefined
+      if (this.elevationKeys && !hardware && privateKey && s.host.auth==='key' && s.mode==='terminal') {
+        software=SoftwareSudoAgent.prepare(id,privateKey,credentials.passphrase,this.elevationKeys,
+          ()=>s.state==='connected' && s.hostKey ? sudoNamespace(s.hostKey,s.host.username) : undefined,
+          requestId=>this.emit({id,type:'software-elevation',requestId}))
+        s.sudoAgent=software
+      }
+      const options:ConnectConfig & {registerAuthCleanup(clear:()=>void):void} = {
+        registerAuthCleanup:clear=>{s.clearAuth=clear},
+        host:s.host.address,port:s.host.port,username:s.host.username, ...(s.hardware ? {agent:s.hardware,authHandler:(methods,partial)=>s.hardware?.nextAuthentication(methods,partial)??false} : s.host.auth==='key' ? {privateKey,passphrase:credentials.passphrase,...(software ? {agent:software,authHandler:['publickey' as const]} : {})} : {password:credentials.password}), readyTimeout:120000,keepaliveInterval:15000,keepaliveCountMax:3,
+        hostVerifier: (key: Buffer, callback: (valid: boolean) => void) => {
+          if(this.sessions.get(id)!==s||s.state==='closed'||s.state==='error'){callback(false);return}
+          this.state(id,'verifying','正在校验服务器指纹')
+          void this.verify(s.host,key).then(ok=>{if(!this.sessions.has(id)||s.state==='closed'||s.state==='error'){callback(false);return}if(!ok){fail('已取消服务器身份确认');callback(false);return}s.hostKey=Buffer.from(key);this.state(id,'authenticating','正在进行身份验证');callback(true)}).catch(error=>{fail(error instanceof Error ? error.message : '服务器身份验证失败');callback(false)})
+        }
+      }
+      try { client.connect(options) }
+      finally { options.password=undefined; options.privateKey=undefined; options.passphrase=undefined }
+    } catch {fail('无法启动 SSH 连接，请检查私钥格式和口令')}
+  }
+  answerElevation(id:string,requestId:string,password:string|null){
+    const agent=this.get(id).sudoAgent
+    if(!(agent instanceof SoftwareSudoAgent))throw new Error('当前会话没有普通密钥提权请求')
+    return agent.answer(requestId,password)
+  }
+  submitPin(id:string,pin:string){
+    const session=this.get(id)
+    if(session.portLogin){if(pin)session.portLogin.agent?.submitPin(pin);else session.portLogin.cancel();return}
+    if(session.state==='connected' && session.sudoAgent instanceof SudoAgent){session.sudoAgent.submitPin(pin);return}
+    if(!session.hardware)throw new Error('YubiKey 认证已结束')
+    session.hardware.submitPin(pin)
+    this.state(id,'authenticating','请插入所选 YubiKey')
+  }
+  lock(){
+    for(const session of this.sessions.values()){session.shellRootVerified=false;session.operations?.get('softwareInstall')?.abort();session.operations?.get('applyTuning')?.abort();session.operations?.get('directories')?.abort();session.operations?.get('firewall')?.abort();session.operations?.get('apply')?.abort();session.portLogin?.cancel();session.terminalAccount?.abort();session.sudoAgent?.cancel();session.hardware?.clearPin()}
+  }
+  write(id: string,data: string) {
+    const s=this.get(id);if(s.state!=='connected'||!s.channel)throw new Error('终端尚未连接')
+    if (data.includes('\x03')) s.firewallCapture?.interrupt()
+    if (data && !/^\x1b\[[IO]$/.test(data)) {
+      s.inputRevision = (s.inputRevision ?? 0) + 1
+      s.editingInput = !/[\r\n\x03]$/.test(data)
+      s.promptLine = ''
+    }
+    if(s.shellRootVerified && /[\r\n\x03\x04]/.test(data)) {
+      s.shellRootVerified=false
+      this.emit({id,type:'account-shell-changed'})
+    }
+    const bytes=Buffer.byteLength(data);if(bytes>65536||s.inputBytes+bytes>262144)throw new Error('输入过多，请稍后重试')
+    const failed=()=>{s.fail?.('终端通道已失效，请重新连接');return new Error('终端通道已失效，请重新连接')}
+    if(s.channel.destroyed||s.channel.writable===false)throw failed()
+    s.inputBytes+=bytes
+    try{s.channel.write(data,(error?:Error|null)=>{s.inputBytes=Math.max(0,s.inputBytes-bytes);if(error&&this.sessions.get(id)===s)failed()})}
+    catch{s.inputBytes=Math.max(0,s.inputBytes-bytes);throw failed()}
+  }
+  resize(id: string,cols: number,rows: number){const s=this.get(id);s.cols=cols;s.rows=rows;if(s.state==='connected')s.channel?.setWindow(rows,cols,0,0)}
+  ack(id: string,bytes: number){const s=this.sessions.get(id);if(!s)return;s.pending=Math.max(0,s.pending-bytes);if(s.pending<131072){s.channel?.resume();s.channel?.stderr.resume()}}
+  close(id: string){const s=this.sessions.get(id);if(!s)return;this.state(id,'closed','连接已关闭');this.sessions.delete(id);s.channel?.destroy();s.client?.destroy()}
+  host(id:string){return {...this.get(id).host}}
+  private async verifyPortLogin(id:string,session:Session,port:number,username:string,ids:string[]) {
+    if(!session.hostKey || session.state!=='connected')throw new Error('新端口登录会话不可用')
+    const selected=accountLoginKeys(ids)
+    const identity=isFidoReference(selected[0]) ? this.loginHardware?.(selected) : undefined
+    const progress=(stage:ElevationStage)=>this.emit({id,type:'elevation',stage,login:username+'@'+session.host.address+':'+port})
+    const agent=identity ? new FidoAgent(identity,()=>progress('pin'),()=>progress('touch'),()=>progress('insert')) : undefined
+    const controller=new AbortController()
+    session.sudoAgent?.pause()
+    session.portLogin={agent,cancel:()=>controller.abort()}
+    try {
+      const auth=agent ?? await this.loginSoftware?.({...session.host,port,username,auth:'key'},selected[0])
+      if(!auth)throw new Error('新端口登录凭据不可用')
+      await authenticateSshPort(session.host,port,username,session.hostKey,auth,controller.signal)
+    } finally {
+      session.portLogin=undefined
+      session.sudoAgent?.resume()
+      if(agent)progress('closed')
+    }
+  }
+  private checkTerminalRevision(session: Session, revision: number | undefined) {
+    if (session.state !== 'connected' || session.inputRevision !== revision)
+      throw new Error('终端正在使用或会话已变化，请回到原主机后重试')
+  }
+  private async checkOperationTarget(session: Session) {
+    const revision = session.inputRevision, client = session.client
+    if (!client || !session.channel || session.state !== 'connected') throw new Error('请先连接 SSH 终端')
+    const uid = await foregroundShellUid(client)
+    this.checkTerminalRevision(session,revision)
+    return uid
+  }
+  private async accountSession(id: string) {
+    const session = this.get(id)
+    if (session.mode !== 'terminal' || session.state !== 'connected' || !session.client) throw new Error('请先连接 SSH 终端')
+    await this.checkOperationTarget(session)
+    const saveRoot = this.saveRotatedRoot
+    if (!saveRoot || !this.rootDraft) throw new Error('主机凭据库不可用')
+    session.accounts ??= new LinuxAccountOperations((password,login) => saveRoot(session.host,password,login), {
+      current:session.host.port,probe:(port,username,key)=>probeSshPort(session.host,port,username,key,session.hostKey!),
+      login:(port,username,ids)=>this.verifyPortLogin(id,session,port,username,ids)
+    },this.rootDraft(id))
+    return {operations: session.accounts, client: session.client}
+  }
+  async isRootSession(id:string){return isRootSession((await this.accountSession(id)).client)}
+  async loginAccountAdminEnabled(id:string) {
+    const session=this.get(id)
+    if(session.state!=='connected' || !session.client || !session.hostKey) throw new Error('请先连接 SSH 终端')
+    const user=session.host.username
+    await this.checkOperationTarget(session)
+    return loginAccountAdminEnabled(session.client,user,sudoNamespace(session.hostKey,user))
+  }
+  async terminalAccountRoot(id:string) {
+    const session=this.get(id)
+    if(session.state!=='connected' || !session.client || !session.channel || session.terminalAccount) throw new Error('当前终端不可用或正在配置账户')
+    session.shellRootVerified=false
+    const revision=session.inputRevision
+    const verified=await terminalIsRoot(session.client)
+    this.checkTerminalRevision(session,revision)
+    session.shellRootVerified=verified
+    return verified
+  }
+  async configureLoginAccount(id:string, username:string, keys:string[], admin:boolean) {
+    const session=this.get(id)
+    const {client}=await this.accountSession(id)
+    if(!session.channel || !session.hostKey || username!==session.host.username || username==='root' || session.terminalAccount)
+      throw new Error('请在当前 SSH 登录账号的终端配置已有账户')
+    if(!session.shellRootVerified)throw new Error('请先刷新当前终端的 root 权限')
+    session.shellRootVerified=false
+    const channel=session.channel, revision=session.inputRevision, controller=new AbortController()
+    session.terminalAccount=controller
+    try {
+      const {users}=await listLinuxUsers(client)
+      const user=users.find(item=>item.username===username && item.status==='ok')
+      if(!user)throw new Error('请选择当前登录的本地普通账户')
+      controller.signal.throwIfAborted()
+      const script=existingAccountScript(username,String(user.uid),keys,admin,sudoNamespace(session.hostKey,username))
+      const code=await runTerminalAccountScript(client,channel,username,script,controller.signal,()=>this.emit({id,type:'account-command-ready'}),()=>this.checkTerminalRevision(session,revision))
+      if (code===20) throw new Error('当前终端已退出 root，请重新提权并刷新')
+      if (code===35) throw new Error('DSA 密钥不支持此账户的提权策略')
+      if (code!==0) throw new Error('配置未完成，请检查终端输出后重试')
+    } finally {session.terminalAccount=undefined}
+  }
+  async operation(id:string,kind:OpsKind,input:unknown) {
+    const session=this.get(id)
+    if(session.mode!=='terminal'||session.state!=='connected'||!session.client)throw new Error('请先连接 SSH 终端')
+    const tasks=session.operations??=new Map()
+    const taskKey = kind === 'setZoneTarget' ? 'apply' : kind === 'softwareRemove' ? 'softwareInstall' : kind
+    if(kind==='unitConfig'||kind==='softwareVersions'||kind==='softwareInventory')tasks.get(taskKey)?.abort()
+    else if(tasks.has(taskKey))throw new Error('该工具正在执行，请稍后重试')
+    const controller=new AbortController()
+    tasks.set(taskKey,controller)
+    try {
+      const uid = await this.checkOperationTarget(session)
+      controller.signal.throwIfAborted()
+      if (kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
+        const payload = {...(input as object), login:session.host.username}
+        if (kind === 'tuning') {
+          const info = await runOperation(session.client,kind,payload,controller.signal)
+          return {...info,root:uid==='0'}
+        }
+        if (kind === 'applyTuning' && uid !== '0') throw new Error(terminalRootRequired)
+        const elevated = session.host.username !== 'root' && uid === '0'
+          && (kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
+        if (!elevated) return await runOperation(session.client,kind,payload,controller.signal)
+        const channel = session.channel, revision = session.inputRevision
+        if (!channel || session.terminalAccount) throw new Error('当前终端正忙，请稍后重试')
+        const ensureIdle = () => {
+          controller.signal.throwIfAborted()
+          this.checkTerminalRevision(session,revision)
+          if (session.editingInput || !atFirewallShellPrompt(session.promptLine ?? ''))
+            throw new Error('请回到空闲的 root 提示符后重试')
+        }
+        ensureIdle()
+        session.terminalAccount=controller
+        try {
+          const script = tuningTerminalScript(kind,payload)
+          const result = await withVerifiedTerminalScript(session.client,session.host.username,script,controller.signal,command=>{
+            ensureIdle()
+            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,'tuning')
+          })
+          if (result.code) throw new Error('远端操作未完成，请刷新后检查实际状态')
+          return parseOperationResult<OpsResponse[typeof kind]>(result.output)
+        } finally { session.firewallCapture=undefined; session.terminalAccount=undefined }
+      }
+      if (kind === 'softwareInventory') {
+        const inventory = await runOperation(session.client,kind,undefined,controller.signal)
+        return {...inventory,terminalRoot:uid==='busy' ? null : uid==='0'}
+      }
+      if (kind === 'softwareInstall' || kind === 'softwareRemove') {
+        const requireRoot=(foreground:string)=>{
+          if(foreground==='busy')throw new Error('当前终端正在运行其他程序，请回到空闲 Shell 再管理软件')
+          if(foreground!=='0')throw new Error(terminalRootRequired)
+        }
+        requireRoot(uid)
+        const product=softwareProduct(input), client=session.client, revision=session.inputRevision
+        const ensureIdle=()=>{
+          controller.signal.throwIfAborted()
+          if(session.state!=='connected'||!session.channel||session.terminalAccount||session.editingInput
+            ||session.inputRevision!==revision||!atFirewallShellPrompt(session.promptLine??''))
+            throw new Error('请先回到当前终端的空白 Shell 提示符，再提交软件操作')
+        }
+        ensureIdle()
+        const catalog=kind==='softwareInstall' ? await runOperation(client,'softwareVersions',{product},controller.signal) : undefined
+        const removal=kind==='softwareRemove' ? removeCommand(input as SoftwareRemoval,await runOperation(client,'softwareInventory',undefined,controller.signal)) : undefined
+        const submit=async(command:string)=>{
+          ensureIdle()
+          requireRoot(await foregroundShellUid(client))
+          ensureIdle()
+          if(kind==='softwareInstall')
+            await waitForInstall(session.channel!,command,value=>this.write(id,value+'\r'),controller.signal)
+          else this.write(id,command+'\r')
+        }
+        if(catalog)await submitOfficialInstall(client,reviewedInstall(input as SoftwareSelection,catalog),submit)
+        else if(removal)await submit(removal)
+        return kind==='softwareInstall'?{installed:true}:{submitted:true}
+      }
+      if (kind === 'apply') {
+        const request = input as {enable?:boolean;useTerminal?:boolean}
+        const token = request?.enable === true ? randomBytes(32).toString('hex') : undefined
+        if (token && !session.hostKey) throw new Error('缺少当前 SSH 主机指纹，无法验证启用后的连接')
+        const payload = {...request,token}
+        const revision = session.inputRevision
+        let result
+        if (request?.useTerminal || (token && !await isRootSession(session.client))) {
+          if (!session.channel || session.terminalAccount) throw new Error('当前终端正忙，请稍后重试')
+          session.terminalAccount=controller
+          try {
+            if (!await terminalIsRoot(session.client)) throw new Error(terminalRootRequired)
+            const checkPrompt=()=>{
+              controller.signal.throwIfAborted()
+              if (session.editingInput || revision!==session.inputRevision || !atFirewallShellPrompt(session.promptLine ?? ''))
+                throw new Error('请回到空白的 root 提示符后重新审查')
+            }
+            checkPrompt()
+            result=await applyInRootTerminal(session.client,session.channel,session.host.username,payload,controller.signal,
+              capture=>{session.firewallCapture=capture},checkPrompt)
+          } finally {session.firewallCapture=undefined;session.terminalAccount=undefined}
+        } else {
+          result=await runOperation(session.client,'apply',payload,controller.signal)
+        }
+        if (token && !result.error)
+          await confirmFirewallConnection(session.client,session.host,session.hostKey!,token,controller.signal)
+        return result
+      }
+      if (kind === 'directories') {
+        const client = session.client, channel = session.channel, signal = controller.signal
+        const revision = session.inputRevision
+        const idle = () => !session.editingInput && session.inputRevision === revision && atFirewallShellPrompt(session.promptLine ?? '')
+        if (channel && session.host.username !== 'root' && !session.terminalAccount && idle()
+          && await terminalIsRoot(client).catch(() => false)) {
+          signal.throwIfAborted()
+          if (session.terminalAccount || !idle()) throw new Error('请回到空闲的 root 提示符后重新扫描')
+          session.terminalAccount = controller
+          try {
+            const script = directoryScanScript(input)
+            const result = await withVerifiedTerminalScript(client,session.host.username,script,signal,command => {
+              if (!idle()) throw new Error('终端输入已变化，请重新扫描')
+              return runTerminalCommand(channel,signal,command,capture => { session.firewallCapture = capture },120000,'scan')
+            })
+            if (result.code === 20) throw new Error('当前终端已退出 root，请重新扫描')
+            if (result.code) throw new Error('目录扫描未完成，请检查远端环境后重试')
+            return parseOperationResult<OpsResponse['directories']>(result.output)
+          } finally { session.firewallCapture = undefined; session.terminalAccount = undefined }
+        }
+        try { return await runOperation(client,kind,input,signal) }
+        catch (error) {
+          if (session.host.username !== 'root' && error instanceof Error && error.message.includes('Permission denied'))
+            throw new Error('SSH 登录账户无权读取部分目录。请在当前终端切换到 root，回到空闲提示符后重新扫描。')
+          throw error
+        }
+      }
+      if (kind !== 'firewall') return await runOperation(session.client,kind,input,controller.signal)
+      const inputRevision = session.inputRevision
+      const info = await runOperation(session.client,'firewall',undefined,controller.signal)
+      if (!info.terminalOnly || (input as {useTerminal?:boolean})?.useTerminal !== true) return info
+      controller.signal.throwIfAborted()
+      const channel = session.channel
+      if (!channel || session.terminalAccount) throw new Error('当前终端正忙，请稍后刷新')
+      session.terminalAccount = controller
+      try {
+        if (!await terminalIsRoot(session.client)) return info
+        if (session.editingInput) throw new Error('请先完成或取消当前输入，再刷新防火墙')
+        if (session.inputRevision !== inputRevision || !atFirewallShellPrompt(session.promptLine ?? ''))
+          throw new Error('当前终端正在使用或无法识别 Shell 提示符，请稍后刷新')
+        const status = await readTerminalFirewall(channel,controller.signal,info.manager,capture=>{
+          session.firewallCapture=capture
+        })
+        if (info.manager === 'firewalld') {
+          const offline=status.startsWith('TD_OFFLINE\n')
+          const [zoneData, policies] = status.replace(/^TD_OFFLINE\n/,'').split('\nTD_POLICIES')
+          const [zoneStatus, zones] = zoneData.split('\nTD_ZONES\n')
+          return {...info,status:zoneStatus,zoneStatus:zones,policies:policies?.trim(),active:!offline && !!zoneStatus,zone:zoneStatus.split(/\s+/)[0] || undefined}
+        }
+        return {...info,status,active:status.startsWith('Status: active')}
+      } finally { session.firewallCapture=undefined; session.terminalAccount = undefined }
+    }
+    finally{if(tasks.get(taskKey)===controller)tasks.delete(taskKey)}
+  }
+  cancelScan(id:string){this.get(id).operations?.get('directories')?.abort()}
+  async listLinuxUsers(id:string){
+    const session=this.get(id)
+    const list=await listLinuxUsers((await this.accountSession(id)).client)
+    const login=list.users.find(user=>user.username===session.host.username)
+    if(login?.status==='ok') login.status='login'
+    return list
+  }
+  async removeLinuxUser(id:string,user:LinuxUser,directRoot:boolean){
+    const session=this.get(id), {client}=await this.accountSession(id)
+    if (user.username===session.host.username) throw new Error('当前 SSH 登录账号正在使用')
+    if (directRoot) return removeLinuxUser(client,user)
+    if (!session.channel || session.terminalAccount) throw new Error('当前终端不可用或正在处理账户')
+    const revision=session.inputRevision, controller=new AbortController()
+    session.terminalAccount=controller
+    session.shellRootVerified=false
+    try {
+      if (!await terminalIsRoot(client)) throw new Error(terminalRootRequired)
+      controller.signal.throwIfAborted()
+      const code=await runTerminalAccountScript(client,session.channel,session.host.username,terminalCleanupScript(user),
+        controller.signal,()=>this.emit({id,type:'cleanup-command-ready'}),()=>this.checkTerminalRevision(session,revision))
+      checkCleanupResult(code)
+    } finally {session.terminalAccount=undefined}
+  }
+  async createAccount(id: string, input: LinuxAccountInput, publicKeys: string[]) {
+    const {operations, client} = await this.accountSession(id)
+    return operations.create(client, input, publicKeys, sudoNamespace(this.get(id).hostKey!, input.username))
+  }
+  async enableAccountSu(id: string, username: string) {
+    const {operations, client} = await this.accountSession(id)
+    return operations.enableSu(client, username, sudoNamespace(this.get(id).hostKey!, username))
+  }
+  async retryAccountKey(id: string, username: string, rootPassword: string) {
+    const {operations, client} = await this.accountSession(id)
+    return operations.retry(client, username, rootPassword)
+  }
+  getSftp(id: string): Promise<SFTPWrapper> {
+    const session = this.get(id), client = session.client
+    if (session.state !== 'connected' || !client) throw new Error('请先连接 SSH 会话')
+    if (session.sftp) return session.sftp
+    const pending = new Promise<SFTPWrapper>((resolve, reject) => {
+      client.sftp((error, channel) => {
+        if (error) { reject(new Error('服务器未提供 SFTP 服务')); return }
+        if (session.state !== 'connected') { channel.end(); reject(new Error('SSH 会话已断开')); return }
+        channel.on('error', () => {})
+        channel.once('close', () => { if (session.sftp === pending) session.sftp = undefined })
+        resolve(channel)
+      })
+    })
+    session.sftp = pending
+    void pending.catch(() => { if (session.sftp === pending) session.sftp = undefined })
+    return pending
+  }
+  hasActive(){return [...this.sessions.values()].some(s=>!['idle','closed','error'].includes(s.state))}
+  closeAll(){for(const id of this.sessions.keys())this.close(id)}
+}

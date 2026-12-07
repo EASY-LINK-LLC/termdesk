@@ -1,0 +1,762 @@
+import {accountInfo,saveAccount,savedProfile,removeAccount,listVmrack,makeProfile,readVmrackRecord,vmrackDocument} from './vmrack'
+import { app, BrowserWindow, ipcMain, dialog, shell, powerMonitor, safeStorage } from 'electron'
+import { execFile } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { basename, dirname, join, resolve } from 'node:path'
+import { mkdir, readFile, writeFile, rename, stat, realpath } from 'node:fs/promises'
+import { mergeWorkspace } from '../shared/workspaceMerge'
+import { createEmptyWorkspace, isSshHost, parseWorkspace, type Host } from '../shared/model'
+import type { WindowBootstrap } from '../shared/window'
+import { createRdpService, type RdpRuntime } from './rdp'
+import { validateAccountInput } from './linuxAccount'
+import type { LinuxAccountInput, LinuxAccountResult } from '../shared/linuxAccount'
+import { listFidoCredentials, rememberFidoCredentials, type StoredResidentCredential } from './fidoCredentials'
+import { isFidoReference } from '../shared/vault'
+import type { HardwareIdentity } from './fidoAgent'
+import { matchFido, manageFido, signFido, waitForFido } from './fido'
+import { Vault } from './vault'
+import { takeVaultPrivateKey } from './vaultInput'
+import { SecureNative, type HardwareKey } from './secureNative'
+import { WorkspaceDatabase } from './workspaceDatabase'
+import { SecurityManager } from './security'
+import { taskLabels, YUBIKEY_ERROR_PRESENTED, type YubiKeyPromptEvent, type YubiKeyRole, type SecurityTask, type SecurityState } from '../shared/security'
+import { Snippets } from './snippets'
+import { FileService, localHomeDirectory, localFileName } from './files'
+import { FinderDragController, loadFinderDragBridge, type FinderDragBridge } from './finderDrag'
+import { readHistory } from './history'
+import { SerialSessions } from './serial'
+import { HostSystems } from './hostSystems'
+import { HostTrust, SshSessions } from './ssh'
+import type { Credentials } from '../shared/ssh'
+function fidoRoot(){return app.isPackaged?join(process.resourcesPath,'fido2'):join(app.getAppPath(),'native/fido2')}
+app.setName('TermDesk')
+const MAX_WINDOWS=8,MAX_PROCESS_SESSIONS=128
+interface WindowContext {
+ window:BrowserWindow; rdp:RdpRuntime; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
+}
+const contexts=new Map<number,WindowContext>()
+const cleanupTasks=new Set<Promise<void>>()
+const trustOwner=new AsyncLocalStorage<{context:WindowContext;revision:number;accessRevision:number}>()
+let queue:Promise<void>=Promise.resolve()
+let trust:HostTrust
+let vault:Vault
+let snippets:Snippets
+let security:WorkspaceDatabase
+const pairDrafts=new Map<number,HardwareKey[]>()
+const imports=new Map<number,ReturnType<WorkspaceDatabase['inspectBackup']>>()
+let workspaceRevision=0
+let flow:{owner:WindowContext; kind:SecurityTask; token:string; abort:AbortController}|undefined
+interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; elevationTarget?:string; promptId?:string; fidoAbort?:AbortController; cancelled?:boolean }
+let securityOwner:SecurityRequest|undefined
+function sendKeyPrompt(request:SecurityRequest, event:YubiKeyPromptEvent) {
+ if(current(request.context,request.revision))request.context.window.webContents.send('security:yubikey-prompt',event)
+}
+function beginKeyPrompt() {
+ const request=securityOwner
+ if(!request)throw new Error('没有正在进行的安全操作')
+ const id=randomUUID()
+ request.promptId=id
+ sendKeyPrompt(request,{id,stage:'insert',role:request.role,elevationTarget:request.elevationTarget})
+ return () => {
+  if(securityOwner===request&&!request.cancelled)sendKeyPrompt(request,{id,stage:'touch'})
+ }
+}
+let restarting=false
+let hostSystems:HostSystems
+let platformAccess=new AbortController()
+let securityRevision=0
+let idleTimer:ReturnType<typeof setInterval>|undefined
+const unlockWaiters=new Set<()=>void>()
+const confirmations=new Map<AbortController,WindowContext>()
+let finderDragBridge:FinderDragBridge|null=null
+function traceNativeDrag(stage:string,token:string,detail=''){if(process.env.ELECTRON_RENDERER_URL)console.info('[finder-drag]',stage,token.slice(0,8),detail)}
+function validHost(host:unknown):Host { return parseWorkspace({version:1,hosts:[host],groups:(host as {group?:string})?.group?[(host as {group:string}).group]:[],theme:'dark',demo:false}).hosts[0] }
+function alive(context:WindowContext){return !context.window.isDestroyed()&&!context.window.webContents.isDestroyed()&&contexts.get(context.window.webContents.id)===context}
+function current(context:WindowContext,revision:number){return alive(context)&&context.revision===revision}
+function requireCurrent(context:WindowContext,revision:number,accessRevision=securityRevision){if(!current(context,revision))throw new Error('窗口已关闭或页面已重新载入');security.assertUnlocked();if(accessRevision!==securityRevision)throw new Error('应用已锁定，请解锁后重新操作')}
+function check(event:Electron.IpcMainInvokeEvent|Electron.IpcMainEvent,allowLocked=false):WindowContext {
+ const context=contexts.get(event.sender.id)
+ if(restarting||!context||!alive(context)||event.sender!==context.window.webContents||event.senderFrame!==context.window.webContents.mainFrame)throw new Error('不允许的调用来源')
+ if(!allowLocked){if(!security)throw new Error('安全存储尚未就绪');security.assertUnlocked()}
+ return context
+}
+function windowSecurity(context:WindowContext,state=security.status()):SecurityState{
+ return {...state,otherTask:flow&&flow.owner!==context?flow.kind:undefined}
+}
+function broadcastSecurity(state=security.status()){
+ for(const context of contexts.values())if(alive(context))context.window.webContents.send('security:state',windowSecurity(context,state))
+}
+function securityChanged(state:SecurityState){
+ for(const context of contexts.values())context.rdp.setSuspended(state.locked)
+ if(state.locked){platformAccess.abort();platformAccess=new AbortController();securityOwner?.fidoAbort?.abort();securityOwner=undefined;flow?.abort.abort();flow=undefined;pairDrafts.clear();imports.clear();securityRevision++;for(const controller of confirmations.keys())controller.abort();for(const context of contexts.values()){context.sessions.lock();for(const key of context.keyFiles.values())key.fill(0);context.keyFiles.clear()}}
+ broadcastSecurity(state)
+ if(!state.locked)wakeUnlockWaiters()
+}
+function wakeUnlockWaiters(){for(const wake of unlockWaiters)wake();unlockWaiters.clear()}
+async function waitForUnlock(context:WindowContext,revision:number,signal?:AbortSignal) {
+ while(current(context,revision)&&security.status().locked&&!signal?.aborted){
+  await new Promise<void>(resolve=>{
+   const wake=()=>{unlockWaiters.delete(wake);signal?.removeEventListener('abort',wake);resolve()}
+   unlockWaiters.add(wake);signal?.addEventListener('abort',wake,{once:true})
+  })
+ }
+ return current(context,revision)&&!signal?.aborted
+}
+async function confirmUnlocked(context:WindowContext,revision:number,options:Electron.MessageBoxOptions,resume=true):Promise<Electron.MessageBoxReturnValue>{
+ while(await waitForUnlock(context,revision)){
+  const controller=new AbortController(),accessRevision=securityRevision
+  confirmations.set(controller,context)
+  let result:Electron.MessageBoxReturnValue|undefined
+  context.modalDepth++;context.rdp.setObstructed(true)
+  try{result=await dialog.showMessageBox(context.window,{...options,signal:controller.signal})}
+  catch(error){if(accessRevision===securityRevision&&current(context,revision))throw error}
+  finally{confirmations.delete(controller);context.modalDepth--;context.rdp.setObstructed(context.rendererObstructed||context.modalDepth>0)}
+  if(!current(context,revision))break
+  if(accessRevision!==securityRevision){if(!resume)throw new Error('应用已锁定，请解锁后重新确认');continue}
+  if(result)return result
+ }
+ return{response:options.cancelId??0,checkboxChecked:false}
+}
+const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:migrate','security:pair','security:hardware','security:cancel','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
+// Accepted background reads/writes finish normally; user-granted capabilities and
+// clipboard/external-open actions must not survive a lock/unlock boundary.
+const epochBoundChannels=new Set(['vmrack:list','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
+const securityOperations=new Set(['ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:manage','security:setup','security:unlock','security:migrate','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
+const taskChannels=new Map<string,SecurityTask>([['database:select','import'],['database:import','import'],['database:export','export'],['security:pair','pair'],['security:hardware','pair'],['security:password','password']])
+const vaultMutations=new Set(['fido:manage','vault:save','vault:update','vault:generate','vault:unbind','vault:rename','vault:remove','vault:bind'])
+function notifyVaultChanged(owner:WindowContext){
+ if(!security.status().locked)for(const context of contexts.values()){
+  if(context!==owner&&alive(context))context.window.webContents.send('vault:changed')
+ }
+}
+function guardedHandle(channel:string,listener:(event:Electron.IpcMainInvokeEvent,...args:any[])=>unknown){
+ ipcMain.handle(channel,async(event,...args)=>{
+  const context=check(event,lockedChannels.has(channel)),revision=context.revision,accessRevision=securityRevision
+  // The hardware bridge has one cancellation signal. Only its owner may cancel it.
+  const exclusive=securityOperations.has(channel)
+  const kind=taskChannels.get(channel)
+  if(flow&&(exclusive||kind)&&flow.owner!==context)throw new Error('另一窗口正在'+taskLabels[flow.kind])
+  if(kind&&(!flow||flow.kind!==kind||flow.token!==args.pop()))throw new Error('操作已结束，请重新打开弹窗')
+  if(flow&&exclusive&&!kind)throw new Error('请先完成当前安全操作')
+  if(exclusive && securityOwner)throw new Error('已有安全操作正在进行，请稍后重试')
+  const role:YubiKeyRole = channel==='fido:manage'?'fido':channel==='security:pair' ? (args[0]==='backup'?'backup':'primary') : channel==='database:import'?'backup-file':'paired'
+  const request:SecurityRequest|undefined=exclusive?{context,revision,role}:undefined
+  if(request)securityOwner=request
+  try{
+   const result=await listener(event,...args)
+   if(epochBoundChannels.has(channel))requireCurrent(context,revision,accessRevision)
+   if(vaultMutations.has(channel))notifyVaultChanged(context)
+   if(request?.promptId)sendKeyPrompt(request,{id:request.promptId,stage:'closed'})
+   return result
+  }catch(error){
+   if(!request?.promptId)throw error
+   const id=request.promptId
+   if(request.cancelled||securityOwner!==request)sendKeyPrompt(request,{id,stage:'closed'})
+   else sendKeyPrompt(request,{id,stage:'failed',message:error instanceof Error?error.message:'YubiKey 操作失败'})
+   throw new Error(YUBIKEY_ERROR_PRESENTED)
+  }finally{if(request&&securityOwner===request)securityOwner=undefined}
+ })
+}
+function sshEndpoint(host:Host){const address=host.address.trim().toLowerCase().replace(/^\[|\]$/g,'').replace(/\.$/,'');try{return new URL('http://'+(address.includes(':')?'['+address+']':address)).hostname+':'+host.port}catch{return address+':'+host.port}}
+// A pending local save must finish before a second session rotates the same server.
+const rootRotations = new Map<string, {session:string; active:boolean}>()
+async function runAccountOperation(context:WindowContext,id:string,run:()=>Promise<LinuxAccountResult>) {
+ const endpoint = sshEndpoint(context.sessions.host(id))
+ const previous = rootRotations.get(endpoint)
+ if (previous && (previous.active || (previous.session !== id && [...contexts.values()].some(other => other.sessionIds.has(previous.session))))) {
+  throw new Error('该服务器有其他初始化操作，请先完成或关闭原会话')
+ }
+ const rotation = {session:id,active:true}
+ rootRotations.set(endpoint,rotation)
+ let pendingSave = previous?.session === id
+ try {
+  const result = await run()
+  pendingSave = Boolean(result.pendingStep)
+  return result
+ } finally {
+  rotation.active = false
+  if (!pendingSave || !context.sessionIds.has(id)) rootRotations.delete(endpoint)
+ }
+}
+function releaseAccountOperations(ids:Set<string>) {
+ for (const [endpoint,rotation] of rootRotations) {
+  if (!rotation.active && ids.has(rotation.session)) rootRotations.delete(endpoint)
+ }
+}
+function loginHardware(context:WindowContext,revision:number,entries:StoredResidentCredential[]):HardwareIdentity {
+ const root=fidoRoot(),runtime=join(app.getPath('userData'),'fido2-runtime')
+ const unlocked=async(signal:AbortSignal)=>{
+  if(!await waitForUnlock(context,revision,signal))throw new Error('窗口已关闭或操作已取消')
+  requireCurrent(context,revision)
+ }
+ const identity=(entry:typeof entries[number]):HardwareIdentity=>({
+  publicKey:entry.publicKey!,touchOnly:!entry.requiresPin,sudo:true,
+  waitForDevice:async signal=>{await unlocked(signal);return waitForFido(root,runtime,signal)},
+  sign:async(pin,challenge,signal,touch)=>{
+   await unlocked(signal)
+   signal.throwIfAborted()
+   return signFido(entry,pin,challenge,root,runtime,signal,touch)
+  }
+ })
+ const hardware=identity(entries[0])
+ if(entries.length>1)hardware.select=async(pin,signal)=>{
+  await unlocked(signal)
+  const matched=await matchFido(entries,pin,root,runtime,signal)
+  signal.throwIfAborted()
+  return identity(matched)
+ }
+ return hardware
+}
+function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:number){
+ let finderDrag:FinderDragController|undefined
+ const sessions=new SshSessions(event=>{
+  const context=owner();if(!current(context,revision))return
+  if(event.type==='system'){
+   void hostSystems.remember(sessions.host(event.id),event.system).catch(()=>{})
+   return
+  }
+  if(event.type==='state'&&['closed','error'].includes(event.state)){context.files.cancelSession(event.id);finderDrag?.cancelSession(event.id)}
+  window.webContents.send('ssh:event',event)
+ },async(target,key)=>{const context=owner(),accessRevision=securityRevision;if(!current(context,revision))return false;const accepted=await trustOwner.run({context,revision,accessRevision},()=>trust.verify(target,key));return accepted&&current(context,revision)}, async (host,password,login) => {
+  const created = await vault.saveRotatedRoot(host,password,login)
+  if (created) {
+   const snapshot = {data:created,revision:++workspaceRevision}
+   for (const target of contexts.values()) if (alive(target)) target.window.webContents.send('workspace:changed',snapshot)
+  }
+  for (const target of contexts.values()) if (alive(target)) target.window.webContents.send('vault:changed')
+ },id=>security.rootDraft(id), ids=>{
+  const available=listFidoCredentials(security)
+  const entries=ids.map(id=>available.find(e=>'fido:'+e.id===id)).filter((e):e is StoredResidentCredential=>Boolean(e?.handle && e.publicKey))
+  if(!entries.length)throw new Error('请先在密钥管理中读取所选 YubiKey，再重试新端口登录')
+  return loginHardware(owner(),revision,entries)
+ },async(host,id)=>{
+  const context=owner(),access=securityRevision
+  const key=await vault.resolveCredential(host,id)
+  requireCurrent(context,revision,access)
+  if(!key.privateKey)throw new Error('登录私钥不可用')
+  return {privateKey:key.privateKey,passphrase:key.passphrase}
+ },security)
+ const files=new FileService(id=>sessions.getSftp(id),transfer=>{const context=owner();if(current(context,revision))window.webContents.send('files:event',transfer)},async(message,detail)=>{
+  const context=owner();if(!await waitForUnlock(context,revision))return false
+  const result=await confirmUnlocked(context,revision,{type:'warning',message,detail,buttons:['取消','确认'],defaultId:0,cancelId:0,noLink:true})
+  return await waitForUnlock(context,revision)&&result.response===1
+ },undefined,(source,target)=>sshEndpoint(sessions.host(source))===sshEndpoint(sessions.host(target)),id=>sshEndpoint(sessions.host(id)))
+ if(finderDragBridge)finderDrag=new FinderDragController({bridge:finderDragBridge,files,nativeHandle:()=>window.getNativeWindowHandle(),verifySession:id=>{if(!current(owner(),revision))throw new Error('窗口已关闭或页面已重新载入');sessions.host(id)},trace:traceNativeDrag,notify:event=>{traceNativeDrag(event.type,event.token,event.type==='end'?(event.cancelled?'cancelled':'copy'):'');if(current(owner(),revision))window.webContents.send('files:native-drag-event',event)}})
+ const rdp=createRdpService(window,event=>{const context=owner();if(current(context,revision))window.webContents.send('rdp:event',event)},()=>{const context=owner();if(current(context,revision)&&!security.status().locked)security.activity()},security)
+ const serial = new SerialSessions(event => {
+   if (current(owner(), revision)) window.webContents.send('serial:event', event)
+ })
+ return{sessions,files,finderDrag,rdp,serial}
+}
+function cancelWindowSecurity(context:WindowContext){
+ context.selectionEpoch++
+ imports.delete(context.window.id)
+ pairDrafts.delete(context.window.id)
+ if(securityOwner?.context===context){securityOwner.fidoAbort?.abort();security.cancel();securityOwner=undefined}
+ if(flow?.owner===context){flow.abort.abort();flow=undefined;broadcastSecurity()}
+}
+function clearResources(context:WindowContext){
+ context.revision++
+ cancelWindowSecurity(context)
+ for(const [controller,owner] of confirmations)if(owner===context)controller.abort()
+ wakeUnlockWaiters()
+ const {files,sessions,keyFiles,sessionIds}=context
+ const rdpTask=context.rdp.dispose().catch(()=>{});cleanupTasks.add(rdpTask);void rdpTask.finally(()=>cleanupTasks.delete(rdpTask))
+ context.serial.closeAll()
+ context.finderDrag?.dispose()
+ files.cancelAll();sessions.closeAll();releaseAccountOperations(sessionIds);sessionIds.clear()
+ for(const buffer of keyFiles.values())buffer.fill(0)
+ keyFiles.clear()
+ const task=files.cleanupRemoteFiles().catch(()=>{})
+ cleanupTasks.add(task);void task.finally(()=>cleanupTasks.delete(task))
+ // A new document must never inherit capabilities or callbacks from the previous renderer.
+ if(alive(context)&&!quitCleanupStarted&&!context.window.isDestroyed()){Object.assign(context,createServices(()=>context,context.window,context.revision));context.keyFiles=new Map();context.sessionIds=new Set();context.rendererObstructed=false;context.modalDepth=0;context.rdp.setSuspended(security.status().locked)}
+}
+function createWindow(host?:Host):WindowContext {
+ if(contexts.size>=MAX_WINDOWS)throw new Error('最多打开 8 个工作区窗口，请先关闭不需要的窗口')
+ const window=new BrowserWindow({ width:1440,height:920,minWidth:900,minHeight:640,title:host?'TermDesk · '+host.name:'TermDesk',backgroundColor:'#13141D',titleBarStyle:process.platform==='darwin'?'hiddenInset':process.platform==='win32'?'hidden':'default',...(process.platform==='darwin'?{trafficLightPosition:{x:18,y:17}}:{}),...(process.platform==='win32'?{titleBarOverlay:{color:'#141729',symbolColor:'#8d91a5',height:48},autoHideMenuBar:true}:{}),webPreferences:{preload:join(__dirname,'../preload/index.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true} })
+ if(process.platform==='win32')window.setMenu(null)
+ let context:WindowContext
+ const services=createServices(()=>context,window,0)
+ context={window,...services,selectionEpoch:0,rendererObstructed:false,modalDepth:0,keyFiles:new Map(),sessionIds:new Set(),revision:0,windowTransitioning:false,bootstrap:host?{host:validHost(host)}:{}}
+ contexts.set(window.webContents.id,context)
+ context.rdp.setSuspended(security.status().locked)
+ const geometry=()=>{if(alive(context))window.webContents.send('window:geometry',{transitioning:context.windowTransitioning,minimized:window.isMinimized(),fullscreen:window.isFullScreen()})}
+ let geometryTimer:ReturnType<typeof setTimeout>|undefined
+ const beginGeometry=()=>{context.windowTransitioning=true;geometry()}
+ const finishGeometry=()=>{if(geometryTimer)clearTimeout(geometryTimer);context.windowTransitioning=false;geometry()}
+ window.on('will-resize',beginGeometry)
+ window.on('resize',()=>{beginGeometry();if(geometryTimer)clearTimeout(geometryTimer);geometryTimer=setTimeout(finishGeometry,180)})
+ window.on('enter-full-screen',finishGeometry);window.on('leave-full-screen',finishGeometry);window.on('restore',finishGeometry);window.on('minimize',geometry)
+ window.webContents.on('before-input-event',(event,input)=>{
+  if(process.platform==='darwin'&&input.type==='keyDown'&&input.meta&&input.control&&!input.alt&&!input.shift&&input.key.toLowerCase()==='f'){
+   event.preventDefault();if(!input.isAutoRepeat&&!context.windowTransitioning&&alive(context)){beginGeometry();window.setFullScreen(!window.isFullScreen())}
+  }
+ })
+ window.webContents.setWindowOpenHandler(()=>({action:'deny'}))
+ window.webContents.on('will-navigate',event=>event.preventDefault())
+ window.webContents.on('render-process-gone',()=>clearResources(context))
+ window.webContents.on('did-start-navigation',(_event,_url,_inPlace,isMainFrame)=>{if(isMainFrame)clearResources(context)})
+ const senderId=window.webContents.id
+ window.on('close',()=>{const task=context.rdp.dispose().catch(()=>{});cleanupTasks.add(task);void task.finally(()=>cleanupTasks.delete(task))})
+ window.on('closed',()=>{if(geometryTimer)clearTimeout(geometryTimer);contexts.delete(senderId);clearResources(context)})
+ if(process.env.ELECTRON_RENDERER_URL&&!app.isPackaged)void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+ else void window.loadFile(join(__dirname,'../renderer/index.html'))
+ return context
+}
+const ownsWorkspace=app.requestSingleInstanceLock()
+if(!ownsWorkspace)app.quit()
+else app.on('second-instance',()=>{const primary=[...contexts.values()].find(alive);if(primary){primary.window.restore();primary.window.show();primary.window.focus()}})
+app.whenReady().then(async () => {
+  if(!ownsWorkspace)return
+  finderDragBridge=loadFinderDragBridge([resolve(app.getAppPath(),'native/finder-drag.node'),resolve(process.resourcesPath,'native/finder-drag.node')])
+  app.setAppUserModelId('com.laya.termdesk')
+  const directory=app.getPath('userData')
+  // Bootstrap contains only validated host metadata; credentials stay in the shared vault.
+  guardedHandle('window:bootstrap',event=>check(event,true).bootstrap)
+  guardedHandle('window:create',()=>{createWindow()})
+  guardedHandle('window:duplicate',(event,host:unknown)=>{check(event);createWindow(validHost(host))})
+  guardedHandle('window:geometry',event=>{const {window,windowTransitioning}=check(event,true);return{transitioning:windowTransitioning,minimized:window!.isMinimized(),fullscreen:window!.isFullScreen()}})
+  guardedHandle('window:titlebar-colors',(event,value:unknown)=>{
+    const {window}=check(event,true)
+    if(process.platform!=='win32')return
+    if(!value||typeof value!=='object')throw new Error('窗口颜色无效')
+    const {color,symbolColor}=value as Record<string,unknown>
+    if(typeof color!=='string'||typeof symbolColor!=='string'||!/^#[0-9a-f]{6}$/i.test(color)||!/^#[0-9a-f]{6}$/i.test(symbolColor))throw new Error('窗口颜色无效')
+    window.setTitleBarOverlay({color,symbolColor,height:48})
+  })
+  function readWorkspace(){
+    const text=security.read('workspace-v1.json')
+    return text?parseWorkspace(JSON.parse(text)):null
+  }
+  const platformRecord=()=>readVmrackRecord(security.read(vmrackDocument))
+  function checkPlatformRevision(expected:unknown) {
+    const saved=platformRecord()
+    if(saved.revision!==expected)throw new Error('VMRack 账号已变化，请重新打开账号列表')
+    return saved
+  }
+  function savePlatform(context:WindowContext,value:ReturnType<typeof platformRecord>) {
+    security.write(vmrackDocument,JSON.stringify(value))
+    for(const other of contexts.values())if(other!==context&&alive(other))other.window.webContents.send('vmrack:changed')
+  }
+  guardedHandle('vmrack:connection',()=>accountInfo(platformRecord()))
+  guardedHandle('vmrack:developer',()=>shell.openExternal('https://www.vmrack.net/zh-CN/developer'))
+  guardedHandle('vmrack:list',async(event,expected:unknown,input:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const saved=checkPlatformRevision(expected)
+    const existing=typeof input==='string'
+    const profile=existing?savedProfile(saved,input):makeProfile(input,saved)
+    const signal=AbortSignal.any([platformAccess.signal,AbortSignal.timeout(60000)])
+    const servers=await listVmrack(profile,signal)
+    requireCurrent(context,revision,epoch)
+    checkPlatformRevision(expected)
+    const next=existing?saved:saveAccount(saved,profile)
+    if(!existing)savePlatform(context,next)
+    return {...accountInfo(next),servers}
+  })
+  guardedHandle('vmrack:disconnect',(event,expected:unknown,id:unknown)=>{
+    const saved=checkPlatformRevision(expected)
+    savePlatform(check(event),removeAccount(saved,id))
+  })
+  guardedHandle('workspace:load',()=>({revision:workspaceRevision,data:readWorkspace()}))
+  guardedHandle('workspace:save',(_event,value:unknown,original:unknown)=>{
+    const edit=parseWorkspace(value),base=parseWorkspace(original)
+    const operation=queue.then(()=>{
+      const data=mergeWorkspace(base,edit,readWorkspace()??createEmptyWorkspace())
+      security.write('workspace-v1.json',JSON.stringify(data))
+      const snapshot={data,revision:++workspaceRevision}
+      for(const context of contexts.values())if(alive(context))context.window.webContents.send('workspace:changed',snapshot)
+      return snapshot
+    })
+    queue=operation.then(()=>{},()=>{})
+    return operation
+  })
+  const vaultFile=join(app.getPath('userData'),'credentials-v1.json'),snippetsFile=join(app.getPath('userData'),'snippets-v1.json')
+  const legacy=new SecurityManager(join(app.getPath('userData'),'security-v1.json'),[vaultFile,snippetsFile],undefined,Date.now,
+    process.platform==='win32' ? encrypted=>safeStorage.decryptStringAsync(encrypted) : undefined)
+  const resource=app.isPackaged?join(process.resourcesPath,'security'):join(app.getAppPath(),'native/resources',process.platform+'-'+process.arch)
+  security=new WorkspaceDatabase(directory,new SecureNative(join(resource,process.platform==='win32'?'termdesk-security.exe':'termdesk-security'),beginKeyPrompt),legacy,securityChanged)
+  await security.initialize()
+  trust=new HostTrust(join(app.getPath('userData'),'known-hosts-v1.json'),async(address,fingerprint,previous)=>{
+    const owner=trustOwner.getStore();if(!owner||!current(owner.context,owner.revision))return false
+    const {context,revision}=owner
+    if(!await waitForUnlock(context,revision))return false
+    const result=await confirmUnlocked(context,revision,{type:'question',title:'确认服务器身份',message:previous?`服务器指纹发生变化：${address}`:`首次连接 ${address}`,detail:`${previous?`原指纹：\n${previous}\n\n新指纹：`:'服务器指纹：'}\n${fingerprint}\n\n请通过可信渠道核对指纹。确认后将保存在此设备。`,buttons:['取消',previous?'更新信任并连接':'信任并连接'],defaultId:0,cancelId:0,noLink:true})
+    return await waitForUnlock(context,revision)&&result.response===1
+  },security)
+  const idOf = (id: unknown) => { if(typeof id!=='string'||!/^[a-f0-9-]{36}$/.test(id))throw new Error('无效会话');return id }
+  guardedHandle('serial:list', event => check(event).serial.list())
+  guardedHandle('serial:open', (event, id, path, options) => {
+    const context = check(event), revision = context.revision, access = securityRevision
+    return context.serial.open(idOf(id), path, options, () => requireCurrent(context, revision, access))
+  })
+  guardedHandle('serial:write', (event, id, data) => check(event).serial.write(idOf(id), data))
+  guardedHandle('serial:close', (event, id) => check(event, true).serial.close(idOf(id)))
+  guardedHandle('ssh:create',(event,host,mode='terminal')=>{const context=check(event);if(mode!=='terminal'&&mode!=='sftp')throw new Error('连接模式无效');if([...contexts.values()].reduce((total,value)=>total+value.sessionIds.size,0)>=MAX_PROCESS_SESSIONS)throw new Error('最多同时保留 128 个 SSH 会话，请先关闭不需要的标签');const target=validHost(host);if(!isSshHost(target))throw new Error('请选择 SSH 主机');const id=context.sessions.create(target,mode);context.sessionIds.add(id);return id})
+  vault=new Vault(vaultFile,legacy.protector,security)
+  snippets=new Snippets(snippetsFile,legacy.protector,security)
+  hostSystems=new HostSystems(join(app.getPath('userData'),'host-systems-v1.json'),snapshot=>{
+   if(security.status().locked)return
+   for(const context of contexts.values())if(alive(context))context.window.webContents.send('host-systems:changed',snapshot)
+  },security)
+  guardedHandle('host-systems:list',event=>{check(event);return hostSystems.list()})
+  guardedHandle('security:status',event=>windowSecurity(check(event,true)))
+  guardedHandle('security:begin',(event,kind:SecurityTask,token:unknown)=>{
+    const owner=check(event,true)
+    if(!Object.hasOwn(taskLabels,kind)||typeof token!=='string'||!/^[a-f0-9-]{36}$/i.test(token))throw new Error('无效操作')
+    if(security.status().configured||kind==='export'||kind==='password')security.assertUnlocked()
+    if(flow)throw new Error('已有窗口正在'+taskLabels[flow.kind])
+    if(securityOwner)throw new Error('已有安全操作正在进行')
+    flow={owner,kind,token,abort:new AbortController()};broadcastSecurity()
+  })
+  guardedHandle('security:end',(event,token)=>{
+    const context=check(event,true)
+    if(flow?.owner===context&&flow.token===token)cancelWindowSecurity(context)
+  })
+  guardedHandle('security:focus',event=>{
+    check(event,true)
+    if(flow&&alive(flow.owner)){const win=flow.owner.window;if(win.isMinimized())win.restore();win.show();win.focus()}
+  })
+  guardedHandle('security:setup',(event,password,minutes)=>{check(event,true);return security.setup(password,minutes)})
+  guardedHandle('security:unlock',(event,password)=>{check(event,true);return security.unlock(password)})
+  guardedHandle('security:migrate',(_event,password)=>security.migrateAndUnlock(password))
+  const databaseContext=(event:Electron.IpcMainInvokeEvent)=>{
+   const context=check(event,true)
+   if(security.status().configured)security.assertUnlocked()
+   return context
+  }
+  guardedHandle('security:cancel',(event,id)=>{
+   const request=securityOwner
+   if(request && request.context===check(event,true) && typeof id==='string' && request.promptId===id && !request.cancelled){
+    request.cancelled=true
+    if(request.fidoAbort)request.fidoAbort.abort()
+    else security.cancel()
+   }
+  })
+  guardedHandle('security:pair',async(event,role)=>{
+   const {window}=databaseContext(event)
+   if(role!=='primary'&&role!=='backup')throw new Error('无效的钥匙角色')
+   if(role==='primary')pairDrafts.set(window.id,[])
+   const draft=pairDrafts.get(window.id)
+   if(!draft||draft.length!==(role==='primary'?0:1))throw new Error('请依次登记主钥匙和备用钥匙')
+   const key=await security.pair()
+   if(pairDrafts.get(window.id)!==draft||draft.some(old=>old.serial===key.serial||old.public===key.public))throw new Error('请插入不同的备用钥匙')
+   draft.push(key);return key.serial
+  })
+  guardedHandle('security:hardware',async(event,password,minutes)=>{
+   const {window}=databaseContext(event),keys=pairDrafts.get(window.id)
+   if(!keys||keys.length!==2)throw new Error('请先完成主备钥匙配对')
+   const pair:[HardwareKey,HardwareKey]=[keys[0],keys[1]]
+   const state=security.status().configured?await security.changeMode(password,pair):await security.setupHardware(pair,minutes)
+   pairDrafts.delete(window.id);return state
+  })
+  guardedHandle('database:open-directory', async event => {
+    databaseContext(event)
+    if (await shell.openPath(dirname(security.file))) throw new Error('无法打开数据库目录')
+  })
+  guardedHandle('database:export',async event=>{
+   const context=databaseContext(event),{window}=context
+   const epoch=securityRevision, selection=context.selectionEpoch
+   const now = new Date()
+   const twoDigits = (value: number) => String(value).padStart(2, '0')
+   const date = [now.getFullYear(), twoDigits(now.getMonth() + 1), twoDigits(now.getDate())].join('-')
+   const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(twoDigits).join('-')
+   const selected=await dialog.showSaveDialog(window,{title:'导出加密数据库',defaultPath:`TermDesk-backup-${date}_${time}.db`,filters:[{name:'TermDesk 数据库',extensions:['db']}]})
+   if(selected.canceled||!selected.filePath)return false
+   if(epoch!==securityRevision||selection!==context.selectionEpoch)throw new Error('工作区已锁定或导出已取消')
+   await security.exportFile(selected.filePath);return true
+  })
+  guardedHandle('database:select',async event=>{
+   const context=databaseContext(event),{window}=context,epoch=securityRevision,selection=++context.selectionEpoch
+   imports.delete(window.id)
+   const selected=await dialog.showOpenDialog(window,{title:'选择 TermDesk 数据库备份',properties:['openFile'],filters:[{name:'TermDesk 数据库',extensions:['db']}]})
+   if(selected.canceled||!selected.filePaths.length)return null
+   if(epoch!==securityRevision||selection!==context.selectionEpoch)throw new Error('工作区状态已变化')
+   const path=selected.filePaths[0]
+   if(resolve(path)===resolve(security.file))throw new Error('请选择独立备份文件')
+   const snapshot=security.inspectBackup(path)
+   imports.set(window.id,snapshot);return {mode:snapshot.auth.mode,name:basename(path)}
+  })
+  guardedHandle('database:import',async(event,password)=>{
+   const {window}=databaseContext(event),snapshot=imports.get(window.id)
+   if(!snapshot)throw new Error('请重新选择备份')
+   const confirm=await dialog.showMessageBox(window,{signal:flow!.abort.signal,type:'warning',buttons:['取消','导入并重新启动'],cancelId:0,defaultId:0,message:'导入将替换所有窗口共用的数据库，关闭全部连接和传输并重启 TermDesk。继续吗？'})
+   if(confirm.response!==1)return false
+   if(imports.get(window.id)!==snapshot)throw new Error('请重新选择备份')
+   await security.importBackup(snapshot,password)
+   restarting=true;app.relaunch();app.quit();return true
+  })
+  guardedHandle('security:lock',event=>{check(event,true);return security.lock()})
+  guardedHandle('security:minutes',(event,minutes)=>{check(event);return security.setLockMinutes(minutes)})
+  guardedHandle('security:password',(event,currentPassword,nextPassword)=>{check(event);return security.changePassword(currentPassword,nextPassword)})
+  ipcMain.on('security:activity',event=>{try{const context=check(event,true);if(context.window.isFocused()&&!context.window.isMinimized())security.activity()}catch{/* Invalid activity cannot extend the idle deadline. */}})
+  idleTimer=setInterval(()=>security.checkIdle(),1000);idleTimer.unref()
+  powerMonitor.on('suspend',()=>security.lock())
+  powerMonitor.on('lock-screen',()=>security.lock())
+  const snippetStore=(event:Electron.IpcMainInvokeEvent)=>{check(event);if(quitCleanupStarted)throw new Error('应用正在退出，暂不能操作命令片段');return snippets}
+  guardedHandle('snippets:list',event=>snippetStore(event).list())
+  guardedHandle('snippets:save',(event,value:unknown)=>snippetStore(event).save(value))
+  guardedHandle('snippets:remove',(event,id:unknown,updatedAt?:number)=>snippetStore(event).remove(id,updatedAt))
+  for(const method of ['info','activate','bounds','close','command','input','release-input','clipboard','drop-files','present'])guardedHandle('rdp:'+method,(event,value)=>check(event,lockedChannels.has('rdp:'+method)).rdp.invoke(method,value))
+  guardedHandle('rdp:file-list',(event,input)=>{
+   const context=check(event),revision=context.revision,access=securityRevision
+   const onPreview=Number.isSafeInteger(input?.sequence)?(listing:import('../shared/rdp').RdpListing)=>{
+    if(current(context,revision)&&securityRevision===access&&!security.status().locked)
+     event.sender.send('rdp:file-list-preview',input.sequence,listing)
+   }:undefined
+   return context.rdp.invoke('file-list',{id:idOf(input?.id),path:input.path,onPreview,probe:input.probe===true})
+  })
+  guardedHandle('rdp:file-mutate',(event,input)=>{
+   const context=check(event),revision=context.revision,access=securityRevision
+   const confirmDelete=async(path:string)=>{
+    const result=await confirmUnlocked(context,revision,{type:'warning',message:'删除远程项目？',detail:path+'\n此操作不可撤销；目录仅允许删除空目录。',buttons:['取消','删除'],defaultId:0,cancelId:0,noLink:true},false)
+    requireCurrent(context,revision,access)
+    return result.response===1
+   }
+   const {share,action,parent,name,newName}=input
+   return context.rdp.invoke('file-mutate',{id:idOf(input.id),share,action,parent,name,newName,confirmDelete})
+  })
+  guardedHandle('rdp:file-copy',async(event,input)=>{
+   const context=check(event),rdp=context.rdp,id=idOf(input?.id)
+   const localDir=await context.files.directory(input.root,input.path)
+   if(check(event).rdp!==rdp)throw new Error('工作区已切换')
+   const {names,direction,remoteDir}=input
+   if(!Array.isArray(names)||!names.length||names.length>64||!names.every(name=>typeof name==='string'&&name.length<=255)||!['upload','download'].includes(direction))throw new Error('无效文件传输请求')
+   const label=names.length===1?names[0]:names[0]+' 等 '+names.length+' 项'
+   return context.files.trackRdpCopy(id,direction,label,(signal,onProgress)=>
+    rdp.invoke('file-copy',{id,localDir,remoteDir,names,direction,signal,onProgress}))
+  })
+  const filePluginPath=()=>app.isPackaged?join(process.resourcesPath,'rdp','TermDeskFiles.exe'):join(app.getAppPath(),'prototypes','rdp','file-plugin','TermDeskFiles.exe')
+  guardedHandle('rdp:send-file-plugin',(event,id)=>check(event).rdp.invoke('send-file-plugin',{id:idOf(id),path:filePluginPath()}))
+  for(const action of ['send-local-files','receive-files'])guardedHandle('rdp:'+action,async(event,input)=>{
+   const context=check(event),rdp=context.rdp,id=idOf(input?.id)
+   const directory=await context.files.directory(input.root,input.path)
+   if(check(event).rdp!==rdp)throw new Error('工作区已切换')
+   if(action==='receive-files')return rdp.invoke('save-clipboard-files',{id,directory})
+   if(!Array.isArray(input.names)||!input.names.length||input.names.length>64)throw new Error('每次请选择 1 至 64 个文件或目录')
+   const paths=input.names.map((name:unknown)=>join(directory,localFileName(name)))
+   return rdp.invoke('drop-files',{id,paths})
+  })
+  guardedHandle('rdp:obstruct',(event,value)=>{const context=check(event,true);if(typeof value!=='boolean')throw new Error('无效视图状态');context.rendererObstructed=value;context.rdp.setObstructed(value||context.modalDepth>0)})
+  ipcMain.on('rdp:file-drag',(event,id)=>{try{check(event).rdp.startFileDrag(idOf(id))}catch{}})
+  guardedHandle('rdp:connect',async(event,value)=>{
+   const context=check(event),revision=context.revision,accessRevision=securityRevision
+   if(!value||typeof value!=='object')throw new Error('RDP 连接信息无效')
+   const host=validHost(value.host)
+   if(host.protocol!=='rdp'||host.auth!=='password')throw new Error('请选择 RDP 密码主机')
+   if(value.password!==undefined&&(typeof value.password!=='string'||value.password.length>4096)||value.useSaved!==undefined&&typeof value.useSaved!=='boolean'||value.remember!==undefined&&typeof value.remember!=='boolean'||value.useSaved&&(value.password!==undefined||value.remember))throw new Error('RDP 认证信息无效')
+   let password:string|undefined
+   try{
+    password=value.useSaved?(await vault.resolve(host)).password:value.password
+    if(typeof password!=='string'||password.length>4096)throw new Error('请输入有效 RDP 密码')
+    requireCurrent(context,revision,accessRevision)
+    if(value.remember){await vault.remember(host,{password});notifyVaultChanged(context)}
+    requireCurrent(context,revision,accessRevision)
+    return context.rdp.invoke('connect',{host:host.address,port:host.port,username:host.username,domain:host.domain||'',password,width:value.width,height:value.height,network:'auto'})
+   }finally{password=undefined;value.password=undefined}
+  })
+  guardedHandle('ssh:confirm-elevation',(event,id,requestId,password)=>{
+    if(typeof password!=='string'||password.length>8192)throw new Error('确认信息无效')
+    const sessions=check(event).sessions, sid=idOf(id)
+    const host=sessions.host(sid)
+    if(securityOwner)securityOwner.elevationTarget=host.username+'@'+host.address+':'+host.port
+    return sessions.answerElevation(sid,idOf(requestId),password)
+  })
+  guardedHandle('ssh:cancel-elevation',(event,id,requestId)=>check(event).sessions.answerElevation(idOf(id),idOf(requestId),null))
+  guardedHandle('ssh:fido-pin',(event,id,pin)=>check(event).sessions.submitPin(idOf(id),pin))
+  guardedHandle('ssh:connect',async(event,id,value:unknown)=>{
+    const context=check(event),{sessions,keyFiles,revision}=context,accessRevision=securityRevision;const sid=idOf(id),host=sessions.host(sid)
+    if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('认证信息无效')
+    const input=value as Credentials
+    for(const v of [input.password,input.passphrase,input.keyToken])if(v!==undefined&&(typeof v!=='string'||v.length>8192))throw new Error('认证信息无效')
+    for(const v of [input.remember,input.useSaved])if(v!==undefined&&typeof v!=='boolean')throw new Error('保存选项无效')
+    if(input.credentialId!==undefined){
+      if(typeof input.credentialId!=='string'||!isFidoReference(input.credentialId)&&!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(input.credentialId))throw new Error('凭据引用无效')
+      if(input.useSaved||input.remember||[input.password,input.passphrase,input.keyToken].some(value=>value!==undefined))throw new Error('所选凭据不能与其他认证信息或保存选项同时使用')
+    }
+    let key:Buffer|undefined,password=input.password,passphrase=input.passphrase
+    try{
+      const saved=input.credentialId?await vault.resolveCredential(host,input.credentialId):input.useSaved?await vault.resolve(host):undefined
+      if(saved?.hardware){
+       requireCurrent(context,revision,accessRevision)
+       const entries=[saved.hardware,...saved.backups??[]].filter(entry=>entry.handle)
+       if(!entries.length)throw new Error('请在密钥管理中点击「读取钥匙」，然后重新连接')
+       sessions.connect(sid,{},undefined,loginHardware(context,revision,entries))
+       return
+      }
+      if(saved){password=saved.password;passphrase=saved.passphrase;if(saved.privateKey)key=Buffer.from(saved.privateKey)}
+      else if(input.keyToken){key=keyFiles.get(input.keyToken);if(!key)throw new Error('请重新选择私钥');keyFiles.delete(input.keyToken)}
+      if(input.remember&&!input.useSaved){await vault.remember(host,{password,privateKey:key?.toString('utf8'),passphrase});notifyVaultChanged(context)}
+      requireCurrent(context,revision,accessRevision);sessions.connect(sid,{password,passphrase},key)
+    }finally{key?.fill(0);input.password=undefined;input.passphrase=undefined;password=undefined;passphrase=undefined}
+  })
+  guardedHandle('vault:available',event=>{check(event,true);return vault.available()})
+  guardedHandle('fido:list', () => listFidoCredentials(security).map(({id,publicKey,name,username,application})=>({id,publicKey,name,username,application})))
+  guardedHandle('fido:remove-local', async (event,id) => {
+   const context=check(event),revision=context.revision,access=securityRevision
+   const entry=listFidoCredentials(security).find(item=>item.id===id)
+   if(!entry)return false
+   const answer=await confirmUnlocked(context,revision,{
+    type:'question',message:'从 TermDesk 移除这条凭据？',
+    detail:(entry.name||entry.username||entry.application)+'\n\n仅移除当前工作区的记录。钥匙上的凭据会保留，再次读取钥匙可恢复。',
+    buttons:['取消','从 TermDesk 移除'],defaultId:0,cancelId:0,noLink:true,
+   },false)
+   if(answer.response!==1)return false
+   requireCurrent(context,revision,access)
+   const removed=await vault.removeHardware(entry)
+   if(removed)notifyVaultChanged(context)
+   return removed
+  })
+  guardedHandle('fido:manage', async (_event, input) => {
+   const accessRevision=securityRevision
+   const owner=securityOwner!
+   const controller=new AbortController()
+   owner.fidoAbort=controller
+   const touch=beginKeyPrompt()
+   const root=fidoRoot()
+   const snapshot=await manageFido(input,root,join(app.getPath('userData'),'fido2-runtime'),controller.signal,touch)
+   requireCurrent(owner.context,owner.revision,accessRevision)
+   if(controller.signal.aborted)throw new Error('已取消 YubiKey 操作')
+   try { rememberFidoCredentials(security,snapshot.entries) }
+   catch { throw new Error(input.action==='create'?'凭据已在钥匙上创建，数据库保存失败。请重新读取钥匙。':'凭据已读取，数据库保存失败。请重新读取钥匙。') }
+  })
+  guardedHandle('vault:list',(event,includeFido)=>{check(event);return vault.list(includeFido===true)})
+  guardedHandle('vault:host',(event,host)=>{check(event);return vault.forHost(validHost(host))})
+  guardedHandle('vault:save',async(event,input)=>{const {keyFiles}=check(event);if(!input||!['key','password'].includes(input.kind))throw new Error('凭据类型无效');let key:Buffer|undefined;try{if(input.kind==='key')key=takeVaultPrivateKey(input,keyFiles,true);else if(input.privateKey!==undefined||input.keyToken!==undefined&&input.keyToken!=='')throw new Error('密码凭据不能导入私钥');return await vault.save({kind:input.kind,name:input.name,username:input.username,password:input.password,privateKey:key?.toString('utf8'),passphrase:input.passphrase})}finally{key?.fill(0)}})
+  guardedHandle('vault:update',async(event,id,input)=>{const {keyFiles}=check(event);idOf(id);if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('凭据格式无效');let key:Buffer|undefined;try{key=takeVaultPrivateKey(input,keyFiles);return await vault.update(id,{expectedRevision:input.expectedRevision,name:input.name,username:input.username,password:input.password,privateKey:key?.toString('utf8'),passphrase:input.passphrase})}finally{key?.fill(0)}})
+  guardedHandle('vault:generate',(event,name,passphrase,username)=>{check(event);return vault.generate(name,passphrase,username)})
+  guardedHandle('vault:unbind',async(event,hostId)=>{const context=check(event),{window,revision}=context,accessRevision=securityRevision;if(typeof hostId!=='string'||hostId.length>256)throw new Error('主机引用无效');const entry=(await vault.list(true)).find(e=>e.hosts.some(h=>h.id===hostId&&h.primary!==false));const host=entry?.hosts.find(h=>h.id===hostId);if(!host||!entry)return;requireCurrent(context,revision,accessRevision);if((await confirmUnlocked(context,revision,{type:'question',message:'解除已移除主机的凭据引用？',detail:host.name+' · '+host.address,buttons:['取消','确认'],defaultId:0,cancelId:0},false)).response===1&&current(context,revision)){requireCurrent(context,revision,accessRevision);await vault.unbind(hostId,entry.id)}})
+  guardedHandle('vault:rename',(event,id,name)=>{check(event);return vault.rename(idOf(id),name)})
+  guardedHandle('vault:public',(event,id)=>{check(event);return vault.publicKey(idOf(id))})
+  guardedHandle('vault:remove',async(event,id,expectedRevision)=>{const context=check(event),{window,revision}=context,accessRevision=securityRevision;idOf(id);const entry=(await vault.list()).find(value=>value.id===id);if(!entry)return;requireCurrent(context,revision,accessRevision);if((await confirmUnlocked(context,revision,{type:'warning',message:'删除这条加密凭据？',detail:(entry.name||entry.username||'未命名凭据')+'\n\n删除不可撤销；本地保存的引用会同时移除，下次连接需要重新输入凭据。不影响当前 SSH 连接，也不会修改服务器。',buttons:['取消','删除'],defaultId:0,cancelId:0},false)).response===1&&current(context,revision)){requireCurrent(context,revision,accessRevision);await vault.remove(id,expectedRevision??entry.revision??0)}})
+  guardedHandle('vault:bind',(event,host,id,expectedId,alternates)=>{check(event);const h=validHost(host);if(id!==null&&!isFidoReference(id))idOf(id);return vault.bind(h,id,expectedId,alternates)})
+  guardedHandle('ssh:key',async event=>{const context=check(event),{window,keyFiles,revision}=context,accessRevision=securityRevision;const result=await dialog.showOpenDialog(window,{title:'选择 SSH 私钥',properties:['openFile']});if(result.canceled)return null;requireCurrent(context,revision,accessRevision);const info=await stat(result.filePaths[0]);if(!info.isFile()||info.size>1048576)throw new Error('请选择不超过 1MB 的私钥文件');const data=await readFile(result.filePaths[0]);if(data.length>1048576||!current(context,revision)||security.status().locked||accessRevision!==securityRevision){data.fill(0);throw new Error(data.length>1048576?'私钥文件超过 1MB':'窗口或解锁状态已改变，请重新选择私钥')}for(const b of keyFiles.values())b.fill(0);keyFiles.clear();const token=randomUUID();keyFiles.set(token,data);return{token,name:basename(result.filePaths[0])}})
+  guardedHandle('vault:export-credential',async(event,id,revision,masterPassword)=>{
+    const context=check(event), owner=securityOwner
+    if (!owner || owner.context!==context || !Number.isSafeInteger(revision) || revision<0 || typeof masterPassword!=='string') throw new Error('导出请求无效')
+    const secret=await vault.exportCredential(idOf(id),revision,masterPassword)
+    if (owner.cancelled || securityOwner!==owner) throw new Error('验证已取消')
+    return secret
+  })
+  guardedHandle('vault:reveal-root',async(event,hostId:unknown)=>{
+    const context=check(event), revision=context.revision, accessRevision=securityRevision
+    const host=readWorkspace()?.hosts.find(item=>item.id===hostId && isSshHost(item))
+    if(!host)throw new Error('请选择已保存的 SSH 主机')
+    if(security.status().mode!=='yubikey')throw new Error('请先在安全设置中配对 YubiKey 并启用硬件解锁，再导出 root 密码')
+    const request=securityOwner
+    const password=await vault.rootPasswordForExport(host)
+    requireCurrent(context,revision,accessRevision)
+    if(!readWorkspace()?.hosts.some(item=>item.id===host.id && isSshHost(item) && sshEndpoint(item)===sshEndpoint(host)))throw new Error('主机已更改，请重新导出')
+    if(!request || request.cancelled || securityOwner!==request)throw new Error('YubiKey 验证已取消')
+    return password
+  })
+  guardedHandle('ssh:is-root-session',(event,id)=>check(event).sessions.isRootSession(idOf(id)))
+  guardedHandle('ssh:list-linux-users',(event,id)=>check(event).sessions.listLinuxUsers(idOf(id)))
+  guardedHandle('ssh:remove-linux-user',async(event,id,selection)=>{
+    const context=check(event),sid=idOf(id),revision=context.revision,access=securityRevision
+    const host=context.sessions.host(sid)
+    const {isRoot,users}=await context.sessions.listLinuxUsers(sid)
+    const selected=users.find(user=>user.status==='ok'&&user.username===selection?.username&&user.uid===selection.uid&&user.home===selection.home)
+    if(!selected)throw new Error('账号已变化或受保护，请刷新用户列表')
+    requireCurrent(context,revision,access)
+    const endpoint=sshEndpoint(host)
+    if(rootRotations.has(endpoint))throw new Error('请先完成该服务器的账户操作')
+    rootRotations.set(endpoint,{session:sid,active:true})
+    try{await context.sessions.removeLinuxUser(sid,selected,isRoot);return true}
+    finally{rootRotations.delete(endpoint)}
+  })
+  guardedHandle('ssh:login-account-admin-enabled',(event,id)=>check(event).sessions.loginAccountAdminEnabled(idOf(id)))
+  guardedHandle('ssh:terminal-account-root',(event,id)=>check(event).sessions.terminalAccountRoot(idOf(id)))
+  guardedHandle('ssh:configure-login-account',async(event,id,username,ids,admin)=>{
+    const context=check(event), sid=idOf(id)
+    if(typeof username!=='string' || typeof admin!=='boolean' || !Array.isArray(ids) || !ids.length || ids.some(id=>typeof id!=='string')) throw new Error('请核对当前账户和所选公钥')
+    const revision=context.revision, access=securityRevision
+    const keys=await vault.accountPublicKeys(username,[...new Set<string>(ids)])
+    requireCurrent(context,revision,access)
+    const endpoint=sshEndpoint(context.sessions.host(sid))
+    if(rootRotations.has(endpoint))throw new Error('请先完成该服务器的账户操作')
+    rootRotations.set(endpoint,{session:sid,active:true})
+    try {await context.sessions.configureLoginAccount(sid,username,keys,admin)}
+    finally {rootRotations.delete(endpoint)}
+  })
+  guardedHandle('ssh:create-account',async(event,id,input:LinuxAccountInput)=>{
+    const context=check(event),sid=idOf(id)
+    const ids=validateAccountInput(input,context.sessions.host(sid).port)
+    const revision=context.revision, access=securityRevision
+    const keys=await vault.accountPublicKeys(input.username,ids)
+    requireCurrent(context,revision,access)
+    try { return runAccountOperation(context,sid,()=>context.sessions.createAccount(sid,input,keys)) }
+    finally { input.rootPassword='' }
+  })
+  guardedHandle('ssh:enable-account-su',(event,id,username)=>check(event).sessions.enableAccountSu(idOf(id),username))
+  guardedHandle('ssh:retry-account-key',(event,id,username,rootPassword)=>{const context=check(event),sid=idOf(id);return runAccountOperation(context,sid,()=>context.sessions.retryAccountKey(sid,username,rootPassword))})
+  guardedHandle('ssh:operation',(event,id,kind,input)=>check(event).sessions.operation(idOf(id),kind,input))
+  guardedHandle('ssh:cancel-scan',(event,id)=>check(event,true).sessions.cancelScan(idOf(id)))
+  guardedHandle('ssh:history',async(event,id)=>{const {sessions}=check(event);try{return await readHistory(await sessions.getSftp(idOf(id)))}catch{throw new Error('无法读取命令历史，请检查连接与权限')}})
+  guardedHandle('ssh:write',(event,id,data)=>{const {sessions}=check(event);if(typeof data!=='string')throw new Error('输入无效');sessions.write(idOf(id),data)})
+  guardedHandle('ssh:resize',(event,id,cols,rows)=>{const {sessions}=check(event,true);if(!Number.isInteger(cols)||!Number.isInteger(rows)||cols<2||cols>1000||rows<1||rows>500)throw new Error('终端尺寸无效');sessions.resize(idOf(id),cols,rows)})
+  guardedHandle('ssh:close',(event,id)=>{const context=check(event,true),sid=idOf(id);context.sessions.close(sid);releaseAccountOperations(new Set([sid]));context.sessionIds.delete(sid)})
+  ipcMain.on('ssh:ack',(event,id,bytes)=>{try{const {sessions}=check(event,true);if(Number.isInteger(bytes)&&bytes>0&&bytes<=65536)sessions.ack(idOf(id),bytes)}catch{ /* Invalid unsolicited acknowledgements have no effect. */ }})
+  guardedHandle('files:default-local',event=>{const {files}=check(event);return files.defaultLocal(localHomeDirectory(()=>app.getPath('home')))})
+  guardedHandle('files:choose',async event=>{const context=check(event),{window,files,revision}=context,accessRevision=securityRevision;const result=await dialog.showOpenDialog(window,{title:'选择本地工作目录',properties:['openDirectory','createDirectory']});if(result.canceled)return null;requireCurrent(context,revision,accessRevision);const folder=await files.authorize(result.filePaths[0]);requireCurrent(context,revision,accessRevision);return folder})
+  guardedHandle('files:local',(event,root,path)=>{const {files}=check(event);return files.localList(idOf(root),path)})
+  guardedHandle('files:local-ancestor',(event,root,levels)=>{const {files}=check(event);return files.localAncestor(idOf(root),levels)})
+  guardedHandle('files:remote',(event,session,path)=>{const {files}=check(event);return files.remoteList(idOf(session),path)})
+  guardedHandle('files:mutate',(event,session,action,path,name)=>{const {files}=check(event);if(!['mkdir','rename','delete'].includes(action))throw new Error('操作无效');return files.mutate(idOf(session),action,path,name)})
+  guardedHandle('files:chmod',(event,session,path,mode)=>{const {sessions,files}=check(event);const id=idOf(session),host=sessions.host(id);return files.chmod(id,path,mode,`${host.name} · ${host.username}@${host.address}:${host.port}`)})
+  guardedHandle('files:preview-text',async(event,session,path)=>{
+   const context=check(event),revision=context.revision,accessRevision=securityRevision,id=idOf(session)
+   const content=await context.files.previewText(id,path)
+   requireCurrent(context,revision,accessRevision)
+   context.sessions.host(id)
+   return content
+  })
+  guardedHandle('files:open-remote',async(event,session,path,chooseApp=false)=>{
+   const context=check(event),{window,sessions,files,revision}=context,accessRevision=securityRevision;const id=idOf(session);if(typeof chooseApp!=='boolean')throw new Error('打开方式无效')
+   let application:string|undefined
+   if(chooseApp){
+    if(process.platform!=='darwin')throw new Error('此平台暂不支持选择打开应用，请使用默认应用打开本地副本')
+    const result=await dialog.showOpenDialog(window!,{title:'选择打开本地副本的应用',defaultPath:'/Applications',properties:['openFile'],filters:[{name:'应用程序',extensions:['app']}]})
+    if(result.canceled)return false
+    application=await realpath(result.filePaths[0]);if(!application.toLowerCase().endsWith('.app')||!(await stat(application)).isDirectory())throw new Error('请选择本机应用程序')
+   }
+   requireCurrent(context,revision,accessRevision)
+   const copy=await files.prepareRemoteFile(id,path)
+   try{
+    requireCurrent(context,revision,accessRevision)
+    sessions.host(id)
+    if(application)await new Promise<void>((resolve,reject)=>{execFile('/usr/bin/open',['-a',application!,copy],{shell:false,timeout:10000},error=>error?reject(new Error('所选应用无法打开本地副本')):resolve())})
+    else if(await shell.openPath(copy))throw new Error('默认应用无法打开本地副本，请选择打开应用')
+    return true
+   }catch(error){await files.releaseRemoteFile(copy).catch(()=>{});throw new Error(error instanceof Error?error.message:'无法打开本地副本')}
+  })
+  guardedHandle('files:transfer',(event,request)=>{const {files}=check(event);if(!request||typeof request!=='object')throw new Error('传输请求无效');idOf(request.session);if(request.direction==='remote-copy')idOf(request.targetSession);else if(request.direction==='upload'||request.direction==='download')idOf(request.root);else throw new Error('传输方向无效');return files.enqueue(request)})
+  guardedHandle('files:upload-dropped',(event,session,remoteDir,paths)=>{const {files}=check(event);return files.enqueueDropped(idOf(session),remoteDir,paths)})
+  ipcMain.on('files:native-drag-available',event=>{try{event.returnValue=Boolean(check(event).finderDrag)}catch{event.returnValue=false}})
+  ipcMain.on('files:start-native-drag',(event,token,session,remoteDir,items)=>{
+   let context:WindowContext|undefined
+   try{context=check(event);const {finderDrag}=context;if(!finderDrag)throw new Error('当前环境不支持拖出下载');finderDrag.start(idOf(token),idOf(session),remoteDir,items);traceNativeDrag('start',token,Array.isArray(items)?String(items.length):'')}
+   catch(error){if(context&&typeof token==='string'&&/^[a-f0-9-]{36}$/.test(token)){traceNativeDrag('start-failed',token);const send=(value:unknown)=>context!.window.webContents.send('files:native-drag-event',value);send({type:'error',token,message:error instanceof Error?error.message:'无法开始拖出下载'});send({type:'end',token,cancelled:true});send({type:'finished',token})}}
+  })
+  ipcMain.on('files:cancel-native-drag',(event,token)=>{try{check(event,true).finderDrag?.cancel(idOf(token))}catch{/* Invalid or already finished drags have no effect. */}})
+  guardedHandle('files:transfers',event=>{const {files}=check(event);return files.list()})
+  guardedHandle('files:cancel',(event,id)=>{const {files}=check(event,true);files.cancel(idOf(id))})
+  createWindow()
+  app.on('activate',()=>{const primary=[...contexts.values()].find(alive);if(primary){if(primary.window.isMinimized())primary.window.restore();primary.window.show();primary.window.focus()}else createWindow()})
+})
+let quitCleanupStarted=false,quitCleanupFinished=false
+app.on('will-quit',event=>{
+ if(quitCleanupFinished)return
+ event.preventDefault()
+ if(quitCleanupStarted)return
+ quitCleanupStarted=true
+ for(const context of contexts.values())clearResources(context)
+ if(idleTimer)clearInterval(idleTimer)
+ // Settled promises may resume inside macOS's native quit event; defer until it unwinds.
+ void Promise.allSettled([...cleanupTasks,queue,vault?.whenIdle(),snippets?.whenIdle(),security?.whenIdle(),hostSystems?.whenIdle()]).finally(()=>{security?.lock();setImmediate(()=>{quitCleanupFinished=true;app.quit()})})
+})
+app.on('window-all-closed',()=>{
+ if(process.platform==='darwin')security?.lock()
+ else app.quit()
+})

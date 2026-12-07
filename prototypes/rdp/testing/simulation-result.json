@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "scope": "proxy-loopback-only",
+  "date": "2026-11-17",
+  "runtimePlatform": "macOS arm64",
+  "command": "node --test prototypes/rdp/testing/weaknet.check.mjs",
+  "checks": { "total": 10, "passed": 10, "failed": 0 },
+  "observations": {
+    "tcpEcho": {
+      "payloadBytes": 524288,
+      "configuredRttMs": 40,
+      "configuredJitterMs": 8,
+      "configuredMbpsPerFlowDirection": 8,
+      "maxQueueBytesPerDirection": 65536,
+      "observedElapsedMs": 954,
+      "bytesAndOrderPreserved": true
+    },
+    "smallTcpEcho": { "configuredRttMs": 100, "configuredJitterMs": 0, "observedElapsedMs": 103 },
+    "udpEcho": {
+      "syntheticDatagramsSent": 50,
+      "syntheticEchoesReceived": 38,
+      "injectedLossDropsBothDirections": 12,
+      "seed": 712,
+      "repeatedDecisionsAndReceivedSequencesMatched": true
+    },
+    "pauseResume": "passed",
+    "forcedDisconnectCleanup": "passed",
+    "tcpConnectionLimit": "passed",
+    "udpQueueAndFlowLimits": "passed",
+    "udpIdleCleanup": "passed",
+    "cliQuitCleanupWithOpenStdin": "passed"
+  },
+  "rdpPerformanceMeasured": false,
+  "realWanMeasured": false,
+  "limitations": [
+    "Only synthetic payloads passed through local TCP/UDP echo sockets.",
+    "Elapsed time is application-layer proxy observation, not RDP input-to-display latency or physical RTT.",
+    "TCP retransmission/congestion and RDP UDP negotiation bypass are not represented by this harness.",
+    "The configured Mbps is per flow and direction, not a shared global WAN bottleneck.",
+    "Native Windows kernel and real Windows target testing remain outstanding."
+  ]
+}

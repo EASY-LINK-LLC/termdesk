@@ -1,0 +1,288 @@
+import { EventEmitter } from 'node:events'
+import { spawnSync } from 'node:child_process'
+import { PassThrough } from 'node:stream'
+import type { Client, ClientChannel } from 'ssh2'
+import { describe, expect, it, vi } from 'vitest'
+import { portCommand } from '../src/main/sshPortMigration'
+import { initialSshPort } from '../src/shared/linuxAccount'
+import { LinuxAccountOperations, validateAccountInput, isRootSession, listLinuxUsers, removeLinuxUser } from '../src/main/linuxAccount'
+
+const input = {username:'fixture', rootPassword:'r4nd0m!Q'.repeat(5), sudo:true, credentialId:'fido:'+'a'.repeat(64)}
+const portAccess = {current:22,login:async()=>{},probe:async()=>{}}
+const ns = 'termdesk-sudo-'+'a'.repeat(64)
+const publicKey = 'sk-ssh-ed25519@openssh.com AQID'
+function remote(...replies: {code:number; output?:string}[]) {
+  const commands: string[] = [], inputs: string[] = [], portCodes:number[]=[]
+  const client = Object.assign(new EventEmitter(), {
+    exec(command: string, callback: (error: null, stream: ClientChannel) => void) {
+      commands.push(command)
+      const reply = command.startsWith('new=') ? {code:portCodes.shift() ?? 0} : replies.shift()
+      if (!reply) throw Error('unexpected remote operation')
+      const stream = Object.assign(new EventEmitter(), {
+        stderr: new PassThrough(),
+        end(bytes: Buffer) {
+          inputs.push(bytes.toString())
+          queueMicrotask(() => {
+            if (reply.output) stream.emit('data',Buffer.from(reply.output))
+            stream.emit('close',reply.code)
+          })
+        }
+      })
+      callback(null,stream as unknown as ClientChannel)
+    }
+  })
+  return {client:client as unknown as Client, commands, inputs, portCodes}
+}
+
+function accountOperations(...args: [ConstructorParameters<typeof LinuxAccountOperations>[0], ConstructorParameters<typeof LinuxAccountOperations>[1]]) {
+  let value=''
+  return new LinuxAccountOperations(...args,{save:password=>{value=password},read:()=>value,clear:()=>{value=''}})
+}
+
+describe('Linux account shortcut', () => {
+  it('retries only the failed key installation on the original account', async () => {
+    const session = accountOperations(async()=>{},portAccess), ssh = remote({code:0,output:'1001'},{code:1},{code:0},{code:0},{code:0})
+    expect(await session.create(ssh.client,input,[publicKey],ns)).toMatchObject({username:'fixture',sudo:true,keyStatus:'retry'})
+    await expect(session.retry(ssh.client,'root',input.rootPassword)).rejects.toThrow('没有可重试')
+    expect(await session.retry(ssh.client,'fixture',input.rootPassword)).toMatchObject({keyStatus:'installed'})
+    expect(ssh.commands[2]).toBe(ssh.commands[1])
+    expect(ssh.inputs).toEqual(['', publicKey+'\n', publicKey+'\n',publicKey+'\n','','root:'+input.rootPassword+'\n',''])
+    expect(ssh.commands.join('\n')).not.toContain(input.rootPassword)
+    await expect(session.retry(ssh.client,'fixture',input.rootPassword)).rejects.toThrow('没有可重试')
+  })
+
+  it('registers all selected keys and keeps their order across a retry', async () => {
+    const save=vi.fn().mockResolvedValue(undefined),probe=vi.fn().mockResolvedValue(undefined)
+    const session = accountOperations(save,{...portAccess,probe})
+    const ssh = remote({code:0,output:'1001'},{code:1},{code:0},{code:0},{code:0})
+    const backupId = 'fido:'+'b'.repeat(64), backupKey = 'sk-ssh-ed25519@openssh.com BAUG'
+    const ids = [input.credentialId, backupId]
+    const request = {...input,credentialId:undefined,credentialIds:[...ids,backupId]}
+    expect(await session.create(ssh.client, request, [publicKey,backupKey],ns)).toMatchObject({credentialIds:ids,keyStatus:'retry'})
+    expect(await session.retry(ssh.client, input.username,input.rootPassword)).toMatchObject({credentialIds:ids,keyStatus:'installed'})
+    expect(save).toHaveBeenCalledWith(input.rootPassword,expect.objectContaining({credentialIds:ids}))
+    expect(probe.mock.calls.map(call=>call[2])).toEqual([publicKey,backupKey])
+    expect(ssh.inputs.slice(1,3)).toEqual(Array(2).fill([publicKey,backupKey,''].join('\n')))
+  })
+
+  it.each([true,false])('enrolls all selected login keys for sudo (include hardware: %s)', async (mixed) => {
+    const softwareId='00000000-0000-4000-a000-000000000001', softwareKey='ssh-ed25519 AQID'
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0},{code:0})
+    const session=accountOperations(async()=>{},portAccess)
+    const request={...input,port:22,credentialId:undefined,credentialIds:[softwareId,input.credentialId]}
+    const ids=mixed ? request.credentialIds : [softwareId]
+    const selected=mixed ? [softwareKey,publicKey] : [softwareKey]
+    expect(await session.create(ssh.client,{...request,credentialIds:ids},selected,ns)).toMatchObject({keyStatus:'installed'})
+    expect(ssh.inputs.slice(1,3)).toEqual(Array(2).fill(selected.join('\n')+'\n'))
+  })
+
+  it('rejects a missing or invalid selection before creating an account', async () => {
+    const ssh = remote()
+    const ids = [input.credentialId,'fido:'+'b'.repeat(64)]
+    const session = accountOperations(async()=>{},portAccess)
+    await expect(session.create(ssh.client,{...input,credentialId:undefined,credentialIds:ids},[publicKey],ns)).rejects.toThrow('YubiKey')
+    expect(() => validateAccountInput({...input,credentialIds:ids},22)).toThrow()
+    expect(() => validateAccountInput({...input,credentialId:undefined,credentialIds:['bad']},22)).toThrow()
+    expect(ssh.commands).toHaveLength(0)
+  })
+
+  it('rejects overlapping submits and stops at an existing account', async () => {
+    const session = accountOperations(async()=>{},portAccess), ssh = remote({code:22})
+    const first = session.create(ssh.client,input,[publicKey],ns)
+    await expect(session.create(ssh.client,input,[publicKey],ns)).rejects.toThrow('正在处理')
+    await expect(first).rejects.toThrow('账户已存在')
+    expect(ssh.commands).toHaveLength(1)
+  })
+
+  it('requires a FIDO2 public key before changing either account', async () => {
+    const ssh = remote()
+    await expect(accountOperations(async()=>{},portAccess).create(ssh.client,{...input,credentialId:undefined},[],ns)).rejects.toThrow('YubiKey')
+    expect(ssh.commands).toHaveLength(0)
+  })
+
+  it('rotates root only after sudo setup succeeds and retries just the unfinished stage', async () => {
+    const ssh = remote({code:0,output:'1001'},{code:0},{code:1},{code:0},{code:1},{code:0})
+    const operation = accountOperations(async()=>{},portAccess)
+    expect(await operation.create(ssh.client,input,[publicKey],ns)).toMatchObject({pendingStep:'sudo',keyStatus:'installed'})
+    expect(ssh.inputs.join('')).not.toContain(input.rootPassword)
+    expect(await operation.retry(ssh.client,input.username,input.rootPassword)).toMatchObject({pendingStep:'root'})
+    expect((await operation.retry(ssh.client,input.username,input.rootPassword)).pendingStep).toBeUndefined()
+    expect(ssh.commands[6]).toBe(ssh.commands[5])
+  })
+
+  it('can initialize a key-only account without granting sudo', async () => {
+    const ssh = remote({code:0,output:'1001'},{code:0},{code:0})
+    const result = await accountOperations(async()=>{},portAccess).create(ssh.client,{...input,sudo:false},[publicKey],ns)
+    expect(result).toMatchObject({sudo:false,keyStatus:'installed'})
+    expect(ssh.inputs).toEqual(['',publicKey+'\n','','root:'+input.rootPassword+'\n',''])
+  })
+
+  it('retries local persistence with the confirmed password without rotating it again',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0})
+    const attempts:string[]=[]
+    const operation=accountOperations(async password=>{
+      attempts.push(password)
+      if(attempts.length===1)throw Error('fixture save failure')
+    },portAccess)
+    expect(await operation.create(ssh.client,{...input,sudo:false},[publicKey],ns)).toMatchObject({pendingStep:'save'})
+    expect(await operation.retry(ssh.client,input.username,'x'+input.rootPassword)).toMatchObject({pendingStep:'save'})
+    expect((await operation.retry(ssh.client,input.username,'')).pendingStep).toBeUndefined()
+    expect(attempts).toEqual([input.rootPassword,input.rootPassword])
+    expect(ssh.commands.filter(command=>command.endsWith('&& chpasswd'))).toHaveLength(1)
+  })
+
+  it.each([22, 22223])('verifies the edited endpoint before switching from port %i',async current=>{
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0})
+    const probe=vi.fn().mockRejectedValueOnce(Error('blocked')).mockResolvedValue(undefined)
+    const save=vi.fn().mockResolvedValue(undefined)
+    const operation=accountOperations(save,{...portAccess,current,probe})
+    const result=await operation.create(ssh.client,{...input,sudo:false,port:25003},[publicKey],ns)
+    expect(result).toMatchObject({port:25003,pendingStep:'verify'})
+    expect(save).not.toHaveBeenCalled()
+    expect(ssh.inputs.join('')).not.toContain(input.rootPassword)
+    expect((await operation.retry(ssh.client,input.username,input.rootPassword)).pendingStep).toBeUndefined()
+    expect(probe).toHaveBeenCalledWith(25003,input.username,publicKey)
+    expect(save).toHaveBeenCalledWith(input.rootPassword,{port:25003,username:input.username,credentialIds:[input.credentialId]})
+    expect(ssh.commands.at(-1)).toContain('final=1')
+  })
+
+  it('keeps the old listener and original credentials when signed login fails after a successful public-key probe',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0})
+    const save=vi.fn()
+    const login=vi.fn().mockRejectedValueOnce(Error('签名失败')).mockResolvedValue(undefined)
+    const operation=accountOperations(save,{...portAccess,login})
+    expect(await operation.create(ssh.client,{...input,sudo:false,port:25003},[publicKey],ns)).toMatchObject({pendingStep:'verify',detail:'签名失败'})
+    expect(ssh.commands.join(' ')).not.toMatch(/final=1|&& chpasswd/)
+    expect(save).not.toHaveBeenCalled()
+    expect((await operation.retry(ssh.client,input.username,'')).pendingStep).toBeUndefined()
+    expect(login).toHaveBeenCalledWith(25003,input.username,[input.credentialId])
+    expect(ssh.commands.at(-1)).toContain('final=1')
+  })
+
+  it('keeps a firewall conflict at the port stage, before SSH verification',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:0})
+    ssh.portCodes.push(46)
+    const login=vi.fn(), probe=vi.fn()
+    const operation=accountOperations(vi.fn(),{...portAccess,login,probe})
+    expect(await operation.create(ssh.client,{...input,sudo:false,port:25003},[publicKey],ns)).toMatchObject({pendingStep:'port',detail:expect.stringContaining('防火墙')})
+    expect(probe).not.toHaveBeenCalled()
+    expect(login).not.toHaveBeenCalled()
+  })
+
+  it.skipIf(process.platform==='win32')('generates valid shell for both firewall migration phases',()=>{
+    for(const final of [false,true]){
+      const result=spawnSync('sh',['-n'],{input:portCommand(25003,final),encoding:'utf8'})
+      expect(result.stderr).toBe('')
+      expect(result.status).toBe(0)
+    }
+  })
+
+  it.each([[22, 22232], [22223, 22223], [2222, 2222]])('suggests the initial target for port %i', (current, target)=>{
+    expect(initialSshPort(current)).toBe(target)
+  })
+
+  it.each([22, 2222, 22223, 34567, 65535])('keeps the active port %i and skips all listener changes',async current=>{
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0})
+    const probe=vi.fn().mockResolvedValue(undefined),save=vi.fn().mockResolvedValue(undefined)
+    const operation=accountOperations(save,{...portAccess,current,probe})
+    await expect(operation.create(ssh.client,{...input,port:65536},[publicKey],ns)).rejects.toThrow('20000–59999')
+    expect(ssh.commands).toHaveLength(0)
+    const result=await operation.create(ssh.client,{...input,sudo:false,port:current},[publicKey],ns)
+    expect(result.pendingStep).toBeUndefined()
+    expect(probe.mock.calls).toEqual([[current,input.username,publicKey]])
+    expect(save).toHaveBeenCalledWith(input.rootPassword,expect.objectContaining({port:current}))
+    expect(ssh.commands).toHaveLength(3)
+    expect(ssh.commands.join(' ')).not.toMatch(/sshd_config|systemctl|firewall-cmd|ufw/)
+  })
+
+  it.each([44,48])('retries listener or firewall cleanup (exit %i) after credentials are saved',async failure=>{
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0})
+    ssh.portCodes.push(42,0,failure,0)
+    const save=vi.fn().mockResolvedValue(undefined)
+    const operation=accountOperations(save,portAccess)
+    const partial=await operation.create(ssh.client,{...input,sudo:false},[publicKey],ns)
+    expect(partial.pendingStep).toBe('finish')
+    if (failure===48) expect(partial.detail).toContain('旧 SSH 监听已关闭')
+    expect(save).toHaveBeenCalledTimes(1)
+    const done=await operation.retry(ssh.client,input.username,'')
+    expect(done.pendingStep).toBeUndefined()
+    expect(done.port).toBe(partial.port)
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(ssh.commands.filter(command=>command.endsWith('&& chpasswd'))).toHaveLength(1)
+  })
+
+  it('only admits Debian, Ubuntu, CentOS and Rocky by os-release ID before making changes',async()=>{
+    const ssh=remote({code:21})
+    const operation=accountOperations(async()=>{},portAccess)
+    await expect(operation.create(ssh.client,input,[publicKey],ns)).rejects.toThrow('不支持当前系统')
+    const command=ssh.commands[0]
+    const gate=command.slice(command.indexOf('case "$ID"'),command.indexOf('esac')+4)
+    expect(ssh.commands).toHaveLength(1)
+    if (process.platform==='win32') return
+    for (const id of ['debian','ubuntu','centos','rocky','fedora','rhel','almalinux','arch','linuxmint','']) {
+      const {status}=spawnSync('sh',['-c',gate],{env:{ID:id,ID_LIKE:'debian rhel'}})
+      expect(status).toBe(['debian','ubuntu','centos','rocky'].includes(id)?0:21)
+    }
+  })
+
+  it('enables su for an enrolled account without rotating passwords or reinstalling its keys', async () => {
+    const ssh = remote({code:29}, {code:0})
+    const operations = accountOperations(async()=>{},portAccess)
+    await expect(operations.enableSu(ssh.client, '-invalid', ns)).rejects.toThrow()
+    await expect(operations.enableSu(ssh.client, 'fixture', ns)).rejects.toThrow('尚未')
+    await operations.enableSu(ssh.client, 'fixture', ns)
+    expect(ssh.inputs).toEqual(['',''])
+    expect(ssh.commands[1]).not.toMatch(/chpasswd|useradd|authorized_keys/)
+  })
+
+  it.each([ [0,22,'账户已存在'], [1,26,'无法检查'] ] as const)(
+    'stops before account changes when the username lookup returns %i', async (lookup, code, message) => {
+      const ssh = remote({code}), save = vi.fn(), probe = vi.fn()
+      const operation = accountOperations(save, {...portAccess,current:2222, probe})
+      await expect(operation.create(ssh.client,input,[publicKey],ns)).rejects.toThrow(message)
+      expect(ssh.commands).toHaveLength(1)
+      expect(ssh.inputs).toEqual([''])
+      expect(save).not.toHaveBeenCalled()
+      expect(probe).not.toHaveBeenCalled()
+      if (process.platform === 'win32') return
+      // Run the production command after the distro gate with only the lookup available.
+      const command = ssh.commands[0]
+      const body = command.slice(command.indexOf('esac') + 'esac'.length)
+      const stub = `user=fixture; getent() { [ "$*" = "passwd fixture" ] || exit 90; return ${lookup}; }`
+      expect(spawnSync('/bin/sh',['-c',stub+'\n'+body],{env:{PATH:''}}).status).toBe(code)
+    }
+  )
+
+  it('checks the SSH session UID without changing accounts', async () => {
+    const ssh = remote({code:0,output:'1001'}, {code:0,output:'0'}, {code:0,output:'unknown'}, {code:1,output:'0'})
+    expect(await isRootSession(ssh.client)).toBe(false)
+    expect(await isRootSession(ssh.client)).toBe(true)
+    await expect(isRootSession(ssh.client)).rejects.toThrow('无法确认')
+    await expect(isRootSession(ssh.client)).rejects.toThrow('无法读取')
+    expect(ssh.commands).toEqual(Array(4).fill('id -u'))
+  })
+
+  it('keeps users visible to a non-root session and rejects an unknown session UID', async()=>{
+    const ssh=remote({code:0,output:'1001\nubuntu:1000:/home/ubuntu:ok'}, {code:0,output:'ubuntu:1000:/home/ubuntu:ok'})
+    expect(await listLinuxUsers(ssh.client)).toMatchObject({isRoot:false,users:[{username:'ubuntu'}]})
+    await expect(listLinuxUsers(ssh.client)).rejects.toThrow('无法确认 SSH 会话权限')
+  })
+
+  it('lists all account types and sends a selected account snapshot via standard input',async()=>{
+    const ssh=remote({code:0,output:'0\nroot:0:/root:system\nold:1001:/home/old:ok'}, {code:31}, {code:0})
+    const {isRoot,users:[root,old]}=await listLinuxUsers(ssh.client)
+    expect(isRoot).toBe(true)
+    await expect(removeLinuxUser(ssh.client,root)).rejects.toThrow('普通用户')
+    await expect(removeLinuxUser(ssh.client,old)).rejects.toThrow('已变化')
+    await removeLinuxUser(ssh.client,old)
+    expect(ssh.inputs).toEqual(['','old\n1001\n/home/old\n','old\n1001\n/home/old\n'])
+  })
+
+  it('rejects invalid inputs before opening a channel', async () => {
+    for (const username of ['-admin','a;b','foo bar','a\nb']) expect(() => validateAccountInput({...input,username},22)).toThrow()
+    for (const password of ['', 'a\nb','a\0']) expect(() => validateAccountInput({...input,rootPassword:password},22)).toThrow()
+    const ssh = remote()
+    await expect(accountOperations(async()=>{},portAccess).create(ssh.client,input,[],ns)).rejects.toThrow('YubiKey')
+    expect(ssh.commands).toHaveLength(0)
+  })
+})

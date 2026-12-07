@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "scope": "not-run",
+  "backend": null,
+  "backendVersion": null,
+  "clientWindowsVersion": null,
+  "serverWindowsVersion": null,
+  "durationSeconds": null,
+  "resolution": null,
+  "scenario": null,
+  "network": {
+    "method": null,
+    "configuredRttMs": null,
+    "configuredJitterMs": null,
+    "configuredMbpsPerDirection": null,
+    "configuredLossPercent": null,
+    "observedRttMs": null,
+    "observedTransport": null,
+    "proxyBypassChecked": false
+  },
+  "graphics": { "codec": null, "hardwareDecodeConfirmed": null, "renderingPath": null },
+  "metrics": {
+    "inputToPresentP50Ms": null,
+    "inputToPresentP95Ms": null,
+    "inputLatencyMeasurementMethod": null,
+    "frameTimeP95Ms": null,
+    "frameTimeP99Ms": null,
+    "presentedFps": null,
+    "stalls": null,
+    "reconnections": null,
+    "cpuPercent": null,
+    "gpuPercent": null,
+    "memoryMiB": null,
+    "bandwidthMbps": null,
+    "concurrentSshResponseP95Ms": null
+  },
+  "nativeEmbeddingChecks": {
+    "focus": null,
+    "dpi": null,
+    "tabSwitch": null,
+    "toolbarInitiallyHidden": null,
+    "heldKeysReleased": null,
+    "lockHidesRemoteDesktop": null
+  },
+  "passed": null,
+  "limitations": ["Template only. No RDP performance or real WAN measurement has been performed."]
+}

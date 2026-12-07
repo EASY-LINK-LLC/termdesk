@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "scope": "real-freerdp-protocol-synthetic-loopback-small-bitmaps",
+  "date": "2026-11-17",
+  "backend": "FreeRDP 3.33.1 macOS arm64 headless helper",
+  "inputToPhotonLatencyMs": null,
+  "windowsNativeKernelMeasured": false,
+  "realWanMeasured": false,
+  "scenarios": [
+    {
+      "name": "baseline",
+      "passed": true,
+      "transport": "TCP-only",
+      "configured": {
+        "rttMs": 0,
+        "jitterMsPerDirection": 0,
+        "mbpsPerFlowDirection": 1000,
+        "durationSeconds": 4,
+        "updatesPerSecond": 20,
+        "pauseSeconds": 0
+      },
+      "setupSecondsIncludingCertificateDecision": 0.92,
+      "serverUpdatesSuccessfullySubmitted": 80,
+      "uniqueUpdateMarkersObserved": 80,
+      "coalescedOrNotIndividuallyObservedMarkers": 0,
+      "completeHelperFramesReceived": 82,
+      "helperFrameAcksSent": 82,
+      "maximumHelperFramesBeforeAck": 1,
+      "markerFrameReceiveIntervalMs": {
+        "samples": 79,
+        "p50": 50.472,
+        "p95": 57.133,
+        "max": 60.653
+      },
+      "latestSequencePixelsRecovered": true,
+      "lastCommandToHelperReceiveObservationMs": 3.228,
+      "inputToPhotonLatencyMs": null,
+      "unexpectedDisconnects": 0,
+      "incompleteFrames": 0,
+      "proxyPeakQueuedBytes": 3248,
+      "proxyQueueDrained": true,
+      "proxyCleanupComplete": true,
+      "certificateDecisions": 1,
+      "limitations": [
+        "320x240 desktop, only 16x16 uncompressed synthetic bitmap updates.",
+        "Helper ACK is sent by Python immediately after validation, not by a real UI renderer.",
+        "Receive intervals use only this Python process monotonic clock; peer sentNs is not subtracted.",
+        "Command-to-helper observation includes peer stdin scheduling and is not input-to-photon latency.",
+        "No UDP, packet-loss/retransmission, H264/video, Windows native control, or real WAN result."
+      ]
+    },
+    {
+      "name": "rtt250-jitter20-5mbps",
+      "passed": true,
+      "transport": "TCP-only",
+      "configured": {
+        "rttMs": 250,
+        "jitterMsPerDirection": 20,
+        "mbpsPerFlowDirection": 5,
+        "durationSeconds": 4,
+        "updatesPerSecond": 20,
+        "pauseSeconds": 0
+      },
+      "setupSecondsIncludingCertificateDecision": 2.333,
+      "serverUpdatesSuccessfullySubmitted": 80,
+      "uniqueUpdateMarkersObserved": 80,
+      "coalescedOrNotIndividuallyObservedMarkers": 0,
+      "completeHelperFramesReceived": 82,
+      "helperFrameAcksSent": 82,
+      "maximumHelperFramesBeforeAck": 1,
+      "markerFrameReceiveIntervalMs": {
+        "samples": 79,
+        "p50": 48.877,
+        "p95": 81.141,
+        "max": 94.132
+      },
+      "latestSequencePixelsRecovered": true,
+      "lastCommandToHelperReceiveObservationMs": 145.569,
+      "inputToPhotonLatencyMs": null,
+      "unexpectedDisconnects": 0,
+      "incompleteFrames": 0,
+      "proxyPeakQueuedBytes": 4296,
+      "proxyQueueDrained": true,
+      "proxyCleanupComplete": true,
+      "certificateDecisions": 1,
+      "limitations": [
+        "320x240 desktop, only 16x16 uncompressed synthetic bitmap updates.",
+        "Helper ACK is sent by Python immediately after validation, not by a real UI renderer.",
+        "Receive intervals use only this Python process monotonic clock; peer sentNs is not subtracted.",
+        "Command-to-helper observation includes peer stdin scheduling and is not input-to-photon latency.",
+        "No UDP, packet-loss/retransmission, H264/video, Windows native control, or real WAN result."
+      ]
+    },
+    {
+      "name": "rtt350-jitter30-2mbps",
+      "passed": true,
+      "transport": "TCP-only",
+      "configured": {
+        "rttMs": 350,
+        "jitterMsPerDirection": 30,
+        "mbpsPerFlowDirection": 2,
+        "durationSeconds": 4,
+        "updatesPerSecond": 20,
+        "pauseSeconds": 0
+      },
+      "setupSecondsIncludingCertificateDecision": 3.212,
+      "serverUpdatesSuccessfullySubmitted": 80,
+      "uniqueUpdateMarkersObserved": 80,
+      "coalescedOrNotIndividuallyObservedMarkers": 0,
+      "completeHelperFramesReceived": 82,
+      "helperFrameAcksSent": 82,
+      "maximumHelperFramesBeforeAck": 1,
+      "markerFrameReceiveIntervalMs": {
+        "samples": 79,
+        "p50": 46.496,
+        "p95": 96.162,
+        "max": 106.453
+      },
+      "latestSequencePixelsRecovered": true,
+      "lastCommandToHelperReceiveObservationMs": 207.524,
+      "inputToPhotonLatencyMs": null,
+      "unexpectedDisconnects": 0,
+      "incompleteFrames": 0,
+      "proxyPeakQueuedBytes": 5370,
+      "proxyQueueDrained": true,
+      "proxyCleanupComplete": true,
+      "certificateDecisions": 1,
+      "limitations": [
+        "320x240 desktop, only 16x16 uncompressed synthetic bitmap updates.",
+        "Helper ACK is sent by Python immediately after validation, not by a real UI renderer.",
+        "Receive intervals use only this Python process monotonic clock; peer sentNs is not subtracted.",
+        "Command-to-helper observation includes peer stdin scheduling and is not input-to-photon latency.",
+        "No UDP, packet-loss/retransmission, H264/video, Windows native control, or real WAN result."
+      ]
+    },
+    {
+      "name": "pause-resume",
+      "passed": true,
+      "transport": "TCP-only",
+      "configured": {
+        "rttMs": 250,
+        "jitterMsPerDirection": 20,
+        "mbpsPerFlowDirection": 5,
+        "durationSeconds": 4,
+        "updatesPerSecond": 20,
+        "pauseSeconds": 0.6
+      },
+      "setupSecondsIncludingCertificateDecision": 2.368,
+      "serverUpdatesSuccessfullySubmitted": 80,
+      "uniqueUpdateMarkersObserved": 80,
+      "coalescedOrNotIndividuallyObservedMarkers": 0,
+      "completeHelperFramesReceived": 73,
+      "helperFrameAcksSent": 73,
+      "maximumHelperFramesBeforeAck": 1,
+      "markerFrameReceiveIntervalMs": {
+        "samples": 70,
+        "p50": 47.205,
+        "p95": 86.878,
+        "max": 648.387
+      },
+      "latestSequencePixelsRecovered": true,
+      "lastCommandToHelperReceiveObservationMs": 115.146,
+      "inputToPhotonLatencyMs": null,
+      "unexpectedDisconnects": 0,
+      "incompleteFrames": 0,
+      "proxyPeakQueuedBytes": 16110,
+      "proxyQueueDrained": true,
+      "proxyCleanupComplete": true,
+      "certificateDecisions": 1,
+      "limitations": [
+        "320x240 desktop, only 16x16 uncompressed synthetic bitmap updates.",
+        "Helper ACK is sent by Python immediately after validation, not by a real UI renderer.",
+        "Receive intervals use only this Python process monotonic clock; peer sentNs is not subtracted.",
+        "Command-to-helper observation includes peer stdin scheduling and is not input-to-photon latency.",
+        "No UDP, packet-loss/retransmission, H264/video, Windows native control, or real WAN result."
+      ]
+    }
+  ],
+  "passed": true
+}

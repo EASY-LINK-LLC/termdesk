@@ -1,0 +1,57 @@
+{
+  "name": "termdesk",
+  "productName": "TermDesk",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Local-first SSH desktop workspace",
+  "author": "Work",
+  "license": "UNLICENSED",
+  "main": "out/main/index.js",
+  "type": "module",
+  "build": {
+    "extends": "./config/electron-builder.json"
+  },
+  "scripts": {
+    "postinstall": "node scripts/prepare-ssh2.mjs",
+    "pretest": "node scripts/prepare-ssh2.mjs",
+    "predev": "node scripts/prepare-ssh2.mjs && npm run build:native-drag",
+    "dev": "electron-vite dev",
+    "prebuild": "node scripts/prepare-ssh2.mjs && npm run build:native-drag",
+    "build": "npm run typecheck && electron-vite build",
+    "package:mac": "npm run build && electron-builder --mac --publish never",
+    "package:win": "npm run build && electron-builder --win --x64 --publish never",
+    "package:all": "npm run build && electron-builder --mac --publish never && electron-builder --win --x64 --publish never",
+    "build:native-drag": "node scripts/build-native-drag.mjs",
+    "icons": "node scripts/generate-icons.mjs",
+    "check:native-drag": "node scripts/build-native-drag.mjs --check",
+    "preview": "electron-vite preview",
+    "typecheck": "vue-tsc --noEmit -p config/tsconfig.web.json && tsc --noEmit -p config/tsconfig.node.json",
+    "test": "vitest run",
+    "dev:web": "vite --config config/vite.web.config.ts --host 127.0.0.1",
+    "rdp:prototype": "node prototypes/rdp/run.mjs",
+    "rdp:prototype:build": "node prototypes/rdp/run.mjs --build-only"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.31.0",
+    "@serialport/bindings-cpp": "^13.0.1",
+    "@serialport/stream": "^13.0.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/xterm": "^6.0.0",
+    "reka-ui": "^2.6.0",
+    "ssh2": "1.17.0",
+    "vue": "^3.5.41"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "@types/ssh2": "^1.15.6",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "electron": "43.8.10",
+    "electron-builder": "26.15.3",
+    "electron-vite": "^5.0.0",
+    "typescript": "5.9.2",
+    "vite": "^7.3.6",
+    "vitest": "^4.1.10",
+    "vue-tsc": "^3.3.9"
+  }
+}

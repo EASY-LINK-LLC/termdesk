@@ -1,0 +1,67 @@
+name: Build TermDesk
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS ARM64
+            runner: macos-15
+            archive: release/mac/TermDesk-*-mac-arm64.zip
+          - platform: Windows x64
+            runner: windows-2022
+            archive: release/win/TermDesk-*-windows-x64.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci
+
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+
+      - name: Build macOS native components and application ZIP
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 prototypes/rdp/native/macos/build-openssl.py
+          bash prototypes/rdp/native/macos/build.sh
+          node prototypes/rdp/native/macos/build-pasteboard.mjs --arch arm64
+          npm run package:mac -- --arm64
+
+      - name: Build Windows x64 installer ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./prototypes/rdp/native/windows/build.ps1
+          npm run package:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $base = "release/win/TermDesk-$version-windows-x64"
+          Compress-Archive -LiteralPath "$base-setup.exe" -DestinationPath "$base.zip"
+
+      - name: Upload downloadable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.archive }}
+          archive: false
+          if-no-files-found: error

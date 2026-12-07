@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "composite": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "types": [
+      "node",
+      "electron-vite/node"
+    ],
+    "skipLibCheck": true,
+    "rootDir": "..",
+    "tsBuildInfoFile": "../node_modules/.cache/termdesk/tsconfig.node.tsbuildinfo"
+  },
+  "include": [
+    "../electron.vite.config.ts",
+    "../src/main/**/*.ts",
+    "../src/preload/**/*.ts",
+    "../src/shared/**/*.ts",
+    "../src/renderer/src/terminalAddressHighlighter.ts",
+    "../src/renderer/src/transferProgress.ts",
+    "../tests/**/*.ts",
+    "../prototypes/rdp/renderer/model.ts",
+    "../prototypes/rdp/renderer/frames.ts",
+    "../src/renderer/src/quickConnect.ts",
+    "../src/renderer/src/connectionSetup.ts",
+    "../src/renderer/src/rdpConnection.ts",
+    "vite.web.config.ts"
+  ]
+}

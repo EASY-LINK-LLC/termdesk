@@ -1,0 +1,183 @@
+import { it, expect, vi } from 'vitest'
+import { Duplex } from 'node:stream'
+import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto'
+import { Client, Server, utils, type ConnectConfig } from 'ssh2'
+import type { Socket } from 'node:net'
+import { authenticateSshPort, probeSshPort } from '../src/main/sshPortMigration'
+import { FidoAgent, type HardwareIdentity } from '../src/main/fidoAgent'
+import { SshSessions } from '../src/main/ssh'
+import type { SshEvent } from '../src/shared/ssh'
+function pair(dropServer=()=>false){let a:Duplex,b:Duplex;a=new Duplex({read(){},write(chunk,_encoding,done){setImmediate(()=>{b.push(Buffer.from(chunk));done()})},final(done){b.push(null);done()}});b=new Duplex({read(){},write(chunk,_encoding,done){setImmediate(()=>{if(!dropServer())a.push(Buffer.from(chunk));done()})},final(done){a.push(null);done()}});return [a,b]}
+it.each(['password','key','encrypted-key','bad-password'])('negotiates real SSH protocol with %s entirely in memory',async(mode)=>{
+ const [clientSocket,serverSocket]=pair()
+ const {privateKey}=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{type:'pkcs1',format:'pem'},publicKeyEncoding:{type:'pkcs1',format:'pem'}})
+ const passphrase='test-key-passphrase'
+ const clientKeys=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{type:'pkcs1',format:'pem',...(mode==='encrypted-key'?{cipher:'aes-256-cbc',passphrase}:{})},publicKeyEncoding:{type:'pkcs1',format:'pem'}})
+ const parsed=utils.parseKey(clientKeys.privateKey,mode==='encrypted-key'?passphrase:undefined)
+ if(parsed instanceof Error || Array.isArray(parsed))throw Error('test key parse failed')
+ const windows:number[][]=[]
+ const server=new Server({hostKeys:[privateKey]},connection=>{
+  connection.on('error',()=>{})
+  connection.on('authentication',ctx=>{if(ctx.method==='password'&&ctx.username==='qa-user'&&ctx.password==='unit-test-only')ctx.accept();else if(ctx.method==='publickey'&&ctx.username==='qa-user'&&ctx.key.data.equals(parsed.getPublicSSH())&&(!ctx.signature||parsed.verify(ctx.blob!,ctx.signature,ctx.hashAlgo)===true))ctx.accept();else ctx.reject()})
+  connection.on('ready',()=>connection.on('session',accept=>{const session=accept();session.on('pty',(ok,_no,info)=>{windows.push([info.cols,info.rows]);ok?.()});session.on('window-change',(ok,_no,info)=>{windows.push([info.cols,info.rows]);ok?.()});session.on('shell',acceptShell=>{const channel=acceptShell();channel.write('\x1b[32mSSH 测试\x1b[0m\r\n');channel.on('data',(data:Buffer)=>channel.write(data))})}))
+ })
+ server.injectSocket(serverSocket as Socket)
+ const realConnect=Client.prototype.connect
+ let retainedPEM:Buffer|undefined
+ const keyPrototype=Object.getPrototypeOf(parsed)
+ const ownPEM=keyPrototype.ownPrivatePEM
+ const trackPEM=vi.spyOn(keyPrototype,'ownPrivatePEM').mockImplementation(function(this:{getPrivatePEM():Buffer}){
+  const clear=ownPEM.call(this)
+  retainedPEM=this.getPrivatePEM()
+  return clear
+ })
+ let retainedPassword: Buffer | undefined
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,config:ConnectConfig){
+  const result=realConnect.call(this,{...config,sock:clientSocket})
+  retainedPassword=(this as unknown as {config:{password?:Buffer}}).config.password
+  return result
+ })
+ const events:SshEvent[]=[]
+ const sessions=new SshSessions(e=>events.push(e),async()=>true)
+ const id=sessions.create({id:'protocol',name:'memory-only',address:'198.51.100.7',port:22,username:'qa-user',auth:mode==='key'||mode==='encrypted-key'?'key':'password',tags:[],group:'',favorite:false,note:''})
+ try{
+  const keyBuffer=mode==='key'||mode==='encrypted-key'?Buffer.from(clientKeys.privateKey):undefined
+  sessions.resize(id,120,40);sessions.connect(id,{password:mode==='bad-password'?'wrong-test-password':'unit-test-only',passphrase:mode==='encrypted-key'?passphrase:undefined},keyBuffer);keyBuffer?.fill(0)
+  if(mode==='bad-password'){await vi.waitFor(()=>expect(events.some(e=>e.type==='state'&&e.state==='error')).toBe(true));expect(events.some(e=>e.type==='state'&&e.state==='connected')).toBe(false);expect(retainedPassword).toEqual(Buffer.alloc(retainedPassword!.length));return}
+  await vi.waitFor(()=>expect(events.some(e=>e.type==='state'&&e.state==='connected')).toBe(true),{timeout:10000})
+  if (mode==='password') expect(retainedPassword).toEqual(Buffer.alloc(retainedPassword!.length))
+  if(mode==='key'||mode==='encrypted-key'){expect(retainedPEM).toBeInstanceOf(Buffer);expect(retainedPEM).toEqual(Buffer.alloc(retainedPEM!.length))}
+  sessions.lock()
+  const output=()=>Buffer.concat(events.filter((e):e is Extract<SshEvent,{type:'data'}>=>e.type==='data').map(e=>Buffer.from(e.data,'base64'))).toString('utf8')
+  await vi.waitFor(()=>expect(output()).toContain('SSH 测试'))
+  sessions.write(id,'中文输入\r');await vi.waitFor(()=>expect(output()).toContain('中文输入'))
+  sessions.resize(id,90,30);await vi.waitFor(()=>expect(windows).toContainEqual([90,30]))
+  expect(windows).toContainEqual([120,40])
+ }finally{sessions.closeAll();trackPEM.mockRestore();spy.mockRestore();clientSocket.destroy();serverSocket.destroy();server.close()}
+},15000)
+
+it('keeps an idle SSH connection usable and reports a silently blackholed transport',async()=>{
+ let drop=false
+ const [clientSocket,serverSocket]=pair(()=>drop)
+ const keys=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{type:'pkcs1',format:'pem'},publicKeyEncoding:{type:'pkcs1',format:'pem'}})
+ const server=new Server({hostKeys:[keys.privateKey]},connection=>{
+  connection.on('error',()=>{});connection.on('authentication',ctx=>ctx.method==='password'?ctx.accept():ctx.reject())
+  connection.on('ready',()=>connection.on('session',accept=>{const session=accept();session.on('pty',ok=>ok?.());session.on('shell',acceptShell=>{const channel=acceptShell();channel.on('data',(data:Buffer)=>channel.write(data))})}))
+ })
+ server.injectSocket(serverSocket as Socket)
+ const realConnect=Client.prototype.connect
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,config:ConnectConfig){return realConnect.call(this,{...config,sock:clientSocket,keepaliveInterval:30,keepaliveCountMax:3})})
+ const events:SshEvent[]=[],sessions=new SshSessions(e=>events.push(e),async()=>true)
+ const id=sessions.create({id:'idle-fixture',name:'idle fixture',address:'127.0.0.1',port:22,username:'fixture',auth:'password',tags:[],group:'',favorite:false,note:''})
+ try{
+  sessions.connect(id,{password:'fixture-only'})
+  await vi.waitFor(()=>expect(events.some(e=>e.type==='state'&&e.state==='connected')).toBe(true),{timeout:3000,interval:10})
+  await new Promise(resolve=>setTimeout(resolve,180))
+  expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'connected'})
+  sessions.write(id,'after idle\r')
+  await vi.waitFor(()=>expect(events.filter((e):e is Extract<SshEvent,{type:'data'}>=>e.type==='data').some(e=>Buffer.from(e.data,'base64').toString().includes('after idle'))).toBe(true),{timeout:1000,interval:10})
+  drop=true
+  await vi.waitFor(()=>expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'error'}),{timeout:2000,interval:10})
+  expect(sessions.hasActive()).toBe(false)
+ }finally{sessions.closeAll();spy.mockRestore();clientSocket.destroy();serverSocket.destroy();server.close()}
+},10000)
+
+it.each([['terminal',false],['sftp',false],['terminal',true],['sftp',true]] as const)('authenticates %s with touch and respects server verify-required=%s',async(mode,requireUV)=>{
+ const [local,remote]=pair()
+ const rp='ssh:integration-test', algorithm='sk-ssh-ed25519@openssh.com'
+ const user=generateKeyPairSync('ed25519')
+ const hostKey=utils.generateKeyPairSync('ed25519').private
+ const field=(value:Buffer)=>{const length=Buffer.alloc(4);length.writeUInt32BE(value.length);return Buffer.concat([length,value])}
+ const blob=Buffer.concat([field(Buffer.from(algorithm)),field(Buffer.from(user.publicKey.export({format:'jwk'}).x!,'base64url')),field(Buffer.from(rp))])
+ const hash=(data:string|Buffer)=>createHash('sha256').update(data).digest()
+ const pinAttempts:(string|undefined)[]=[]
+ let trusted=false,accepted=false
+ const server=new Server({hostKeys:[hostKey]},connection=>{
+  connection.on('error',()=>{})
+  connection.on('authentication',ctx=>{
+   if(ctx.method!=='publickey'||!ctx.key.data.equals(blob)||ctx.username!=='test'){ctx.reject();return}
+   if(!ctx.signature){ctx.accept();return}
+   const flagsCounter=ctx.signature.subarray(64)
+   const bytes=Buffer.concat([hash(rp),flagsCounter,hash(ctx.blob!)])
+   accepted=(requireUV?flagsCounter[0]===5:flagsCounter[0]===1)&&verify(null,bytes,user.publicKey,ctx.signature.subarray(0,64))
+   if(accepted)ctx.accept();else ctx.reject(['publickey'])
+  })
+  connection.on('ready',()=>connection.on('session',accept=>{
+   const channel=accept()
+   channel.on('pty',ok=>ok?.());channel.on('shell',ok=>ok())
+   channel.on('sftp',ok=>ok())
+  }))
+ })
+ server.injectSocket(remote as Socket)
+ const connect=Client.prototype.connect
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,cfg:ConnectConfig){return connect.call(this,{...cfg,sock:local})})
+ const events:SshEvent[]=[]
+ const sessions=new SshSessions(event=>{
+  events.push(event)
+  if(event.type==='fido-pin'){expect(trusted).toBe(true);sessions.submitPin(event.id,'test-pin')}
+ },async()=>{trusted=true;return true})
+ const id=sessions.create({id:'sk-test',address:'localhost',name:'test',port:22,username:'test',auth:'key',group:'',tags:[],favorite:false,note:''},mode)
+ try{
+  const selected:HardwareIdentity={touchOnly:true,publicKey:algorithm+' '+blob.toString('base64'),async sign(pin,challenge,signal,touch){
+   expect(trusted).toBe(true);expect(signal.aborted).toBe(false);pinAttempts.push(pin);touch()
+   const flagsCounter=Buffer.from([pin?5:1,0,0,0,1])
+   return Buffer.concat([sign(null,Buffer.concat([hash(rp),flagsCounter,Buffer.from(challenge,'base64')]),user.privateKey),flagsCounter])
+  }}
+  const match=vi.fn(async()=>{expect(trusted).toBe(true);return selected})
+  sessions.connect(id,{},undefined,{publicKey:'placeholder AAAA',select:match,sign:async()=>{throw Error('absent key')}})
+  await vi.waitFor(()=>expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'connected'}),{timeout:2500})
+  expect(match).toHaveBeenCalledTimes(1)
+  expect(accepted).toBe(true)
+  const stages=events.filter(e=>e.type==='state').map(e=>e.message)
+  expect(stages).toContain('等待插入 YubiKey')
+  expect(stages.indexOf('等待触摸 YubiKey')).toBeGreaterThan(stages.indexOf('等待插入 YubiKey'))
+  expect(pinAttempts).toEqual(requireUV?[undefined,'test-pin']:[undefined])
+  expect(events.filter(e=>e.type==='fido-pin')).toHaveLength(requireUV?1:0)
+  if(mode==='sftp')expect(await sessions.getSftp(id)).toBeTruthy()
+ }finally{sessions.closeAll();spy.mockRestore();local.destroy();remote.destroy();server.close()}
+})
+
+it.each(['accepted','wrong-host','wrong-account','signed-login','software-login','signature-denied'])('checks the new SSH port before cutover: %s',async(mode)=>{
+ const [local,remote]=pair()
+ const hostKey=utils.generateKeyPairSync('ed25519')
+ const parsed=utils.parseKey(hostKey.public)
+ if (parsed instanceof Error || Array.isArray(parsed)) throw Error('invalid fixture')
+ const userKey=utils.generateKeyPairSync('ed25519')
+ let signed=false
+ const server=new Server({hostKeys:[hostKey.private]},connection=>{
+  connection.on('error',()=>{})
+  connection.on('authentication',ctx=>{
+   if (ctx.method==='publickey' && ctx.username==='devops') {
+    signed=Boolean(ctx.signature)
+    if (signed && mode==='signature-denied') ctx.reject(['publickey'])
+    else ctx.accept()
+   } else ctx.reject(['publickey'])
+  })
+ })
+ server.injectSocket(remote as Socket)
+ const connect=Client.prototype.connect
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,cfg:ConnectConfig){
+  expect(cfg.port).toBe(32222)
+  return connect.call(this,{...cfg,sock:local})
+ })
+ try {
+  const host={id:'lab',name:'lab',address:'localhost',port:22,username:'root',auth:'password' as const,group:'',tags:[],favorite:false,note:''}
+  if(mode==='software-login'){
+    await authenticateSshPort(host,32222,'devops',parsed.getPublicSSH(),{privateKey:userKey.private},new AbortController().signal)
+    expect(signed).toBe(true)
+    return
+  }
+  if(mode==='signed-login'||mode==='signature-denied'){
+    const agent=new FidoAgent({publicKey:userKey.public,touchOnly:true,sign:async()=>Buffer.alloc(64,5)},()=>{},()=>{})
+    const login=authenticateSshPort(host,32222,'devops',parsed.getPublicSSH(),agent,new AbortController().signal)
+    if(mode==='signed-login')await expect(login).resolves.toBeUndefined()
+    else await expect(login).rejects.toThrow('新端口登录失败')
+    expect(signed).toBe(true)
+    return
+  }
+  const result=probeSshPort(host,32222,mode==='wrong-account'?'other':'devops',userKey.public,mode==='wrong-host'?Buffer.from('other'):parsed.getPublicSSH())
+  if (mode==='accepted') await expect(result).resolves.toBeUndefined()
+  else await expect(result).rejects.toThrow('新端口')
+  expect(signed).toBe(false)
+ } finally {spy.mockRestore();local.destroy();remote.destroy();server.close()}
+})

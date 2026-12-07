@@ -1,0 +1,15 @@
+# github.com/ebitengine/purego v0.10.0
+## explicit; go 1.18
+github.com/ebitengine/purego
+github.com/ebitengine/purego/internal/cgo
+github.com/ebitengine/purego/internal/fakecgo
+github.com/ebitengine/purego/internal/strings
+github.com/ebitengine/purego/internal/xreflect
+# github.com/go-piv/piv-go/v2 v2.6.0
+## explicit; go 1.25.0
+github.com/go-piv/piv-go/v2/piv
+github.com/go-piv/piv-go/v2/third_party/rsa
+# golang.org/x/crypto v0.58.0
+## explicit; go 1.26.0
+golang.org/x/crypto/cryptobyte
+golang.org/x/crypto/cryptobyte/asn1

@@ -1,0 +1,87 @@
+{
+  "appId": "com.laya.termdesk",
+  "productName": "TermDesk",
+  "directories": {
+    "output": "release/${os}",
+    "buildResources": "build"
+  },
+  "files": [
+    "out/**",
+    "prototypes/rdp/*.cjs",
+    "package.json",
+    "!node_modules/cpu-features/**",
+    "!node_modules/nan/**",
+    "!node_modules/ssh2/lib/protocol/crypto/build/**"
+  ],
+  "asar": true,
+  "npmRebuild": false,
+  "mac": {
+    "target": [
+      "dir",
+      "zip"
+    ],
+    "icon": "build/icon.icns",
+    "identity": "-",
+    "category": "public.app-category.developer-tools",
+    "artifactName": "TermDesk-${version}-mac-${arch}.${ext}",
+    "extraResources": [
+      { "from": "native/fido2/credentials.py", "to": "fido2/credentials.py" },
+      { "from": "prototypes/rdp/file-plugin/TermDeskFiles.exe", "to": "rdp/TermDeskFiles.exe" },
+      {
+        "from": "native/finder-drag.node",
+        "to": "native/finder-drag.node"
+      },
+      {
+        "from": "prototypes/rdp/native/macos/out",
+        "to": "rdp",
+        "filter": [
+          "termdesk-freerdp",
+          "pasteboard.node",
+          "lib/**",
+          "*-LICENSE"
+        ]
+      },
+      {
+        "from": "native/resources/darwin-arm64",
+        "to": "security"
+      }
+    ],
+    "signIgnore": [
+      "/Contents/Resources/security/"
+    ]
+  },
+  "win": {
+    "target": [
+      "nsis"
+    ],
+    "icon": "build/icon.ico",
+    "signExecutable": false,
+    "artifactName": "TermDesk-${version}-windows-${arch}.${ext}",
+    "extraResources": [
+      { "from": "native/fido2/credentials.py", "to": "fido2/credentials.py" },
+      { "from": "prototypes/rdp/file-plugin/TermDeskFiles.exe", "to": "rdp/TermDeskFiles.exe" },
+      {
+        "from": "prototypes/rdp/native/windows/out/termdesk-rdp-host.exe",
+        "to": "rdp/termdesk-rdp-host.exe"
+      },
+      {
+        "from": "native/resources/win32-x64",
+        "to": "security"
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "selectPerMachineByDefault": true,
+    "allowToChangeInstallationDirectory": true,
+    "deleteAppDataOnUninstall": false,
+    "include": "build/installer.nsh",
+    "artifactName": "TermDesk-${version}-windows-${arch}-setup.${ext}"
+  },
+  "toolsets": {
+    "nsis": "1.2.1"
+  },
+  "afterAllArtifactBuild": "scripts/cleanup-mac-stage.cjs",
+  "beforePack": "scripts/check-rdp-package.cjs"
+}

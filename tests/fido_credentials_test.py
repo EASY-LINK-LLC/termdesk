@@ -1,0 +1,263 @@
+"""Isolated CTAP boundary tests. No connected authenticator is accessed."""
+import base64
+import subprocess
+import hashlib
+import tempfile
+from types import SimpleNamespace
+from cryptography.hazmat.primitives import hashes
+from fido2.webauthn import AuthenticatorData
+import sys
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "native" / "fido2"))
+import credentials as fido
+
+
+class DeviceCredentialsTest(unittest.TestCase):
+    def setUp(self):
+        self.ctap = MagicMock()
+        self.ctap.info.extensions = ["credProtect"]
+        self.reader = MagicMock()
+        self.patch("CredentialManagement.is_supported", return_value=True)
+        self.patch("ClientPin")
+        self.patch("CredentialManagement", return_value=self.reader)
+        self.request = {"action": "create", "pin": "test-only", "username": "dev", "name": ""}
+
+    def patch(self, name, **options):
+        patcher = patch.object(fido, name, **options) if "." not in name else patch("credentials." + name, **options)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def stock(self, used, remaining):
+        self.reader.get_metadata.return_value = {fido.R.EXISTING_CRED_COUNT: used, fido.R.MAX_REMAINING_COUNT: remaining}
+
+    def test_list_site_and_ssh(self):
+        self.stock(2, 98)
+        self.reader.enumerate_rps.return_value = [
+            {fido.R.RP: {"id": rp}, fido.R.RP_ID_HASH: rp} for rp in ("example.com", "ssh:")
+        ]
+        self.reader.enumerate_creds.side_effect = lambda rp: [
+            {fido.R.USER: {"name": "dev"}, fido.R.CREDENTIAL_ID: {"id": rp.encode()}}
+        ]
+        result = fido.manage(self.ctap, dict(self.request, action="read"))
+        self.assertEqual([e["application"] for e in result["entries"]], ["example.com", "ssh:"])
+        self.assertEqual(result["limit"], 99)
+        self.ctap.make_credential.assert_not_called()
+
+    def test_match_only_the_inserted_bound_handle(self):
+        self.ctap.info.options = {}
+        rp = "ssh:test"
+        handles = [b"master", b"standby"]
+        candidates = [{"application": rp, "handle": base64.b64encode(h).decode(),
+                       "id": hashlib.sha256(h).hexdigest()} for h in handles]
+        request = {"action": "match", "candidates": candidates}
+        for inserted in [*handles, b"other"]:
+            def probe(application, challenge, allow, options):
+                self.assertEqual(application, rp)
+                self.assertEqual(options, {"up": False})
+                if allow[0]["id"] != inserted:
+                    raise fido.CtapError(fido.CtapError.ERR.NO_CREDENTIALS)
+                return SimpleNamespace(credential=None, auth_data=SimpleNamespace(
+                    rp_id_hash=hashlib.sha256(rp.encode()).digest()))
+            self.ctap.get_assertion.side_effect = probe
+            if inserted in handles:
+                self.assertEqual(fido.manage(self.ctap, request), {"matched": hashlib.sha256(inserted).hexdigest()})
+            else:
+                with self.assertRaisesRegex(fido.UserError, "未匹配"):
+                    fido.manage(self.ctap, request)
+        self.ctap.info.options = {"alwaysUv": True}
+        self.assertEqual(fido.manage(self.ctap, request), {"pinRequired": True})
+        self.reader.enumerate_rps.return_value = [{fido.R.RP: {"id": rp}, fido.R.RP_ID_HASH: bytes(32)}]
+        self.reader.enumerate_creds.return_value = [{fido.R.CREDENTIAL_ID: {"id": handles[1]}}]
+        self.assertEqual(fido.manage(self.ctap, dict(request, pin="test-only")), {"matched": candidates[1]["id"]})
+
+    def test_serial_selects_bound_backup_without_probing(self):
+        request = {"action": "match", "candidates": [
+            {"id": "primary", "deviceSerial": 11}, {"id": "backup", "deviceSerial": 22}]}
+        self.assertEqual(fido.manage(self.ctap, request, 22), {"matched": "backup"})
+        with self.assertRaisesRegex(fido.UserError, "未匹配"):
+            fido.manage(self.ctap, request, 33)
+        self.ctap.get_assertion.assert_not_called()
+        fido.ClientPin.assert_not_called()
+
+    def test_serial_limits_legacy_or_ambiguous_probes(self):
+        self.ctap.info.options = {}
+        self.ctap.get_assertion.side_effect = fido.CtapError(fido.CtapError.ERR.NO_CREDENTIALS)
+        candidates = []
+        for i, serial in enumerate([11, 22, 22, None]):
+            raw = bytes([i])
+            candidates.append({"id": hashlib.sha256(raw).hexdigest(), "application": "ssh:test",
+                               "handle": base64.b64encode(raw).decode(), "deviceSerial": serial})
+        for serial, expected in [(22, [1, 2]), (33, [3]), (None, [0, 1, 2, 3])]:
+            self.ctap.get_assertion.reset_mock()
+            with self.assertRaisesRegex(fido.UserError, "未匹配"):
+                fido.manage(self.ctap, {"action": "match", "candidates": candidates}, serial)
+            self.assertEqual([call.args[2][0]["id"][0] for call in self.ctap.get_assertion.call_args_list], expected)
+
+    def test_serial_reads_same_device_and_restores_fido_on_pcsc(self):
+        info = bytes.fromhex("0901010102040000002a")
+        hid = MagicMock(spec=fido.CtapHidDevice)
+        hid.call.return_value = info
+        self.assertEqual(fido.device_serial(hid), 42)
+        hid.call.assert_called_once_with(0x42, bytes(1))
+        hid.call.return_value = info[:-1]
+        self.assertIsNone(fido.device_serial(hid))
+        pcsc = MagicMock()
+        ok = bytes.fromhex("9000")
+        for reply, expected in [(info + ok, 42), (bytes.fromhex("6d00"), None)]:
+            pcsc.call.side_effect = [ok, reply, ok]
+            self.assertEqual(fido.device_serial(pcsc), expected)
+            self.assertTrue(pcsc.call.call_args.args[1].endswith(bytes.fromhex("a0000006472f0001")))
+
+    def test_copy_public_keys(self):
+        key = ec.generate_private_key(ec.SECP256R1()).public_key()
+        point = key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        cose = {1: 2, 3: -7, -1: 1, -2: point[1:33], -3: point[33:]}
+        rp = "ssh:termdesk-fixture"
+        ed = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        for obj, fields in [(cose, [b"sk-ecdsa-sha2-nistp256@openssh.com", b"nistp256", point]),
+                            ({1: 1, 3: -8, -1: 6, -2: ed}, [b"sk-ssh-ed25519@openssh.com", ed])]:
+            line = fido.format_public_key(rp, obj)
+            blob = base64.b64decode(line.split()[1])
+            for field in [*fields, rp.encode()]:
+                length = int.from_bytes(blob[:4], "big")
+                self.assertEqual(blob[4:4 + length], field)
+                blob = blob[4 + length:]
+            self.assertEqual(blob, b"")
+            subprocess.run(["ssh-keygen", "-lf", "-"], input=line+"\n", text=True, capture_output=True, check=True)
+        pem = fido.format_public_key("example.test", cose)
+        self.assertEqual(serialization.load_pem_public_key(pem.encode()).public_numbers(), key.public_numbers())
+
+    def test_signatures_verify_in_openssh(self):
+        for touch_only in [False, True]:
+            with self.subTest(touch_only=touch_only):
+                self.verify_signatures(touch_only)
+
+    def verify_signatures(self, touch_only):
+        field = lambda data: len(data).to_bytes(4, 'big') + data
+        digest = lambda data: hashlib.sha256(data).digest()
+        message = b"isolated signing fixture"
+        namespace = b"test"
+        envelope = field(namespace) + field(b"") + field(b"sha256")
+        challenge = digest(b"SSHSIG" + envelope + field(digest(message)))
+        rp = "ssh:test"
+        auth = AuthenticatorData(digest(rp.encode()) + bytes([1 if touch_only else 5, 0, 0, 0, 1]))
+        handle = {"type": "public-key", "id": b"selected"}
+        for private in [ec.generate_private_key(ec.SECP256R1()), ed25519.Ed25519PrivateKey.generate()]:
+            key = private.public_key()
+            signed = bytes(auth) + challenge
+            if isinstance(key, ec.EllipticCurvePublicKey):
+                point = key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+                cose = {1: 2, 3: -7, -1: 1, -2: point[1:33], -3: point[33:]}
+                sig = private.sign(signed, ec.ECDSA(hashes.SHA256()))
+            else:
+                cose = {1: 1, 3: -8, -1: 6, -2: key.public_bytes_raw()}
+                sig = private.sign(signed)
+            public = fido.format_public_key(rp, cose)
+            self.reader.enumerate_creds.return_value = [{fido.R.CREDENTIAL_ID: handle, fido.R.PUBLIC_KEY: cose}]
+            self.ctap.get_assertion.return_value = SimpleNamespace(auth_data=auth, signature=sig)
+            request = dict(self.request, action="sign", application=rp, publicKey=public,
+                           challenge=base64.b64encode(challenge), id=digest(handle["id"]).hex())
+            request["handle"] = base64.b64encode(handle["id"]).decode()
+            if touch_only:
+                del request["pin"]
+                self.reader.enumerate_creds.reset_mock()
+                fido.ClientPin.reset_mock()
+            with self.assertRaises(fido.UserError):
+                fido.manage(self.ctap, dict(request, id="0"*64))
+            self.ctap.get_assertion.assert_not_called()
+            reply = fido.manage(self.ctap, request)
+            self.assertEqual(self.ctap.get_assertion.call_args.args, (rp, challenge, [handle]))
+            if touch_only:
+                self.reader.enumerate_creds.assert_not_called()
+                fido.ClientPin.assert_not_called()
+                self.assertNotIn("pin_uv_param", self.ctap.get_assertion.call_args.kwargs)
+                self.assertTrue(self.ctap.get_assertion.call_args.kwargs["options"]["up"])
+            self.ctap.get_assertion.reset_mock()
+            body = base64.b64decode(reply["signature"])
+            algorithm, blob = public.split()
+            ssh_sig = field(algorithm.encode()) + field(body[:-5]) + body[-5:]
+            encoded = base64.b64encode(b"SSHSIG" + (1).to_bytes(4, "big") +
+                                       field(base64.b64decode(blob)) + envelope + field(ssh_sig))
+            with tempfile.TemporaryDirectory() as path:
+                allowed = Path(path) / "allowed"
+                allowed.write_text("test " + public + "\n")
+                signature = Path(path) / "signature"
+                signature.write_bytes(b"-----BEGIN SSH SIGNATURE-----\n" + encoded + b"\n-----END SSH SIGNATURE-----\n")
+                subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", "test",
+                                "-n", namespace.decode(), "-s", str(signature)], input=message, capture_output=True, check=True)
+
+    def test_touch_only_obeys_device_pin_policy_and_requires_real_presence(self):
+        raw_id = b"selected"
+        rp = "ssh:test"
+        request = {"action": "sign", "handle": base64.b64encode(raw_id),
+                   "id": hashlib.sha256(raw_id).hexdigest(), "application": rp,
+                   "challenge": base64.b64encode(bytes(32))}
+        self.ctap.info.options = {"alwaysUv": True}
+        self.assertEqual(fido.manage(self.ctap, request), {"pinRequired": True})
+        self.ctap.get_assertion.assert_not_called()
+        self.ctap.info.options = {}
+        self.ctap.get_assertion.side_effect = fido.CtapError(fido.CtapError.ERR.PUAT_REQUIRED)
+        self.assertEqual(fido.manage(self.ctap, request), {"pinRequired": True})
+        self.ctap.get_assertion.side_effect = None
+        auth = AuthenticatorData(hashlib.sha256(rp.encode()).digest() + bytes(5))
+        self.ctap.get_assertion.return_value = SimpleNamespace(auth_data=auth)
+        with self.assertRaisesRegex(fido.UserError, "未完成"):
+            fido.manage(self.ctap, request)
+
+    def test_create_99th_and_distinct_rp(self):
+        self.stock(98, 2)
+        with patch.object(fido, "credential_list", return_value={"used": 99}):
+            for _ in range(2):
+                self.assertEqual(fido.manage(self.ctap, self.request)["used"], 99)
+        first, second = self.ctap.make_credential.call_args_list
+        self.assertTrue(first.args[1]["id"].startswith("ssh:"))
+        self.assertNotEqual(first.args[1]["id"], second.args[1]["id"])
+        self.assertEqual(first.kwargs["options"], {"rk": True})
+
+    def test_full_or_reserved_slot(self):
+        for used, remaining in ((99, 1), (99, 30), (100, 0), (24, 1), (23, 0)):
+            with self.subTest(used=used, remaining=remaining):
+                self.stock(used, remaining)
+                with self.assertRaises(fido.UserError):
+                    fido.manage(self.ctap, self.request)
+        self.ctap.make_credential.assert_not_called()
+
+    def test_full_key_does_not_block_another_key(self):
+        second_key = MagicMock()
+        second_key.info.extensions = ["credProtect"]
+        second_reader = MagicMock()
+        second_reader.get_metadata.return_value = {fido.R.EXISTING_CRED_COUNT: 98, fido.R.MAX_REMAINING_COUNT: 2}
+        readers = {self.ctap: self.reader, second_key: second_reader}
+        fido.CredentialManagement.side_effect = lambda ctap, *_: readers[ctap]
+        self.stock(99, 1)
+        with self.assertRaises(fido.UserError):
+            fido.manage(self.ctap, self.request)
+        with patch.object(fido, "credential_list", return_value={"used": 99}):
+            fido.manage(second_key, self.request)
+        self.ctap.make_credential.assert_not_called()
+        second_key.make_credential.assert_called_once()
+
+    def test_unknown_capacity_and_delete_never_write(self):
+        self.reader.get_metadata.return_value = {}
+        with self.assertRaises(KeyError):
+            fido.manage(self.ctap, self.request)
+        with self.assertRaises(fido.UserError):
+            fido.manage(self.ctap, dict(self.request, action="delete"))
+        self.ctap.make_credential.assert_not_called()
+        self.reader.delete_cred.assert_not_called()
+
+    def test_created_but_refresh_failed(self):
+        self.stock(98, 2)
+        with patch.object(fido, "credential_list", side_effect=ValueError):
+            with self.assertRaisesRegex(fido.UserError, "已创建"):
+                fido.manage(self.ctap, self.request)
+        self.ctap.make_credential.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
