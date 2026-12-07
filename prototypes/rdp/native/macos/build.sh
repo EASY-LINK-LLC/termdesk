@@ -35,7 +35,8 @@ if [[ ! -f "$openssl_dir/include/openssl/ssl.h" ]]; then
   echo 'Run python3 build-openssl.py first, or set TERMDESK_RDP_OPENSSL_DIR to a macOS 12 compatible prefix.' >&2
   exit 1
 fi
-"$cmake_bin" -S .cache/FreeRDP-3.33.1 -B .cache/build-freerdp \
+# Use the archive's version even when the enclosing TermDesk checkout has a tag.
+"$cmake_bin" -S .cache/FreeRDP-3.33.1 -B .cache/build-freerdp -DUSE_VERSION_FROM_GIT_TAG=OFF \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prototype_dir/.cache/prefix" \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
   -DWITH_CLIENT=OFF -DWITH_CLIENT_COMMON=ON -DWITH_SERVER=OFF -DWITH_SAMPLE=OFF \
