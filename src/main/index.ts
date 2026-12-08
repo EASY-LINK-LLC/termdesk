@@ -682,12 +682,16 @@ app.whenReady().then(async () => {
   })
   guardedHandle('ssh:create-account',async(event,id,input:LinuxAccountInput)=>{
     const context=check(event),sid=idOf(id)
-    const ids=validateAccountInput(input,context.sessions.host(sid).port)
-    const revision=context.revision, access=securityRevision
-    const keys=await vault.accountPublicKeys(input.username,ids)
-    requireCurrent(context,revision,access)
-    try { return runAccountOperation(context,sid,()=>context.sessions.createAccount(sid,input,keys)) }
-    finally { input.rootPassword='' }
+    try {
+      const ids=validateAccountInput(input,context.sessions.host(sid).port)
+      const revision=context.revision, access=securityRevision
+      const keys=await vault.accountPublicKeys(input.username,ids)
+      requireCurrent(context,revision,access)
+      // The SSH session reads the password after its asynchronous target check.
+      return await runAccountOperation(context,sid,()=>context.sessions.createAccount(sid,input,keys))
+    } finally {
+      if (input && typeof input === 'object') input.rootPassword=''
+    }
   })
   guardedHandle('ssh:enable-account-su',(event,id,username)=>check(event).sessions.enableAccountSu(idOf(id),username))
   guardedHandle('ssh:retry-account-key',(event,id,username,rootPassword)=>{const context=check(event),sid=idOf(id);return runAccountOperation(context,sid,()=>context.sessions.retryAccountKey(sid,username,rootPassword))})

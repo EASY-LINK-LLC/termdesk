@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { notify } from '../../tips'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, Check, ChevronRight, CornerRightUp, ExternalLink, File, Folder, HardDrive, RefreshCw } from '@lucide/vue'
 import type { OpsResponse } from '../../../../shared/operations'
@@ -84,7 +85,7 @@ function down(target: string) {
 }
 async function cancel() {
   try { await window.termdesk?.ssh.cancelScan(props.session) }
-  catch (e) { if (!disposed) error.value = errorText(e) }
+  catch (e) { if (!disposed) notify(errorText(e),'error') }
 }
 watch(() => props.visible, visible => { if (!visible && busy.value) void cancel() })
 onMounted(load)

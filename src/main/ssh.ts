@@ -1,7 +1,7 @@
 import { accountLoginKeys, isFidoReference } from '../shared/vault'
 import { atFirewallShellPrompt, readTerminalFirewall, runTerminalCommand, type FirewallTerminalCapture } from './terminalFirewall'
 import { applyInRootTerminal, confirmFirewallConnection } from './firewallActivation'
-import { tuningTerminalScript, directoryScanScript, parseOperationResult, runOperation } from './operations'
+import { managedTerminalScript, directoryScanScript, parseOperationResult, runOperation } from './operations'
 import { reviewedInstall, submitOfficialInstall, waitForInstall, removeCommand, softwareProduct } from './softwareInstall'
 import type { SoftwareRemoval, SoftwareSelection } from '../shared/software'
 import type { OpsKind, OpsResponse } from '../shared/operations'
@@ -282,15 +282,15 @@ export class SshSessions {
     try {
       const uid = await this.checkOperationTarget(session)
       controller.signal.throwIfAborted()
-      if (kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
+      if (kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
         const payload = {...(input as object), login:session.host.username}
         if (kind === 'tuning') {
           const info = await runOperation(session.client,kind,payload,controller.signal)
           return {...info,root:uid==='0'}
         }
-        if (kind === 'applyTuning' && uid !== '0') throw new Error(terminalRootRequired)
+        if ((kind === 'nginxAction' || kind === 'applyTuning') && uid !== '0') throw new Error(terminalRootRequired)
         const elevated = session.host.username !== 'root' && uid === '0'
-          && (kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
+          && (kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
         if (!elevated) return await runOperation(session.client,kind,payload,controller.signal)
         const channel = session.channel, revision = session.inputRevision
         if (!channel || session.terminalAccount) throw new Error('当前终端正忙，请稍后重试')
@@ -303,10 +303,10 @@ export class SshSessions {
         ensureIdle()
         session.terminalAccount=controller
         try {
-          const script = tuningTerminalScript(kind,payload)
+          const script = managedTerminalScript(kind,payload)
           const result = await withVerifiedTerminalScript(session.client,session.host.username,script,controller.signal,command=>{
             ensureIdle()
-            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,'tuning')
+            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,kind.startsWith('nginx')?'nginx':'tuning')
           })
           if (result.code) throw new Error('远端操作未完成，请刷新后检查实际状态')
           return parseOperationResult<OpsResponse[typeof kind]>(result.output)

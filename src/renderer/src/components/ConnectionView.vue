@@ -6,6 +6,7 @@ import SoftwareManager from './operations/SoftwareManager.vue'
 import OperationsPanel from './operations/Panel.vue'
 import type {FirewallTemplate} from '../../../shared/operations'
 import { ShieldCheck, Wrench, Package, Fingerprint, Usb, ChevronDown, ChevronUp, RotateCw, Search, History, PanelRightClose, PanelRightOpen, CaseSensitive, Braces } from '@lucide/vue'
+import TerminalClipboardMenu from './TerminalClipboardMenu.vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { isTerminalSearchShortcut } from '../../../shared/window'
@@ -274,7 +275,15 @@ function reconnectOnEnter(event:KeyboardEvent){
  if(event.type!=='keydown'||event.key!=='Enter'||event.repeat||event.isComposing||event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||disposed||!props.active||!paneVisible.value||!opened.value||connecting.value||!['closed','error'].includes(state.value))return false
  event.preventDefault();event.stopPropagation();reconnect();return true
 }
-function paste(event:ClipboardEvent){event.preventDefault();event.stopImmediatePropagation();if(state.value!=='connected')return;const text=event.clipboardData?.getData('text/plain')||'';if(text.length>65536){message.value=operationError.value='粘贴内容过大，请分批输入';return}term.paste(text)}
+function pasteText(text: string) {
+ if(disposed || !props.active || !paneVisible.value || securityState.locked || state.value!=='connected')return
+ if(text.length>65536){notify('粘贴内容过大，请分批输入','error');return}
+ if(text)term.paste(text)
+}
+function paste(event:ClipboardEvent){
+ event.preventDefault();event.stopImmediatePropagation()
+ pasteText(event.clipboardData?.getData('text/plain') || '')
+}
 onMounted(async()=>{
  if(props.sftpOnly){
   unsubscribe=api?.onEvent(event=>{
@@ -288,7 +297,7 @@ onMounted(async()=>{
  // Load the bundled face before xterm measures cells; a late fallback swap changes wrapping.
  try{await Promise.all([document.fonts.load('400 14px "Source Code Pro"'),document.fonts.load('700 14px "Source Code Pro"'),document.fonts.load('italic 400 14px "Source Code Pro"')])}catch{/* The system monospace fallback remains available. */}
  if(disposed)return
- term=new Terminal({...terminalTypography,...terminalRenderOptions(selectedTheme.value),fontSize:terminalPreferences.value.fontSize,cursorBlink:true,scrollback:5000,allowProposedApi:true,allowTransparency:false})
+ term=new Terminal({...terminalTypography,...terminalRenderOptions(selectedTheme.value),fontSize:terminalPreferences.value.fontSize,rightClickSelectsWord:false,cursorBlink:true,scrollback:5000,allowProposedApi:true,allowTransparency:false})
  fit=new FitAddon();search=new SearchAddon({highlightLimit:1000});term.loadAddon(fit);term.loadAddon(search);term.open(terminalElement.value!);search.onDidChangeResults(value=>{searchResult.value=value});document.addEventListener('keydown',shortcut)
  addressHighlights=createTerminalAddressHighlighter(term,selectedTheme.value.addressColor,paneVisible.value&&!windowBlocked&&document.visibilityState==='visible')
  document.addEventListener('visibilitychange',syncWindowVisibility)
@@ -337,7 +346,7 @@ defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
  <div v-if="!sftpOnly" v-show="opened" class="live-terminal" :style="{background:selectedTheme.colors.background}">
   <Teleport to="#terminal-title-actions"><div v-show="active&&opened" class="terminal-title-buttons"><Button v-if="state!=='connected'" variant="ghost" size="icon" aria-label="重新连接" title="重新连接" @click="reconnect"><RotateCw/></Button><Button variant="ghost" size="icon" :aria-label="toolsOpen?'收起终端工具':'展开终端工具'" :title="toolsOpen?'收起终端工具':'展开终端工具'" :aria-expanded="toolsOpen" @click="toolsOpen=!toolsOpen"><PanelRightClose v-if="toolsOpen"/><PanelRightOpen v-else/></Button></div></Teleport>
   <div class="terminal-workspace">
-   <div ref="canvas" class="terminal-canvas" style="position:relative"><div ref="terminalElement" class="xterm-container"/><p v-if="state==='closed'||state==='error'" class="terminal-ended">连接已结束，终端内容已保留。按回车重新连接。</p></div>
+   <div ref="canvas" class="terminal-canvas" style="position:relative"><TerminalClipboardMenu :active="active && paneVisible && opened" :connected-session="state==='connected'?sessionId:''" :get-selection="() => term?.getSelection() || ''" @paste="pasteText" @focus="focusTerminal"><div ref="terminalElement" class="xterm-container"/></TerminalClipboardMenu><p v-if="state==='closed'||state==='error'" class="terminal-ended">连接已结束，终端内容已保留。按回车重新连接。</p></div>
    <Transition name="terminal-drawer" @after-enter="focusSearch"><ResizableSidebar v-show="toolsOpen" side="right" aria-label="终端工具">
     <nav :style="{'--tool-index':toolTabs.findIndex(item=>item.id===tool)}" class="terminal-tool-tabs" aria-label="终端工具切换"><Button v-for="item in toolTabs" :key="item.id" variant="ghost" size="icon" :aria-label="item.name" :title="item.name" :aria-pressed="tool===item.id" :class="{selected:tool===item.id}" @click="accountTool=null;tool=item.id"><component :is="item.icon"/></Button></nav>
     <LinuxUserCleanup v-if="state==='connected' && accountTool==='cleanup'" :key="sessionId" :session-id="sessionId" :shell-revision="accountShellRevision" :address="connectionHost.address" :port="connectionHost.port" @back="accountTool=null"/>

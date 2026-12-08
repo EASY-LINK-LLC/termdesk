@@ -18,7 +18,7 @@ export function clearTips() {
   tips.value = []
 }
 
-export function notify(message: string, tone: TipTone = 'success', duration = 3500) {
+export function notify(message: string, tone: TipTone = 'success', duration = tone === 'error' ? 7000 : 3500) {
   if (!message) return
   const previous = tips.value.find(tip => tip.message === message && tip.tone === tone)
   if (previous) dismissTip(previous.id)

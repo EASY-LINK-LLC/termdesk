@@ -98,14 +98,14 @@ async function disconnect(){
   try{
     await api.disconnect(saved.value.revision,removalId.value)
     if(request===epoch)await sync()
-  }catch(e){if(request===epoch){formError.value=errorText(e);busy.value=false}}
+  }catch(e){if(request===epoch){notify(errorText(e),'error');busy.value=false}}
 }
 async function add(){
   if(!picked.value.length||props.readonly||busy.value)return
   const request=++epoch
   busy.value=true
   try{const n=await props.commit(picked.value,group.value,protocol.value);if(request!==epoch)return;selection.value=[];notify(n?'已加入 '+n+' 台主机':'所选服务器已在主机库中','success')}
-  catch(e){if(request===epoch)error.value=errorText(e)}
+  catch(e){if(request===epoch)notify(errorText(e),'error')}
   finally{if(request===epoch)busy.value=false}
 }
 onMounted(()=>{unlisten=api?.onChange(sync);void sync()})

@@ -1,5 +1,6 @@
 import type { Client, ClientChannel } from 'ssh2'
 import program from './linux-operations.py?raw'
+import nginxProgram from './linux-nginx.py?raw'
 import tuningProgram from './linux-tuning.py?raw'
 import softwareProgram from './linux-software.py?raw'
 import officialSources from './official-software.py?raw'
@@ -8,11 +9,18 @@ import { isZoneTarget, parseRule, type OpsResponse, type OpsInput, type OpsKind 
 
 const pythonCommand = (program:string) => "exec python3 -I -c '" + program.replaceAll("'", "'\\''") + "'"
 export const operationCommand = pythonCommand(program)
+const nginxCommand = pythonCommand(nginxProgram)
 const tuningCommand = pythonCommand(tuningProgram+'\n'+program)
 const softwareCommand = pythonCommand(officialSources+'\n'+softwareProgram)
-const supported = new Set(['tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','network','mounts','directories','services','supervisorServices','unitConfig','journal','containers','logs','firewall','apply','setZoneTarget'])
+const supported = new Set(['nginxOverview','nginxAction','tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','network','mounts','directories','services','supervisorServices','unitConfig','journal','containers','logs','firewall','apply','setZoneTarget'])
 export function requestBody(kind: OpsKind, input: unknown) {
   if (!supported.has(kind)) throw new Error('未知运维工具')
+  if (kind === 'nginxOverview') return JSON.stringify({kind,input:{}})
+  if (kind === 'nginxAction') {
+    const action = (input as Partial<OpsInput['nginxAction']> | null)?.action
+    if (!action || !['start','stop','restart','reload'].includes(action)) throw new Error('未知 Nginx 操作')
+    return JSON.stringify({kind,input:{action}})
+  }
   if (kind === 'softwareInventory') return JSON.stringify({kind,input:{patterns:managedPackages}})
   if (kind === 'softwareVersions') return JSON.stringify({kind,input:{product:softwareProduct(input)}})
   if (kind === 'setZoneTarget') {
@@ -35,8 +43,9 @@ export function requestBody(kind: OpsKind, input: unknown) {
   if (body.length>8192) throw new Error('运维请求过长')
   return body
 }
-export function tuningTerminalScript(kind:'applyTuning'|'tuningLimits',input:unknown) {
-  return tuningCommand + " <<'TD_TUNING_INPUT'\n" + requestBody(kind,input) + '\nTD_TUNING_INPUT\n'
+export function managedTerminalScript(kind:'applyTuning'|'tuningLimits'|'nginxOverview'|'nginxAction',input:unknown) {
+  const command = kind === 'nginxOverview' || kind === 'nginxAction' ? nginxCommand : tuningCommand
+  return command + " <<'TD_OPERATION_INPUT'\n" + requestBody(kind,input) + '\nTD_OPERATION_INPUT\n'
 }
 export function directoryScanScript(input:unknown) {
   const path = (input as Partial<OpsInput['directories']> | null)?.path
@@ -79,11 +88,12 @@ export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unkno
     }
     const cancel=()=>stop('操作已取消')
     const disconnect=()=>finish(new Error('SSH 连接已断开，请重新检查远端状态'))
-    const timer=setTimeout(()=>stop('读取超时，请检查远端状态'),kind==='softwareVersions'?480000:kind==='applyTuning'||kind==='directories'?120000:(kind==='apply'||kind==='setZoneTarget')?180000:45000)
+    const timer=setTimeout(()=>stop('读取超时，请检查远端状态'),kind==='softwareVersions'?480000:kind==='applyTuning'||kind==='nginxAction'||kind==='directories'?120000:(kind==='apply'||kind==='setZoneTarget')?180000:45000)
     signal.addEventListener('abort',cancel,{once:true})
     client.once('close',disconnect)
     if(signal.aborted){cancel();return}
-    const command = kind==='softwareVersions'||kind==='softwareInventory' ? softwareCommand
+    const command = kind==='nginxOverview'||kind==='nginxAction' ? nginxCommand
+      : kind==='softwareVersions'||kind==='softwareInventory' ? softwareCommand
       : ['tuning','tuningLimits','applyTuning'].includes(kind) ? tuningCommand : operationCommand
     client.exec(command,(err,stream)=>{
       if(err){finish(new Error('SSH 服务器未能打开工具通道'));return}

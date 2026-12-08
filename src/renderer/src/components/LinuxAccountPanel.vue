@@ -21,14 +21,14 @@ const shellRoot = ref(false)
 const existingMode = computed(() => isRoot.value === false && !result.value)
 const enableExistingAdmin = ref(false)
 const adminState = ref<'loading'|'enabled'|'disabled'|'unknown'>('loading')
-const configured = ref('')
+const configured = ref(false)
 const permissionError = ref('')
 const permissionRefresh = ref(0)
 const checkingPermission = ref(false)
 const permissionNotice = ref<HTMLElement>()
 const proposedPort = ref(String(initialSshPort(props.host.port)))
 const keys = ref<CredentialMeta[]>([]), loading = ref(false), busy = ref(false)
-const error = ref(''), keyError = ref(''), result = ref<LinuxAccountResult>()
+const keyError = ref(''), result = ref<LinuxAccountResult>()
 const targetUsername = computed(()=>existingMode.value ? props.host.username : username.value)
 const availableKeys = computed(()=>keys.value.filter(key=>matchesAccountKey(key,targetUsername.value)))
 const keyOptions = computed(() => availableKeys.value.map(credentialOption))
@@ -68,7 +68,7 @@ watch([() => props.visible, () => props.sessionId, permissionRefresh, () => secu
     adminState.value = 'loading'
     enableExistingAdmin.value = false
     permissionError.value = ''
-    configured.value = ''
+    configured.value = false
   }
   checkingPermission.value = visible && !locked
   if (!visible || locked) return
@@ -128,23 +128,22 @@ const canConfigure = computed(() => shellRoot.value && adminState.value !== 'loa
 async function configureExisting() {
   if (checkingPermission.value || !canConfigure.value) return
   busy.value = true
-  configured.value = ''
-  error.value = ''
+  configured.value = false
   try {
     const ids = [...credentialIds.value]
     const includeAdmin = adminState.value === 'disabled' && enableExistingAdmin.value
     await window.termdesk!.ssh.configureLoginAccount(props.sessionId,props.host.username,ids,includeAdmin)
-    configured.value = props.host.username+' 已配置 '+ids.length+' 把 SSH 公钥'+(includeAdmin || adminState.value==='enabled'?'及 sudo、su 权限。':'。')
+    configured.value = true
+    notify(props.host.username+' 已配置 '+ids.length+' 把 SSH 公钥'+(includeAdmin || adminState.value==='enabled'?'及 sudo、su 权限。':'。'))
     enableExistingAdmin.value = false
     adminState.value = await readAdminState(props.sessionId)
-  } catch (e) { error.value = message(e) }
+  } catch (e) { notify(message(e),'error') }
   finally { busy.value = false; shellRoot.value = false }
 }
 
 async function submit() {
   if (busy.value || checkingPermission.value || permissionError.value || isRoot.value !== true || (!result.value && !canInitialize.value)) return
   busy.value = true
-  error.value = ''
   try {
     const api = window.termdesk?.ssh
     if (!api?.createAccount) throw new Error('请重启 TermDesk 以启用初始化账户')
@@ -166,7 +165,7 @@ async function submit() {
       permissionRefresh.value++
       await nextTick()
       permissionNotice.value?.scrollIntoView({block:'nearest'})
-    } else error.value = reason
+    } else notify(reason,'error')
   } finally {
     busy.value = false
     if (!securityState.locked && props.visible && !result.value && !rootPassword.value) rootPassword.value=generateRootPassword()
@@ -175,18 +174,16 @@ async function submit() {
 async function enableSu() {
   if (busy.value || checkingPermission.value || permissionError.value || !isRoot.value) return
   busy.value = true
-  error.value = ''
   try {
     await window.termdesk!.ssh.enableAccountSu(props.sessionId, username.value)
     notify(username.value+' 已启用 su','success')
-  } catch (e) { error.value = message(e) }
+  } catch (e) { notify(message(e),'error') }
   finally { busy.value = false }
 }
 
 function back() {
   if (busy.value) return
   if (result.value && !result.value.pendingStep) { proposedPort.value=String(initialSshPort(props.host.port)); username.value = 'devops'; rootPassword.value = ''; sudo.value = true; credentialIds.value = []; result.value = undefined }
-  error.value = ''
   emit('back')
 }
 </script>
@@ -253,7 +250,6 @@ function back() {
       <div v-if="!result" class="actions">
         <Button v-if="existingMode" type="submit" variant="primary" :disabled="!canConfigure" :aria-disabled="checkingPermission || !canConfigure">{{ busy ? '正在配置…' : '应用账户配置' }}</Button>
         <p v-if="existingMode && shellRoot" class="hint">点击应用后，在当前 root 终端按回车执行。</p>
-        <p v-if="configured" role="status">{{ configured }}</p>
         <Button v-if="!existingMode" type="submit" variant="primary" :disabled="!canInitialize" :aria-disabled="checkingPermission || !canInitialize">{{ busy ? '正在初始化…' : '初始化账户' }}</Button>
         <Button v-if="isRoot" variant="ghost" :disabled="busy || !!permissionError || !validLinuxUsername(username)" @click="enableSu">为已有账户启用 su</Button>
       </div>
@@ -267,7 +263,6 @@ function back() {
       <Button v-if="result.pendingStep" :disabled="isRoot !== true || !!permissionError || busy" @click="submit">{{ busy ? '正在重试…' : '重试未完成步骤' }}</Button>
       <Button v-if="!result.pendingStep" variant="primary" @click="emit('openAccount', result.username, result.port!)">以 {{ result.username }} 打开新会话</Button>
     </div>
-    <p v-if="error" role="alert">{{ error }}</p>
   </section>
 </template>
 <style scoped>

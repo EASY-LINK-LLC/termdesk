@@ -27,6 +27,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Linux helper line endings on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path src/main/*.sh, src/main/*.py | ForEach-Object {
+            if ([System.IO.File]::ReadAllText($_.FullName).Contains("`r")) {
+              throw "Linux helper must use LF line endings: $($_.Name)"
+            }
+          }
+
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

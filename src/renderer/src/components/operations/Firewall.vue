@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { notify } from '../../tips'
 import {computed,onMounted,ref,useId,watch} from 'vue'
 import {LockKeyhole,Plus,RefreshCw,ShieldCheck} from '@lucide/vue'
 import {zoneTargets,isZoneTarget,type OpsInput,blocksCurrentSsh,listPort,templateTypeLabel,newRule,parseRule,ruleLabel,type FirewallRule,type FirewallTemplate,type OpsResponse} from '../../../../shared/operations'
@@ -13,7 +14,7 @@ import ListPortFields from './ListPortFields.vue'
 import RuleFields from './RuleFields.vue'
 import {read,errorText} from './client'
 const props=defineProps<{session:string;host:string;templates:FirewallTemplate[]}>()
-const info=ref<OpsResponse['firewall']>(),error=ref(''),message=ref(''),drafts=ref<FirewallRule[]>([])
+const info=ref<OpsResponse['firewall']>(),error=ref(''),drafts=ref<FirewallRule[]>([])
 const templateOpen=ref(false),templateError=ref('')
 const chosen=ref(''),editor=ref(false),review=ref(false),form=ref(newRule()),formError=ref(''),busy=ref(false),loading=ref(false)
 const needsRoot=computed(()=>info.value?.terminalOnly && info.value.active==null)
@@ -88,14 +89,13 @@ async function applyTarget() {
   const change=targetChange.value
   if (!targetReview.value || busy.value || !change || !info.value?.active || info.value.terminalOnly) return
   busy.value=true
-  message.value=''
   try {
     await read(props.session,'setZoneTarget',{...change})
     await refresh()
-    message.value=change.zone+' 区域策略已更新为 '+change.target
+    notify(change.zone+' 区域策略已更新为 '+change.target)
   } catch(e) {
     await refresh()
-    error.value=errorText(e)
+    notify(errorText(e),'error')
   } finally {
     targetReview.value=false
     busy.value=false
@@ -113,7 +113,7 @@ function stage(items:FirewallRule[]){
  const next=[...drafts.value]
  for(const rule of rules)if(!next.some(r=>ruleLabel(r)===ruleLabel(rule)))next.push(rule)
  if(next.length>64)throw new Error('每次最多提交 64 条规则')
- drafts.value=next;message.value='';error.value=''
+ drafts.value=next;error.value=''
 }
 function openTemplates(){
  resetScope()
@@ -137,7 +137,7 @@ function add(){
 }
 async function apply(){
  if(!canReview.value||!review.value||!info.value||!drafts.value.length)return
- busy.value=true;error.value='';message.value='正在应用防火墙规则…'
+ busy.value=true;error.value='';notify('正在应用防火墙规则…','info')
  try{
    const enable=!info.value.active, useTerminal=!!info.value.terminalOnly
    review.value=false
@@ -145,11 +145,12 @@ async function apply(){
    drafts.value.splice(0,result.done)
    review.value=false
    await refresh(useTerminal)
-   message.value=(enable && !result.error?'已启用防火墙并验证 SSH 连接。':'')+'已处理 '+result.done+' 条规则'
-   if(result.error)error.value=result.error
+   const summary=(enable && !result.error?'已启用防火墙并验证 SSH 连接。':'')+'已处理 '+result.done+' 条规则'
+   if(result.error)notify(summary+'。'+result.error,'error')
+   else notify(summary)
  }catch(e){
-   message.value='';review.value=false;await refresh(!!info.value?.terminalOnly)
-   if(errorText(e)!==terminalRootRequired || !needsRoot.value)error.value=errorText(e)+'。请核对远端规则后再试。'
+   review.value=false;await refresh(!!info.value?.terminalOnly)
+   if(errorText(e)!==terminalRootRequired || !needsRoot.value)notify(errorText(e)+'。请核对远端规则后再试。','error')
  }finally{busy.value=false}
 }
 onMounted(()=>refresh())
@@ -183,7 +184,7 @@ onMounted(()=>refresh())
  <FirewallTable v-else-if="rows.length" class="current-firewall-rules" hide-direction :rows="rows" label="现有防火墙规则"/><p v-else-if="!needsRoot" class="op-note">{{loading?'正在读取…':info?.active==null?'未能读取规则':'暂无可显示的规则'}}</p>
  <template v-if="drafts.length"><h3>待应用 · {{drafts.length}}</h3><FirewallTable :rows="draftRows" label="待应用的规则"><template #action="{index}"><Button size="sm" :disabled="busy" @click="drafts.splice(index,1)">移除</Button></template></FirewallTable>
  <div class="op-actions"><Button size="sm" variant="primary" :disabled="!canReview" @click="review=true">审查更改</Button></div></template>
- <p v-if="error" class="op-error" role="alert">{{error}}</p><p v-if="message" class="op-note" role="status">{{message}}</p>
+ <p v-if="error" class="op-error" role="alert">{{error}}</p>
  <Dialog v-model:open="targetReview" :busy="busy" title="修改区域策略？" :description="[host,targetChange?.zone].join(' · ')">
    <p>{{targetChange?.previous}} → <strong>{{targetChange?.target}}</strong></p>
    <p class="op-note">将保存永久策略并重载 firewalld。重载会替换所有区域的运行时配置，仅在运行时添加的规则可能丢失。请确认永久规则允许当前 SSH 端口 {{info?.port}} / TCP。</p>

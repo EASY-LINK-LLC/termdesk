@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { notify } from '../../tips'
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import type {LimitDetails,TuningChange,TuningOverview} from '../../../../shared/linuxTuning'
 import Button from '../ui/Button.vue'
@@ -11,7 +12,7 @@ import {read,errorText} from './client'
 const props=defineProps<{session:string;title:string}>()
 defineEmits<{back:[]}>()
 const info=ref<TuningOverview>(), limits=ref<LimitDetails>(), services=ref<string[]>([])
-const busy=ref(false), error=ref(''), notice=ref(''), limitError=ref(''), serviceError=ref('')
+const busy=ref(false), error=ref(''), limitError=ref(''), serviceError=ref('')
 const unit=ref(''), algorithm=ref(''), persist=ref(false), restart=ref(false), soft=ref(''), hard=ref('')
 const change=ref<TuningChange>(), reviewing=ref(false)
 let disposed=false
@@ -58,7 +59,7 @@ async function refresh(){
 }
 async function selectTarget(value:string){
   if(busy.value)return
-  unit.value=value;busy.value=true;notice.value=''
+  unit.value=value;busy.value=true
   try {await loadLimits()} finally{busy.value=false}
 }
 function review(setting:'nofile'|'algorithm'){
@@ -74,13 +75,11 @@ function review(setting:'nofile'|'algorithm'){
 }
 async function apply(){
   if(!change.value||!editable.value||!reviewing.value)return
-  busy.value=true;notice.value='';error.value=''
-  let failure=''
-  try {notice.value=await read(props.session,'applyTuning',change.value)}
-  catch(e){failure=errorText(e)}
+  busy.value=true;error.value=''
+  try {notify(await read(props.session,'applyTuning',change.value))}
+  catch(e){notify(errorText(e),'error')}
   finally{reviewing.value=false;busy.value=false}
   await refresh()
-  if(failure)error.value=[failure,error.value].filter(Boolean).join(' · ')
 }
 function mib(value:number|null){return value==null?'—':(value/1024).toLocaleString('zh-CN',{maximumFractionDigits:1})+' MiB'}
 function rate(value:number|null){return value==null?'—':(value/1024).toFixed(1)+' KiB/s'}
@@ -94,7 +93,6 @@ onMounted(refresh)
 <template>
   <ToolHeader :title="title" refresh-label="刷新参数与权限" :busy="busy" :refreshing="busy" @back="$emit('back')" @refresh="refresh"/>
   <p v-if="error" class="op-error" role="alert">{{error}}</p>
-  <p v-if="notice" class="op-note" role="status">{{notice}}</p>
   <p v-if="busy&&!info" class="op-note">正在读取主机参数…</p>
   <template v-if="info">
     <RootSessionNotice v-if="!info.root"/>

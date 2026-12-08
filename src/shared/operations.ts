@@ -91,7 +91,13 @@ export type ZoneTarget = typeof zoneTargets[number]
 export function isZoneTarget(value: unknown): value is ZoneTarget {
   return zoneTargets.some(target => target === value)
 }
+export type NginxAction = 'start' | 'stop' | 'restart' | 'reload'
+export interface NginxSite {
+  names:string[]; listen:string[]; roots:string[]; proxies:string[]; file:string; default:boolean
+}
 export interface OpsResponse {
+  nginxOverview:{state:'running'|'stopped'|'unknown';statusError:string;error:string;config:{path:string;text:string;workers:string;sites:NginxSite[]}|null}
+  nginxAction:boolean
   tuning:TuningOverview
   tuningLimits:LimitDetails
   applyTuning:string
@@ -113,6 +119,8 @@ export interface OpsResponse {
   apply:{done:number;error:string}
 }
 export interface OpsInput {
+  nginxOverview?:never
+  nginxAction:{action:NginxAction}
   tuning?:never
   tuningLimits:{unit:string}
   applyTuning:TuningChange

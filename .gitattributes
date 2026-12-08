@@ -1,2 +1,6 @@
 # The npm postinstall script applies this diff against LF-normalized ssh2 sources.
 *.patch text eol=lf
+
+# These files are embedded verbatim and sent to the remote Linux host.
+src/main/*.sh text eol=lf
+src/main/*.py text eol=lf

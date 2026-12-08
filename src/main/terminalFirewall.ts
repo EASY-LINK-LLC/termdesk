@@ -32,7 +32,7 @@ export async function readTerminalFirewall(channel: ClientChannel, signal: Abort
 // The command is built by the main process. Keep the foreground shell's echo
 // and our command output out of the terminal, while retaining unrelated lines.
 export function runTerminalCommand(channel:ClientChannel, signal:AbortSignal, query:string,
-  ready:(capture:FirewallTerminalCapture)=>void, timeout:number, operation:'firewall'|'scan'|'tuning'='firewall'):Promise<{code:number;output:string}> {
+  ready:(capture:FirewallTerminalCapture)=>void, timeout:number, operation:'firewall'|'scan'|'tuning'|'nginx'='firewall'):Promise<{code:number;output:string}> {
   signal.throwIfAborted()
   const marker = 'TD_' + randomUUID().replaceAll('-', '')
   const prefix = marker + '|'
@@ -56,7 +56,7 @@ export function runTerminalCommand(channel:ClientChannel, signal:AbortSignal, qu
       if (error) reject(error)
       else resolve({code,output})
     }
-    const label = operation === 'scan' ? '目录扫描' : operation === 'tuning' ? '参数优化' : '防火墙操作'
+    const label = operation === 'nginx' ? 'Nginx 操作' : operation === 'scan' ? '目录扫描' : operation === 'tuning' ? '参数优化' : '防火墙操作'
     const cancel = () => finish(new Error(label+'已取消'))
     // Locking the workspace can abort the request after a command has reached
     // the remote shell. Drain its tagged output until the final status arrives.

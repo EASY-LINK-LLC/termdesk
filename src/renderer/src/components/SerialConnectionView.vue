@@ -7,6 +7,7 @@ import type { Host } from '../../../shared/model'
 import type { SessionState } from '../../../shared/ssh'
 import { terminalPreferences, terminalRenderOptions, terminalThemes, terminalTypography } from '../terminalPreferences'
 import { securityState } from '../security'
+import TerminalClipboardMenu from './TerminalClipboardMenu.vue'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 
@@ -50,7 +51,7 @@ async function connect() {
   }
 }
 onMounted(() => {
-  terminal = new Terminal({...options(), cursorBlink:true, scrollback:5000})
+  terminal = new Terminal({...options(), rightClickSelectsWord:false, cursorBlink:true, scrollback:5000})
   terminal.loadAddon(fit)
   terminal.open(canvas.value!)
   observer = new ResizeObserver(fitTerminal)
@@ -90,7 +91,7 @@ defineExpose({focusTerminal, showConnectionDetails: () => { details.value = true
       <span>{{host.address}} · {{message}}</span>
       <Button v-if="api && (state==='error'||state==='closed')" size="sm" @click="connect">重新连接</Button>
     </div>
-    <div class="terminal-canvas"><div ref="canvas" class="xterm-container"/></div>
+    <div class="terminal-canvas"><TerminalClipboardMenu :active="active" :connected-session="state==='connected'?id:''" :get-selection="() => terminal?.getSelection() || ''" @paste="terminal?.paste($event)" @focus="focusTerminal"><div ref="canvas" class="xterm-container"/></TerminalClipboardMenu></div>
     <Dialog v-model:open="details" title="串口连接详情" :description="host.address">
       <p>{{message}}</p>
       <p v-if="host.serial">{{host.serial.baudRate}} baud · {{host.serial.dataBits}} 数据位 · {{host.serial.stopBits}} 停止位 · {{ {none:'无校验',odd:'奇校验',even:'偶校验'}[host.serial.parity] }} · {{ {none:'无流控',hardware:'RTS/CTS',software:'XON/XOFF'}[host.serial.flowControl] }}</p>

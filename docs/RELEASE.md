@@ -4,10 +4,10 @@
 
 首次准备依赖时在项目目录执行 `npm ci`，已有依赖的重新打包不需要机械重复安装。`npm run package:mac` 在 macOS 上生成 Apple Silicon 分享 ZIP，校验成功后自动删除项目内本次打包的 TermDesk.app；`npm run package:win` 构建 Windows x64 NSIS 安装程序，可从 macOS 交叉打包；按用户要求不再生成 Windows 便携 zip；`npm run package:all` 在 Mac 上先完成一轮生产构建，再依次打包两平台。产物按 `release/${os}/` 分平台保存：macOS 为 `release/mac/`，Windows 为 `release/win/`；不发布、不自动覆盖系统中的已安装 App。
 
-`release/` 根目录只保留 `mac/`、`win/` 两个目录，仅保留最新版本，不积累旧包、便携包、中间文件、旧校验和或旧说明。当前两平台版本为 0.2.0。
+`release/` 根目录只保留 `mac/`、`win/` 两个目录，仅保留最新版本，不积累旧包、便携包、中间文件、旧校验和或旧说明。当前两平台版本为 0.2.1。
 
-- `release/mac/TermDesk-0.2.0-mac-arm64.zip`
-- `release/win/TermDesk-0.2.0-windows-x64-setup.exe`
+- `release/mac/TermDesk-0.2.1-mac-arm64.zip`
+- `release/win/TermDesk-0.2.1-windows-x64.zip`，解压后运行 `TermDesk-0.2.1-windows-x64-setup.exe`。
 
 两平台各自提供目录内的 `使用说明.txt` 和 `SHA256SUMS.txt`。
 

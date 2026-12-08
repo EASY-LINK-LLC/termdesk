@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { notify } from '../../tips'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { softwareNames, type SoftwareCatalog, type SoftwareChoice, type SoftwareId } from '../../../../shared/software'
 import type { OpsResponse } from '../../../../shared/operations'
@@ -6,6 +7,7 @@ import { terminalRootRequired } from '../../../../shared/ssh'
 import RootSessionNotice from '../RootSessionNotice.vue'
 import { read, errorText } from './client'
 import ToolHeader from './ToolHeader.vue'
+import NginxManager from './NginxManager.vue'
 import SoftwareConfig from './SoftwareConfig.vue'
 import Dialog from '../ui/Dialog.vue'
 import Select from '../ui/Select.vue'
@@ -15,8 +17,10 @@ const props=defineProps<{session:string;product:SoftwareId;visible:boolean;inven
 const emit=defineEmits<{back:[];terminal:[];refresh:[]}>()
 const configOpen=ref(false),removeOpen=ref(false),removal=ref<string[]>([])
 const installed=computed(()=>props.inventory?.products[props.product]??{})
+const nginxInstalled=computed(()=>props.product==='nginx' && Object.keys(installed.value).length>0)
+const needsCatalog=computed(()=>props.product!=='nginx'||(!!props.inventory&&!nginxInstalled.value))
 const catalog=ref<SoftwareCatalog>(), selection=ref('')
-const loading=ref(false), submitting=ref(false), error=ref(''), message=ref('')
+const loading=ref(false), submitting=ref(false), error=ref('')
 const labels={install:'确认安装',same:'已安装',upgrade:'确认升级',downgrade:'确认降级',complete:'确认补全安装'}
 let revision=0,disposed=false
 onBeforeUnmount(()=>{disposed=true;revision++})
@@ -26,8 +30,9 @@ const options=computed(()=>catalog.value?.choices.map(c=>({
 }))??[])
 const selected=computed(()=>catalog.value?.choices.find(c=>choiceId(c)===selection.value))
 async function refresh(){
+  if(!needsCatalog.value)return
   const request=++revision
-  catalog.value=undefined;selection.value='';error.value='';message.value='';loading.value=true
+  catalog.value=undefined;selection.value='';error.value='';loading.value=true
   try{
     const result=await read(props.session,'softwareVersions',{product:props.product})
     if(request!==revision)return
@@ -40,22 +45,22 @@ async function refresh(){
 async function install(){
   const choice=selected.value,manager=catalog.value?.manager
   if(!props.inventory?.terminalRoot||!choice||!manager||choice.action==='same'||submitting.value)return
-  submitting.value=true;error.value='';message.value=''
+  submitting.value=true;error.value=''
   try{
-    message.value='正在从官方源安装，请在终端查看进度。'
+    notify('正在从官方源安装，请在终端查看进度。','info')
     emit('terminal')
     await read(props.session,'softwareInstall',{product:props.product,manager,choice:{...choice,packages:{...choice.packages}}})
     if(disposed)return
-    await refresh()
+    if(props.product!=='nginx')await refresh()
     emit('refresh')
-    message.value=softwareNames[props.product]+' 安装完成'
-  }catch(e){message.value='';submissionError(e)}
+    notify(softwareNames[props.product]+' 安装完成')
+  }catch(e){submissionError(e)}
   finally{submitting.value=false}
 }
 function submissionError(e:unknown){
   const text=errorText(e)
   if(text===terminalRootRequired)emit('refresh')
-  else error.value=text
+  else notify(text,'error')
 }
 function reviewRemoval(){
   removal.value=Object.keys(installed.value)
@@ -64,20 +69,28 @@ function reviewRemoval(){
 async function remove(){
   if(!props.inventory?.terminalRoot||!removal.value.length||submitting.value)return
   const packages=Object.fromEntries(removal.value.map(name=>[name,installed.value[name]]))
-  submitting.value=true;error.value='';message.value=''
+  submitting.value=true;error.value=''
   removeOpen.value=false
   try{
     await read(props.session,'softwareRemove',{product:props.product,manager:props.inventory.manager,packages})
-    message.value='已提交卸载。请在终端核对包管理器列出的变更，结束后刷新。'
+    notify('已提交卸载。请在终端核对包管理器列出的变更，结束后刷新。','info',7000)
     emit('terminal')
   }catch(e){submissionError(e)}
   finally{submitting.value=false}
 }
 watch(()=>props.visible,visible=>{if(!visible){removeOpen.value=false;configOpen.value=false}})
-watch([()=>props.product,()=>props.session],refresh,{immediate:true})
+watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
+  if(needed)void refresh()
+  else {revision++;loading.value=false;catalog.value=undefined;error.value=''}
+},{immediate:true})
 </script>
 
 <template>
+  <template v-if="nginxInstalled && inventory">
+    <NginxManager :key="session" :session="session" :version="Object.values(installed)[0]" :root="inventory.terminalRoot" :visible="visible" @back="emit('back')" @refresh="emit('refresh')" @generate="configOpen=true" @remove="reviewRemoval"/>
+    <p v-if="error" class="op-error" role="alert">{{error}}</p>
+  </template>
+  <template v-else>
   <ToolHeader :title="softwareNames[product]" back-label="返回软件列表" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="emit('back')" @refresh="emit('refresh');refresh()"/>
   <div class="software-form">
     <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
@@ -91,15 +104,16 @@ watch([()=>props.product,()=>props.session],refresh,{immediate:true})
         <p v-else class="op-note">包管理器中未安装</p>
       </section>
     <template v-if="catalog">
-      <label v-if="options.length">目标版本<Select v-model="selection" label="目标版本" :options="options" :disabled="submitting" @update:model-value="message='';error=''"/></label>
+      <label v-if="options.length">目标版本<Select v-model="selection" label="目标版本" :options="options" :disabled="submitting"/></label>
       <p v-else class="op-note">{{catalog.reason}}</p>
       <template v-if="selected">
         <section><h3>本次软件包</h3><div class="op-box"><div v-for="(version,name) in selected.packages" :key="name" class="package-line"><span>{{name}}</span><code>{{version}}</code></div></div></section>
         <div class="op-actions"><Button variant="primary" size="sm" :disabled="submitting||!inventory?.terminalRoot||selected.action==='same'" @click="install">{{submitting?'处理中…':labels[selected.action]}}</Button></div>
       </template>
     </template>
-    <p v-if="error" class="op-error" role="alert">{{error}}</p><p v-if="message" class="op-note" role="status">{{message}}</p>
+    <p v-if="error" class="op-error" role="alert">{{error}}</p>
   </div>
+  </template>
   <SoftwareConfig v-if="visible&&configOpen" :product="product" @close="configOpen=false"/>
   <Dialog :open="visible&&removeOpen" :title="'卸载 '+softwareNames[product]" description="选择要卸载的软件包。运行中的服务可能停止，包管理器会在终端列出受影响的依赖。" @update:open="removeOpen=false">
     <div class="software-remove"><label v-for="(version,name) in installed" :key="name"><input v-model="removal" type="checkbox" :value="name"/><span>{{name}}</span><code>{{version}}</code></label></div>
