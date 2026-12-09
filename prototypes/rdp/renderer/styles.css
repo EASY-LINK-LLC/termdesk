@@ -7,7 +7,7 @@ html,body,#app{width:100%;height:100%;margin:0;overflow:hidden}body{font-family:
 @media(prefers-reduced-motion:reduce){.rdp-prototype *{animation:none!important;transition:none!important}}
 
 /* Native child HWNDs draw above Chromium; keep transient feedback in the existing titlebar. */
-body:has(#rdp-prototype.is-win32.has-native-desktop) .tips-stack{top:7px;bottom:auto;left:calc((100vw - 150px)/2);width:min(520px,calc(100vw - 182px));max-height:34px}
+body:has(#rdp-prototype.is-win32.has-native-desktop) .tips-stack{top:7px;bottom:auto;transform:translateX(-50%);left:calc((100vw - 150px)/2);width:min(520px,calc(100vw - 182px));max-height:34px}
 body:has(#rdp-prototype.is-win32.has-native-desktop) .operation-tip{display:none}
 body:has(#rdp-prototype.is-win32.has-native-desktop) .operation-tip:last-child{display:flex;align-items:center;max-height:34px;padding:6px 10px}
 body:has(#rdp-prototype.is-win32.has-native-desktop) .tip-message{max-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

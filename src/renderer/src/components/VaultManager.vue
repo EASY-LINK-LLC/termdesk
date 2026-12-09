@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch, onBeforeUnmount } from 'vue'
+import { computed, nextTick, onMounted, ref, watch, onDeactivated, onBeforeUnmount } from 'vue'
 import { ChevronDown, Info, Fingerprint, KeyRound, LockKeyhole, Plus, Upload, Download, Copy, Pencil, Trash2, ShieldCheck, Search, X, LayoutGrid, List, RotateCw } from '@lucide/vue'
 import CredentialExportDialog from './CredentialExportDialog.vue'
 import FidoCredentialDialog from './FidoCredentialDialog.vue'
@@ -137,7 +137,7 @@ function interactOutside(event:Event){if(!event.defaultPrevented)menuOutside.val
 function closeMenu(id:string,event:Event){if(event.defaultPrevented)return;event.preventDefault();if(id!==menuTarget.value||menuOutside.value||skipMenuFocus.value)return;void nextTick(()=>{if(!menuId.value&&id===menuTarget.value&&!menuOutside.value&&!skipMenuFocus.value&&!modal.value)focusCard(id)})}
 function menuAction(id:string,action:string){const item=library.value.find(value=>value.id===id);if(id!==menuTarget.value||!item)return;const entry=contextItems(item).find(value=>value.id===action);if(!entry||entry.disabled)return;if(action==='open'){skipMenuFocus.value=true;void activate(item)}else if(action==='export'&&!isResident(item)&&!isFidoKey(item)){skipMenuFocus.value=true;editorTarget=item.id;exportItem.value=item}else if(action==='copy-public-key')void copyPublicKey(item);else if(action==='remove')void remove(item)}
 function restoreEditorFocus(event:Event){if(event.defaultPrevented||!editorTarget)return;event.preventDefault();const id=editorTarget;void nextTick(()=>{if(!modal.value)focusCard(id)})}
-function shortcut(event:KeyboardEvent){if(event.defaultPrevented||modal.value||event.target instanceof Element&&event.target.closest('[role="dialog"]'))return;if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='f'){event.preventDefault();focusSearch()}}
+function shortcut(event:KeyboardEvent){if(!pageElement.value?.isConnected||event.defaultPrevented||modal.value||event.target instanceof Element&&event.target.closest('[role="dialog"]'))return;if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='f'){event.preventDefault();focusSearch()}}
 async function reload(){if(loading.value||refreshing.value||busy.value)return;refreshing.value=true;try{await refresh()}finally{refreshing.value=false}}
 function cardKey(event:KeyboardEvent,item:Card){if(event.target!==event.currentTarget||event.metaKey||event.ctrlKey||event.altKey)return;if(event.key==='Enter'||(isPasswordCard(item)&&event.key.toLowerCase()==='e')){event.preventDefault();if(!event.repeat)void activate(item)}else if(event.key===' '){event.preventDefault();chosen.value=item.id}}
 function details(item:Card){if(isResident(item))return [item.application,item.username].filter(Boolean).join(' · ');return[label(item),item.username||'未设置账号',item.kind==='key'?(item.algorithm||'SSH 私钥'):'登录密码',item.fingerprint,item.hasPassphrase?'含加密口令':''].filter(Boolean).join('\n')}
@@ -224,6 +224,7 @@ watch(modal,value=>{if(!value){formRevision++;clearSecrets()}})
 watch(()=>securityState.locked,locked=>{if(locked){detailId.value='';detailKey.value='';savedFido.value=[];fidoAction.value=undefined;formRevision++;refreshRevision++;modal.value=false;clearSecrets();menuId.value=''}else void refresh()})
 watch(accountChanged,value=>{if(value&&modal.value)notify('更改账号后，下次连接需重新输入凭据。','info')})
 watch(()=>filtered.value.map(item=>item.id),ids=>{if(menuTarget.value&&!ids.includes(menuTarget.value))void nextTick(()=>{if(document.activeElement===document.body)focusCard(menuTarget.value)})})
+onDeactivated(()=>{modal.value=false;exportItem.value=undefined;menuId.value='';formRevision++;clearSecrets()})
 onBeforeUnmount(()=>{disposed=true;refreshRevision++;formRevision++;clearSecrets()})
 onBeforeUnmount(()=>document.removeEventListener('keydown',shortcut))
 onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})

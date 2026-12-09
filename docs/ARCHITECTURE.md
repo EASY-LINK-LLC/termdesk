@@ -180,11 +180,11 @@ Snippets 位于搜索入口之前，历史行的 Save/Paste 与片段列表共�
 
 普通终端连接成功后自动展开工具栏并定位运维工具首页，非阻塞触发一次 `ssh:history`；保留手动刷新。专用 SFTP 连接不读取命令历史。读取完成不切换工具页或焦点；请求以连接版本、历史请求版本、会话 ID、状态及卸载标记校验，断线、重连或卸载时清理并丢弃旧结果。复用当前 SSH 的 SFTP 子通道，只读登录初始目录中的 `.bash_history` / `.zsh_history`。每文件读取尾部最多 256KiB，结果去重最多 300 条，仅留内存；不捕获终端键入，历史列表不自动持久化；用户明确 Save 的单条命令保存为独立片段。跳过符号链接和非普通文件，不运行远程 `history` 命令。历史只反映 Shell 已写入文件的内容，其他 HISTFILE、自定义 Shell 或当前未落盘命令暂不支持。历史和片段条目单击在当前行展开完整命令，再次单击收起，双击复用填入动作，将命令放入当前终端并恢复输入焦点；没有底部预览框或额外填入按钮。填入不追加回车，多行直接填入，不弹出确认。断开清空历史和草稿。
 
-主题列表保留 Termius Dark、Termius Light、Pro、Night Owl、Monokai。当前终端配色于 2026-11-15 只读核对本机 Termius 9.40.1：`/Applications/Termius.app/Contents/Resources/app.asar` 内 `ui-process/assets/reconnectSaga-87d1f44e.js` 的主题数据，16 个 ANSI 槽及前景、背景、光标、带透明度的选区逐项映射到 xterm。终端 UI 基色取各主题 `app.terminalUIColor`；地址高亮取 `FontAutocomplete-7d940e01.js` 的独立 IP/MAC 配色，四个深色主题为 `#D2549A`，浅色为 `#EE0064`。通用界面与 SFTP 的深浅中性色、状态色来自同版本 `reconnectSaga-d0d3bf88.css`；终端工具、菜单和标签的透明叠层比例来自 `reconnectSaga-87d1f44e.js` 与 `ui-process-ad099fc9.js`。Pro、Night Owl、Monokai 的通用界面以同一中性层次结合各自背景和 UI 基色扩展。列表旧热度为此前本机观察值，不实时同步，也不显示为 TermDesk 用户数。
+内置主题为 Dark、Light、Pro、Night Owl 和 Monokai。终端主题在 `terminalPreferences.ts` 中定义，将 16 个 ANSI 色、前景、背景、光标及选区颜色映射到 xterm。IP/MAC 地址高亮在四个深色主题中为 `#D2549A`，在浅色主题中为 `#EE0064`。通用界面、终端工具栏和 SFTP 共用 `themeUi.ts` 中的配色规则。升级时会保留旧配置选中的深浅主题和字号。
 
 `terminalPreferences.ts` 保存终端原始配色与 UI 基色，`themeUi.ts` 统一生成界面和 SFTP 语义 token。终端工具面板为 UI 基色 5% 覆盖终端背景，菜单为 15%；面板内控件、菜单项悬停保留透明叠层，避免重复覆盖后层次失真。普通主机名、表单和文件列表使用中性主文字，工具与连接标签的激活色单独取终端前景。弹窗、菜单及其 Portal 共享根 token，切换主题时已打开的内容同步更新。SFTP 文件区、栏头、主次文字、选中、悬停、边框和文件夹色有完整五皮肤映射，两栏复用相同文字角色。主题更新清除并按新配色重建搜索高亮，不改变字号。普通界面禁止原生文字拖选，输入框和可编辑区域显式恢复选择；xterm 继续使用自己的选择与复制机制。
 
-提示符由远程 Shell 的 ANSI 属性决定，客户端不根据登录用户名推断权限或替换输出。所有五个主题遵从本机 Termius 的默认偏好，关闭 xterm 的粗体自动转亮色，保留粗体字重和显式亮色索引。`terminalRenderOptions` 在创建和切换主题时同步调色板与该选项。已显示的 ANSI 索引随新主题重绘，显式 RGB 值遵从远程输出；IP/MAC 保留现有装饰层，切换主题时按专用高亮色重建。
+提示符由远程 Shell 的 ANSI 属性决定，客户端不根据登录用户名推断权限或替换输出。五个内置主题均关闭 xterm 的粗体自动转亮色，保留粗体字重和显式亮色索引。`terminalRenderOptions` 在创建和切换主题时同步调色板与该选项。已显示的 ANSI 索引随新主题重绘，显式 RGB 值遵从远程输出；IP/MAC 保留现有装饰层，切换主题时按专用高亮色重建。
 
 终端本地打包 Adobe Source Code Pro 可变正体/斜体 WOFF2（SIL OFL 1.1，完整许可随 renderer public assets 提供）。xterm 创建前等待字体加载并检查组件是否已卸载；字体就绪前不创建 SSH 会话，避免初始替代字体单元格测量、晚加载换行及关闭后晚初始化。字体加载失败时保留系统等宽回退；无新增运行时依赖或外部字体请求。
 

@@ -76,7 +76,7 @@ const fileSessions=computed(()=>connectionEntries.value.filter(t=>isSshHost(t.ho
 const tabSearchOpen=ref(false),tabQuery=ref(''),tabChoice=ref(0)
 const tabResults=computed(()=>[{id:'library',name:'主机库',detail:'主机与分组'},{id:'sftp',name:'SFTP',detail:'文件管理'},...tabs.value.map(t=>({id:t.id,name:terminalTabName(t),detail:t.host.protocol==='serial'?t.host.address+' · '+t.host.serial?.baudRate+' baud':t.host.username+'@'+t.host.address+':'+t.host.port}))].filter(t=>(t.name+' '+t.detail).toLowerCase().includes(tabQuery.value.toLowerCase())))
 function openTabSearch(){tabQuery.value='';tabChoice.value=0;tabSearchOpen.value=true}
-function jumpTab(id:string){tabSearchOpen.value=false;if(id==='library')navigate('hosts');else if(id==='sftp')navigate('sftp');else activateTab(id)}
+function jumpTab(id:string){tabSearchOpen.value=false;if(id==='library')returnToLibrary();else if(id==='sftp')navigate('sftp');else activateTab(id)}
 function moveTabChoice(delta:number){const count=tabResults.value.length;if(count)tabChoice.value=(tabChoice.value+delta+count)%count;void nextTick(()=>document.querySelector('.tab-jump-row.highlighted')?.scrollIntoView({block:'nearest'}))}
 watch(tabQuery,()=>tabChoice.value=0)
 let pendingSaves = 0
@@ -98,8 +98,9 @@ function lockShortcut(event: KeyboardEvent) {
   event.stopImmediatePropagation()
   if (!event.repeat) void lockWorkspace()
 }
-const vmrackPage=ref<InstanceType<typeof VmrackServers>|null>(null)
-const page = ref('hosts'), group = ref(''), query = ref(''), layout = ref('grid'), selected = ref('')
+const libraryPage = ref('hosts'), sftpTab = ref(false)
+const page = computed(() => sftpTab.value ? 'sftp' : libraryPage.value)
+const group = ref(''), query = ref(''), layout = ref('grid'), selected = ref('')
 const tabs = ref<TerminalTab[]>([]), activeTab = ref(''), sidebar = ref(false)
 interface SftpConnection {id:string;host:Host;owner:FilePaneId}
 const sftpConnections=ref<SftpConnection[]>([])
@@ -148,8 +149,8 @@ const nameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base
 const sidebarGroups = computed(() => groupRows(workspace.value.groups, nameOrder))
 const byGroup = computed(() => new Map(rows.value.map(row => [row.id, row])))
 const groupParent = ref('')
-const folded = ref(new Set<string>())
-const visibleGroups = computed(() => sidebarGroups.value.filter(row => row.lineage.slice(0, -1).every(id => !folded.value.has(id))))
+const expandedGroups = ref(new Set<string>())
+const visibleGroups = computed(() => sidebarGroups.value.filter(row => row.lineage.slice(0, -1).every(id => expandedGroups.value.has(id))))
 const branches = computed(() => new Set(rows.value.map(row => row.parent)))
 const groupCounts = computed(() => {
   const counts = new Map<string, number>()
@@ -159,8 +160,8 @@ const groupCounts = computed(() => {
   return counts
 })
 function toggleGroup(id: string) {
-  if (folded.value.has(id)) folded.value.delete(id)
-  else folded.value.add(id)
+  if (expandedGroups.value.has(id)) expandedGroups.value.delete(id)
+  else expandedGroups.value.add(id)
 }
 const hostGroupOptions = computed(() => [{value:'', label:'未分组'}, ...rows.value.map(row => ({value:row.id, label:row.path}))])
 const parentOptions = computed(() => {
@@ -298,7 +299,14 @@ function newWindowShortcut(event:KeyboardEvent){
   if(!event.repeat)void newWorkspaceWindow()
 }
 function shortcut(e: KeyboardEvent) { if(securityState.locked||renamingTab.value)return;if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='j'){e.preventDefault();openTabSearch();return}if(e.ctrlKey&&e.key==='Tab'){e.preventDefault();const ids=['library','sftp',...tabs.value.map(t=>t.id)];const id=activeTab.value||(page.value==='sftp'?'sftp':'library');jumpTab(ids[(ids.indexOf(id)+(e.shiftKey?-1:1)+ids.length)%ids.length]);return} if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault();navigate('settings');return } if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault();navigate('hosts');void nextTick(()=>hostSearch.value?.focus()) } }
-function navigate(value: string) { page.value = value; activeTab.value = ''; sidebar.value = false }
+function navigate(value: string) {
+  sftpTab.value = value === 'sftp'
+  if (!sftpTab.value) libraryPage.value = value
+  activeTab.value = ''; sidebar.value = false
+}
+function returnToLibrary() {
+  navigate(activeTab.value || sftpTab.value ? libraryPage.value : 'hosts')
+}
 const draggedTab = ref('')
 const tabDrop = ref<{ id: string, after: boolean }>()
 const previewTabOrder = computed(() => {
@@ -357,7 +365,7 @@ function shiftTab(event: KeyboardEvent, id: string, direction: number) {
   tabs.value = reorderTerminalTab(tabs.value, id, neighbor.id, direction > 0)
   void nextTick(() => button.focus())
 }
-function activateTab(id:string,focus=true){if(!tabs.value.some(tab=>tab.id===id))return;page.value='hosts';activeTab.value=id;if(focus)void nextTick(()=>{if(activeTab.value===id&&!renamingTab.value)connectionViews.get(id)?.focusTerminal()})}
+function activateTab(id:string,focus=true){if(!tabs.value.some(tab=>tab.id===id))return;sftpTab.value=false;activeTab.value=id;if(focus)void nextTick(()=>{if(activeTab.value===id&&!renamingTab.value)connectionViews.get(id)?.focusTerminal()})}
 function focusPane(id:string){if(visibleTabIds.value.includes(id))activeTab.value=id}
 function tabMenuItems(tab:TerminalTab){const count=splitGroups.value.find(group=>group.tabs.includes(tab.id))?.tabs.length||1;return[
  {id:'duplicate',label:'复制标签',icon:Copy,disabled:tabs.value.length>=32,reason:'最多打开 32 个终端'},
@@ -548,7 +556,7 @@ async function saveGroup() {
     const current = workspace.value
     return {...current, groups: previous ? current.groups.map(g => groupId(g) === id ? next : g) : [...current.groups, next]}
   })) return
-  for (const ancestor of byGroup.value.get(id)?.lineage ?? []) folded.value.delete(ancestor)
+  for (const ancestor of byGroup.value.get(id)?.lineage ?? []) expandedGroups.value.add(ancestor)
   groupDialog.value = false
   if (!previous) selectGroup(id)
   groupName.value = ''
@@ -651,7 +659,7 @@ async function removeHost() {
   removingHostId.value = ''
   notify('已删除本地主机配置，已有连接保持不变')
 }
-function openTerminal(host: Host, initialCredentialId?: string) { if(connectionEntries.value.length>=32){notify('最多打开 32 个连接，请先关闭不需要的连接','info');return} const tab=createTerminalTab(host,tabs.value);tab.initialCredentialId=initialCredentialId;connectionHostSnapshots.set(tab.id,JSON.stringify(libraryHost(host.id)));tabs.value.push(tab);page.value='hosts';activeTab.value=tab.id;return tab.id }
+function openTerminal(host: Host, initialCredentialId?: string) { if(connectionEntries.value.length>=32){notify('最多打开 32 个连接，请先关闭不需要的连接','info');return} const tab=createTerminalTab(host,tabs.value);tab.initialCredentialId=initialCredentialId;connectionHostSnapshots.set(tab.id,JSON.stringify(libraryHost(host.id)));tabs.value.push(tab);sftpTab.value=false;activeTab.value=tab.id;return tab.id }
 function connectSearch(){
  const target=quickConnection.value
  if(target.kind==='error'){notify(target.message,'error');return}
@@ -707,7 +715,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
   <div v-if="!loaded" class="loading-overlay" role="status">正在载入本地工作空间…</div>
   <header class="unified-titlebar">
     <div class="top-fixed-tabs" role="tablist" aria-label="工作区入口">
-      <button class="top-tab library-tab" :class="{selected:!activeTab&&page!=='sftp'}" role="tab" :aria-selected="!activeTab&&page!=='sftp'" @click="navigate('hosts')"><Server/>主机库</button>
+      <button class="top-tab library-tab" :class="{selected:!activeTab&&page!=='sftp'}" role="tab" :aria-selected="!activeTab&&page!=='sftp'" @click="returnToLibrary"><Server/>主机库</button>
       <button class="top-tab library-tab" :class="{selected:!activeTab&&page==='sftp'}" role="tab" :aria-selected="!activeTab&&page==='sftp'" @click="navigate('sftp')"><FolderSync/>SFTP</button>
     </div>
     <span v-if="tabs.length" class="top-tab-divider"/>
@@ -733,7 +741,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
       <nav aria-label="主导航">
         <button :class="{ active: page === 'hosts' }" @click="navigate('hosts')"><Server />主机<span class="count">{{ workspace.hosts.length }}</span></button>
         <button :class="{ active: page === 'keys' }" @click="navigate('keys')"><KeyRound />密钥管理</button>
-        <button :class="{active:page==='vmrack'}" @click="navigate('vmrack');vmrackPage?.showAccounts()"><Cloud/>VMRack 服务器</button>
+        <button :class="{active:page==='vmrack'}" @click="navigate('vmrack')"><Cloud/>VMRack 服务器</button>
         <button :class="{active:page==='firewall-templates'}" @click="navigate('firewall-templates')"><ShieldCheck/>防火墙模板</button>
       </nav>
       <div class="sidebar-rule"/>
@@ -743,7 +751,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
           <button class="group-select" :class="{ selected: group === '' && page === 'hosts' && !activeTab }" @click="selectGroup('')"><Folder /><span class="group-text">未分组</span><span class="count">{{ workspace.hosts.filter(h => !h.group).length }}</span></button>
         </div>
         <div v-for="row in visibleGroups" :key="row.id" class="host-group-row" :style="{'--group-indent':(row.lineage.length-1)*12+'px'}">
-          <button v-if="branches.has(row.id)" class="group-fold" :aria-label="(folded.has(row.id)?'展开':'收起')+row.path" :aria-expanded="!folded.has(row.id)" @click="toggleGroup(row.id)"><ChevronRight :class="{expanded:!folded.has(row.id)}"/></button>
+          <button v-if="branches.has(row.id)" class="group-fold" :aria-label="(expandedGroups.has(row.id)?'收起':'展开')+row.path" :aria-expanded="expandedGroups.has(row.id)" @click="toggleGroup(row.id)"><ChevronRight :class="{expanded:expandedGroups.has(row.id)}"/></button>
           <DropdownMenu context appearance="hosts"
             :items="[{id:'child',label:'新建子分组',icon:Plus,disabled:loadFailed || row.lineage.length >= MAX_GROUP_DEPTH,reason:'分组最多支持五级'}, {id:'rename',label:'编辑分组',icon:Pencil,disabled:loadFailed}, {id:'remove',label:'删除分组',icon:Trash2,danger:true,separatorBefore:true,disabled:loadFailed}]"
             @select="groupMenuAction(row,$event)" @close-auto-focus="event => { if (groupDialog || removingGroup) event.preventDefault() }">
@@ -764,6 +772,9 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
        <div v-for="(id,index) in visibleTabIds.slice(0,-1)" :key="'separator-'+id" class="terminal-split-separator" :style="{top:separatorTop(index)}" role="separator" aria-orientation="horizontal" :aria-label="'调整第 '+(index+1)+' 与 '+(index+2)+' 个终端高度'" :aria-controls="'terminal-pane-'+id+' terminal-pane-'+visibleTabIds[index+1]" :aria-valuenow="Math.round((activeSplit?.weights[index]||0)*100)" aria-valuemin="0" aria-valuemax="100" tabindex="0" @pointerdown="startSplitResize($event,index)" @keydown="splitKey($event,index)"/>
       </div>
       <div v-show="false" class="sftp-connection-owners"><ConnectionView v-for="entry in sftpConnections" :key="entry.id" :ref="view=>setConnectionView(entry.id,view)" :host="entry.host" sftp-only :active="false" :visible="!securityState.locked&&pendingSftpTabs[entry.owner]===entry.id&&page==='sftp'&&!activeTab" :connection-target="pendingSftpTabs[entry.owner]===entry.id?sftpConnectionTargets[entry.owner]||undefined:undefined" :vault-revision="vaultRevision" :groups="rows" @host="updateConnectionHost(entry.id,$event)" @session="recordSession(entry.id,$event)" @state="recordState(entry.id,$event)" @close="closeConnection(entry.id)"/></div>
+      <KeepAlive v-if="!securityState.locked">
+        <VmrackServers v-if="!active && page==='vmrack'" :hosts="workspace.hosts" :groups="hostGroupOptions" :commit="importPlatformServers" :readonly="loadFailed"/>
+      </KeepAlive>
       <template v-if="!active && page === 'hosts'">
         <div class="library-controls"><HostSearchConnect ref="hostSearch" v-model="query" :can-connect="Boolean(query.trim())" @connect="connectSearch"/>
         <div class="library-actions host-library-actions">
@@ -772,11 +783,12 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
           </div><div class="view-switch" aria-label="显示方式"><button :class="{ active: layout === 'grid' }" aria-label="卡片视图" :aria-pressed="layout === 'grid'" @click="layout = 'grid'"><LayoutGrid /></button><button :class="{ active: layout === 'list' }" aria-label="列表视图" :aria-pressed="layout === 'list'" @click="layout = 'list'"><List /></button></div></div></div>
         <div class="hosts-body"><HostLibrary ref="hostLibraryView" :searching="Boolean(query.trim())" @clear-search="hostSearch?.clear()" :hosts="filtered" :groups="rows" :trail="groupTrail" @select-group="selectGroup" :selected="selected" :layout="layout==='list'?'list':'grid'" :connected-host-ids="[...connectedHosts]" :can-open-window="isDesktop" :readonly="loadFailed" @select="selected=$event" @connect="connectLibraryHost" @new-window="openLibraryWindow" @sftp="connectSftpHost" @edit="editLibraryHost" @move="moveLibraryHost" @copy="copyLibraryHost" @duplicate="copyLibraryHost($event)" @copy-link="copyHostLink" @remove="askRemoveHost"/></div>
       </template>
-      <VmrackServers ref="vmrackPage" v-else-if="!active && page==='vmrack' && !securityState.locked" :hosts="workspace.hosts" :groups="hostGroupOptions" :commit="importPlatformServers" :readonly="loadFailed"/>
-      <FirewallTemplates v-else-if="!active && page==='firewall-templates'" :templates="workspace.firewallTemplates??[]" :commit="commitFirewallTemplate"/>
-      <VaultManager :revision="vaultRevision" v-else-if="!active && page === 'keys'" @change="vaultRevision++"/>
+      <KeepAlive v-if="!securityState.locked && (libraryPage==='keys' || libraryPage==='firewall-templates')" :key="libraryPage">
+        <FirewallTemplates v-if="!active && page==='firewall-templates'" :templates="workspace.firewallTemplates??[]" :commit="commitFirewallTemplate"/>
+        <VaultManager v-else-if="!active && page==='keys'" :revision="vaultRevision" @change="vaultRevision++"/>
+      </KeepAlive>
 
-      <section v-else-if="!active && page!=='sftp'" class="secondary-page settings-page"><h1>设置</h1><SecuritySettings/><AppearanceSettings/><div class="setting-card"><div><h2>关于 TermDesk</h2><p>{{ appVersion }} · SSH、SFTP、RDP、串口与加密凭据库。</p></div><Terminal /></div></section>
+      <section v-else-if="!active && page==='settings'" class="secondary-page settings-page"><h1>设置</h1><SecuritySettings/><AppearanceSettings/><div class="setting-card"><div><h2>关于 TermDesk</h2><p>{{ appVersion }} · SSH、SFTP、RDP、串口与加密凭据库。</p></div><Terminal /></div></section>
       <FileManager ref="fileManagerView" v-show="!active && page==='sftp'" :active="!securityState.locked&&!active&&page==='sftp'" :sessions="fileSessions" :hosts="fileHosts" :rdp-panes="paneRdp" :groups="rows" :connecting="sftpConnecting" @connection-target="setSftpConnectionTarget" @release-session="releaseFileSession" @select-session="selectSftpSession" @local="selectSftpLocal" @close-target="clearSftpTarget" @connect-host="connectSftpHost"/>
     </main>
   </div>

@@ -368,11 +368,11 @@ it('freshly authenticates each session signature across password and hardware mo
  await expect(use('')).rejects.toThrow('释放')
 })
 
-it('protects VMRack credentials across lock, rekey and backup restore',async()=>{
+it('protects VMRack credentials and cached account summaries across lock, rekey and backup restore',async()=>{
   const {db}=workspace();await db.initialize();await db.setup(pass,5)
   const name='vmrack-v1.json'
   const accounts=[
-    {region:'la',accessKey:'vmrack-ak-first',secretKey:'first-vmrack-secret',alias:'private-first-label',revision:'01234567-89ab-4cde-8000-0123456789ab'},
+    {region:'la',accessKey:'vmrack-ak-first',secretKey:'first-vmrack-secret',alias:'private-first-label',transferToken:'private-fixture-transfer-token',summary:{email:'abc***@example.test',balanceCents:'91023845',updatedAt:'2026-12-09T03:12:45.123Z'},revision:'01234567-89ab-4cde-8000-0123456789ab'},
     {region:'la',accessKey:'vmrack-ak-second',secretKey:'second-vmrack-secret',alias:'private-second-label',revision:'01234567-89ab-4cde-8000-0123456789ac'},
   ]
   const profile=JSON.stringify({version:2,revision:accounts[0].revision,accounts})
@@ -382,6 +382,10 @@ it('protects VMRack credentials across lock, rekey and backup restore',async()=>
   await db.exportFile(backup)
   for(const path of [db.file,backup]){
     const bytes=native.read(path)
+    for(const field of [accounts[0].transferToken!,...Object.values(accounts[0].summary!)]){
+      expect(bytes).not.toContain(field)
+      expect(readFileSync(path).includes(Buffer.from(field))).toBe(false)
+    }
     for(const {accessKey,secretKey,alias} of accounts){
       for(const field of [accessKey,secretKey,alias])expect(bytes).not.toContain(field)
     }

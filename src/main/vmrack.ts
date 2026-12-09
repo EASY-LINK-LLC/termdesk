@@ -1,6 +1,7 @@
 import {createHash,createHmac,randomUUID} from 'node:crypto'
+import {validRecharge,type RechargeRecord} from '../shared/vmrackRecharge'
 import {isIP} from 'node:net'
-import type {VmrackKeys,VmrackServer} from '../shared/vmrack'
+import type {VmrackKeys,VmrackServer,VmrackUserInfo,VmrackAccountSummary} from '../shared/vmrack'
 
 export const vmrackDocument='vmrack-v1.json'
 const endpoint='https://openapi-la.vmrack.net'
@@ -15,7 +16,7 @@ export function parseVmrackKeys(value:unknown):VmrackKeys {
     ||typeof keys.secretKey!=='string'||!/^\S{1,512}$/.test(keys.secretKey))throw new Error('请检查地域、Access Key ID 和 Secret Key')
   return {region:keys.region,accessKey:keys.accessKey,secretKey:keys.secretKey}
 }
-interface Profile extends VmrackKeys { revision:string; alias?:string }
+interface Profile extends VmrackKeys { revision:string; alias?:string; summary?:VmrackAccountSummary; transferToken?:string; purchaseOrderIds?:string[]; recharges?:RechargeRecord[] }
 // Newly saved credentials are returned first after a successful connection.
 interface SavedAccounts { version:2; revision:string; accounts:Profile[] }
 const validRevision=(value:unknown):value is string=>typeof value==='string'&&/^[-a-f0-9]{36}$/.test(value)
@@ -24,9 +25,22 @@ function aliasOf(value:unknown) {
   if(typeof value!=='string'||value.length>64)throw new Error('账号备注无效')
   return value.trim()
 }
+function cachedSummary(info:VmrackAccountSummary):VmrackAccountSummary{
+  if(!info||typeof info.email!=='string'||typeof info.balanceCents!=='string'||(info.balanceCents!==''&&!/^-?\d+$/.test(info.balanceCents)))throw new Error('VMRack 账号缓存无效')
+  const {updatedAt}=info
+  if(updatedAt!==undefined&&(typeof updatedAt!=='string'||!Number.isFinite(Date.parse(updatedAt))||new Date(updatedAt).toISOString()!==updatedAt))throw new Error('VMRack 账号缓存时间无效')
+  return {email:info.email,balanceCents:info.balanceCents,...(updatedAt?{updatedAt}:{})}
+}
+export function newAccountCache({email,balanceCents,transferToken}:VmrackUserInfo){
+  return {summary:cachedSummary({email,balanceCents,updatedAt:new Date().toISOString()}),transferToken}
+}
 function readProfile(value:Profile):Profile {
   if(!validRevision(value?.revision))throw new Error('VMRack 连接记录无效')
-  return {...parseVmrackKeys(value),alias:aliasOf(value.alias),revision:value.revision}
+  const {purchaseOrderIds,transferToken,recharges}=value
+  if(recharges!==undefined&&(!Array.isArray(recharges)||recharges.length>50||!recharges.every(validRecharge)))throw new Error('充值记录无效')
+  if(purchaseOrderIds!==undefined&&(!Array.isArray(purchaseOrderIds)||purchaseOrderIds.length>50||!purchaseOrderIds.every(id=>typeof id==='string'&&/^[1-9]\d{0,19}$/.test(id))))throw new Error('VMRack 订单记录无效')
+  if(transferToken!==undefined&&typeof transferToken!=='string')throw new Error('VMRack 账号缓存无效')
+  return {...(recharges?{recharges}:{}),...(purchaseOrderIds?{purchaseOrderIds}:{}),...(transferToken!==undefined?{transferToken}:{}),...parseVmrackKeys(value),alias:aliasOf(value.alias),revision:value.revision,...(value.summary!==undefined?{summary:cachedSummary(value.summary)}:{})}
 }
 export function readVmrackRecord(text:string|undefined):SavedAccounts {
   const value=text===undefined?null:JSON.parse(text)
@@ -45,7 +59,7 @@ export function makeProfile(input:unknown,saved:SavedAccounts):Profile {
   const keys=parseVmrackKeys(input)
   const previous=saved.accounts.find(a=>a.region===keys.region&&a.accessKey===keys.accessKey)
   const alias=aliasOf((input as Profile).alias)||previous?.alias
-  return {...keys,alias,revision:previous?.revision??randomUUID()}
+  return {...(previous?.recharges?{recharges:previous.recharges}:{}),...(previous?.purchaseOrderIds?{purchaseOrderIds:previous.purchaseOrderIds}:{}),...keys,alias,revision:previous?.revision??randomUUID()}
 }
 export function savedProfile(saved:SavedAccounts,id:unknown):Profile {
   const profile=saved.accounts.find(account=>account.revision===id)
@@ -56,13 +70,18 @@ export function saveAccount(saved:SavedAccounts,profile:Profile):SavedAccounts {
   const others=saved.accounts.filter(account=>account.revision!==profile.revision)
   return {version:2,revision:randomUUID(),accounts:[profile,...others]}
 }
+export function renameAccount(saved:SavedAccounts,id:unknown,alias:unknown):SavedAccounts {
+  if(typeof alias!=='string')throw new Error('账号备注无效')
+  const profile=savedProfile(saved,id)
+  return saveAccount(saved,{...profile,alias:aliasOf(alias)})
+}
 export function removeAccount(saved:SavedAccounts,id:unknown):SavedAccounts {
   const target=savedProfile(saved,id)
   return {version:2,revision:randomUUID(),accounts:saved.accounts.filter(account=>account!==target)}
 }
 export function connectionInfo(profile:Profile) {
   const masked=profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3)
-  return {revision:profile.revision,region:profile.region,alias:profile.alias??'',maskedAccessKey:masked,account:profile.alias?profile.alias+' · '+masked:masked}
+  return {...(profile.summary?{summary:cachedSummary(profile.summary)}:{}),revision:profile.revision,region:profile.region,alias:profile.alias??'',maskedAccessKey:masked,account:profile.alias?profile.alias+' · '+masked:masked}
 }
 export function accountInfo(saved:SavedAccounts) {
   return {revision:saved.revision,accounts:saved.accounts.map(connectionInfo)}
@@ -70,13 +89,16 @@ export function accountInfo(saved:SavedAccounts) {
 export function signList(keys:VmrackKeys,offset:number,now=new Date()) {
   const url=new URL(listPath,endpoint)
   url.search=new URLSearchParams({limit:String(limit),offset:String(offset),order:'asc',sort:'created_at'}).toString()
+  return signRequest(keys,url,now)
+}
+function signRequest(keys:VmrackKeys,url:URL,now=new Date(),method:"GET"|"PUT"|"POST"="GET",body=""){
   const date=now.toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'')
   const day=date.slice(0,8), scope=[day,keys.region,'v3','vm4_request'].join('/')
-  const empty=sha256(''), signed='host;x-vm-content-sha256;x-vm-date'
-  const canonical=['GET',url.pathname,url.search.slice(1),'host:'+url.host,'x-vm-content-sha256:'+empty,'x-vm-date:'+date,'',signed,empty].join('\n')
+  const payloadHash=sha256(body), signed='host;x-vm-content-sha256;x-vm-date'
+  const canonical=[method,url.pathname,url.search.slice(1),'host:'+url.host,'x-vm-content-sha256:'+payloadHash,'x-vm-date:'+date,'',signed,payloadHash].join('\n')
   const key=hmac(hmac(hmac(hmac('VM4'+keys.secretKey,day),keys.region),'v3'),'vm4_request')
   const signature=hmac(key,['VM4-HMAC-SHA256',date,scope,sha256(canonical)].join('\n')).toString('hex')
-  return {url,headers:{'x-vm-date':date,'x-vm-content-sha256':empty,Authorization:'VM4-HMAC-SHA256 Credential='+keys.accessKey+'/'+scope+', SignedHeaders='+signed+', Signature='+signature}}
+  return {url,headers:{'x-vm-date':date,'x-vm-content-sha256':payloadHash,Authorization:'VM4-HMAC-SHA256 Credential='+keys.accessKey+'/'+scope+', SignedHeaders='+signed+', Signature='+signature}}
 }
 const record=(value:unknown):Record<string,unknown>=>typeof value==='object'&&value!==null&&!Array.isArray(value)?value as Record<string,unknown>:{}
 const label=(value:unknown)=>typeof value==='string'?value.trim().slice(0,256):''
@@ -95,9 +117,25 @@ function normalize(value:unknown):VmrackServer {
   return {id,name:label(row.name)||String(raw),address,
     imageId:label(row.image_id),status:Number(row.status)||0}
 }
-async function pageJson(response:Response) {
-  const status=['HTTP',response.status,response.statusText].filter(Boolean).join(' ')
+// Only expose the provider's short explanation, never the full response body.
+export class VmrackResponseError extends Error {}
+export class VmrackBusinessError extends VmrackResponseError {}
+function platformFailure(response:Response,envelope:Record<string,unknown>,secrets:unknown[],fallback:string){
+  const status='HTTP '+response.status
+  const code=envelope.code
+  const reference=(Number.isSafeInteger(code)||(typeof code==='string'&&/^\d{1,16}$/.test(code)))?' · VMRack 业务码 '+code:''
+  const raw=[envelope.message,envelope.msg].find((v):v is string=>typeof v==='string'&&!!v.trim())
+  let detail=raw?.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,' ').trim()??''
+  for(const secret of secrets)if(typeof secret==='string'&&secret)detail=detail.replaceAll(secret,'[已隐藏]')
+  if(/authorization\s*[:=]|(?:credential|signature|token|secret[_-]?key|password)\s*["']?\s*[:=]|-----BEGIN |(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-\S+) [A-Za-z0-9+/]{16}|^\s*(?:\{|\[\s*\{|<!doctype|<html)/i.test(detail))detail=''
+  const Failure=response.ok&&code!=null&&String(code)!=='12156200'?VmrackBusinessError:VmrackResponseError
+  return new Failure(detail?detail.slice(0,300):reference?fallback+'（'+status+reference+'）':status+' · '+fallback)
+}
+async function readResult(response:Response,kind:'servers'|'account'|'resource'|'edit'|'purchase'|'quote',keys?:VmrackKeys,password?:unknown) {
+  const status='HTTP '+response.status
+  const fallback=kind==='quote'?'询价失败':kind==='account'?'获取 VMRack 账号信息失败':'VMRack 资源请求失败'
   const reader=response.body?.getReader()
+  if(kind==='edit'&&response.ok&&!reader)return {}
   if(!reader)throw new Error(response.ok?status+' · 空响应':status)
   const chunks:Uint8Array[]=[]
   let size=0
@@ -111,35 +149,93 @@ async function pageJson(response:Response) {
     }
   }finally{reader.releaseLock()}
   const body=Buffer.concat(chunks).toString('utf8').trim()
-  const responseError=()=>new Error(body?status+'\n'+body:status)
-  if(!response.ok)throw responseError()
-  let envelope:Record<string,unknown>
+  if(kind==='edit'&&response.ok&&!body)return {}
+  const responseError=()=>new Error(status+' · '+fallback)
+  let parsed:unknown
   try{
     // Some responses encode 64-bit image IDs as JSON numbers. Preserve the wire digits.
-    envelope=record(JSON.parse(body,(key,value,context?:{source:string})=>
-      key==='image_id'&&typeof value==='number'?context?.source??(Number.isSafeInteger(value)?String(value):''):value))
+    parsed=JSON.parse(body,(key,value,context?:{source:string})=>
+      (key==='image_id'||((kind==='resource'||kind==='purchase'||kind==='quote')&&(key==='id'||key.endsWith('_id')))||((kind==='purchase'||kind==='quote')&&(['amount','total','subtotal','discount'].includes(key)||!Number.isSafeInteger(value))))&&typeof value==='number'?context?.source??(Number.isSafeInteger(value)?String(value):''):value)
   }catch{throw responseError()}
-  if(!Object.hasOwn(envelope,'code')){
-    if(Array.isArray(envelope.list)||Object.hasOwn(envelope,'total'))return envelope
-    throw responseError()
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw responseError()
+  const envelope=record(parsed)
+  const wrapped=Object.hasOwn(envelope,'code')
+  if(!response.ok||(wrapped&&String(envelope.code)!=='12156200')){
+    throw platformFailure(response,envelope,[keys?.accessKey,keys?.secretKey,(keys as Profile|undefined)?.transferToken,password],fallback)
   }
-  if(envelope.code!==12156200)throw responseError()
-  return record(envelope.data)
+  if(kind==='edit'&&wrapped)return {}
+  const data=wrapped?envelope.data:envelope
+  if(!data||typeof data!=='object'||Array.isArray(data))throw responseError()
+  const fields=record(data)
+  if(kind==='account'){
+    // All three fields are optional. Never forward raw account responses in errors.
+    if(Object.keys(fields).length&&!['email','balance','transfer_token'].some(key=>Object.hasOwn(fields,key)))throw responseError()
+  }else if(kind!=='edit'&&kind!=='purchase'&&kind!=='quote'&&!wrapped&&!Array.isArray(fields.list)&&!Object.hasOwn(fields,'total'))throw responseError()
+  if(kind==='edit'&&Object.keys(fields).length&&!['security_group','key_pair','snapshot','rule'].some(k=>Object.hasOwn(fields,k)))throw responseError()
+  return fields
+}
+async function request({url,headers}:ReturnType<typeof signRequest>,signal:AbortSignal,send:typeof fetch,body?:string,method:"PUT"|"POST"="PUT"){
+  signal.throwIfAborted()
+  try{return await send(url,{...(body===undefined?{headers}:{method,body,headers:{...headers,'content-type':'application/json'}}),redirect:'error',signal})}
+  catch(error){
+    signal.throwIfAborted()
+    if(error instanceof Error&&error.cause instanceof Error)throw new Error(error.message+' · '+error.cause.message)
+    throw error
+  }
+}
+export async function getVmrackUserInfo(keys:VmrackKeys,signal:AbortSignal,send:typeof fetch=fetch):Promise<VmrackUserInfo>{
+  const signed=signRequest(keys,new URL('/v1/cloud/user/info',endpoint))
+  const data=await readResult(await request(signed,signal,send),'account',keys)
+  function field(key:string){
+    const value=data[key]
+    if(value==null)return ''
+    if(typeof value!=='string')throw new Error('VMRack 账号信息字段格式无效')
+    return value
+  }
+  const balanceCents=field('balance')
+  if(balanceCents&&!/^-?\d+$/.test(balanceCents))throw new Error('VMRack 账户余额格式无效')
+  return {email:field('email'),balanceCents,transferToken:field('transfer_token')}
 }
 export async function listVmrack(keys:VmrackKeys,signal:AbortSignal,send:typeof fetch=fetch) {
-  const servers=new Map<string,VmrackServer>()
+  return collectPages(async offset=>{
+    const signed=signList(keys,offset)
+    return readResult(await request(signed,signal,send),'servers',keys)
+  },normalize)
+}
+export async function purchaseRequest(keys:VmrackKeys,path:string,signal:AbortSignal,send:typeof fetch,fields?:Record<string,unknown>){
+  const body=fields===undefined?undefined:JSON.stringify(fields)
+  const signed=signRequest(keys,new URL(path,endpoint),new Date(),body===undefined?'GET':'POST',body)
+  return readResult(await request(signed,signal,send,body,'POST'),path.startsWith('/v1/cloud/quotes/')?'quote':'purchase',keys,fields?.password)
+}
+// The storefront is public and hosted separately from the signed account API.
+export async function storefrontCatalog(which:'vpsProducts'|'metalProducts'|'lines',signal:AbortSignal,send:typeof fetch){
+  const path={vpsProducts:'/v1/product/product/compute/list?offset=0&limit=500',metalProducts:'/v1/product/product/baremetal/list?offset=0&limit=500',lines:'/v1/bandwidth_type/list'}[which]
+  const data=await storefrontRead(path,signal,send)
+  return Array.isArray(data?.list)?data.list.map(record):[]
+}
+async function storefrontRead(path:string,signal:AbortSignal,send:typeof fetch){
+  const deadline=AbortSignal.any([signal,AbortSignal.timeout(6000)])
+  try{return await readResult(await send('https://api.vmrack.net'+path,{method:'GET',credentials:'omit',redirect:'error',signal:deadline}),'resource')}
+  catch{signal.throwIfAborted();return undefined}
+}
+export async function storefrontTrafficSteps(region:string,id:string,signal:AbortSignal,send:typeof fetch){
+  const params=new URLSearchParams({region_id:region,bandwidth_type_id:id})
+  const data=await storefrontRead('/v1/product/product/bandwidth?'+params,signal,send)
+  const info=record(data?.info)
+  if(info.region_id!==region||info.bandwidth_type_id!==id||!Array.isArray(info.traffic_steps))return []
+  const steps=info.traffic_steps.map(record).map(s=>({traffic:Number(s.traffic),bandwidth:Number(s.bandwidth)}))
+  return steps.every(s=>Number.isSafeInteger(s.traffic)&&s.traffic>0&&Number.isSafeInteger(s.bandwidth)&&s.bandwidth>0)
+    ?steps.sort((a,b)=>a.traffic-b.traffic):[]
+}
+export async function resourceRequest(keys:VmrackKeys,path:string,signal:AbortSignal,send:typeof fetch,body?:string,method:"PUT"|"POST"="PUT"){
+  const url=new URL(path,endpoint)
+  const signed=signRequest(keys,url,new Date(),body===undefined?'GET':method,body)
+  return readResult(await request(signed,signal,send,body,method),body===undefined?'resource':'edit',keys)
+}
+export async function collectPages<T extends {id:string}>(page:(offset:number)=>Promise<Record<string,unknown>>,normalize:(row:unknown)=>T){
+  const servers=new Map<string,T>()
   for(let offset=0;offset<10000;){
-    signal.throwIfAborted()
-    const {url,headers}=signList(keys,offset)
-    let response:Response
-    try{response=await send(url,{headers,redirect:'error',signal})}
-    catch(error){
-      signal.throwIfAborted()
-      if(error instanceof Error&&error.cause instanceof Error)
-        throw new Error(error.message+' · '+error.cause.message)
-      throw error
-    }
-    const data=await pageJson(response)
+    const data=await page(offset)
     const total=typeof data.total==='number'||typeof data.total==='string'&&/^\d+$/.test(data.total)?Number(data.total):NaN
     const rows=data.list??(total===0?[]:null)
     const hasTotal=data.total!==undefined

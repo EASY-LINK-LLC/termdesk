@@ -27,7 +27,7 @@ const visibleTips = computed(() => [
 </template>
 
 <style scoped>
-.tips-stack{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:100;display:flex;flex-direction:column;align-items:center;gap:8px;width:min(520px,calc(100vw - 32px));pointer-events:none}
+.tips-stack{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:100;display:flex;flex-direction:column;align-items:center;gap:8px;width:min(520px,calc(100vw - 32px));pointer-events:none}
 .operation-tip{display:flex;align-items:flex-start;gap:10px;max-width:100%;min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--card);color:var(--foreground);box-shadow:0 8px 30px var(--overlay);font-size:12px;line-height:20px;pointer-events:auto}
 .tip-icon{width:16px;height:16px;margin-top:2px;flex-shrink:0;color:var(--primary)}
 .success .tip-icon{color:var(--success)}.error .tip-icon{color:var(--destructive)}

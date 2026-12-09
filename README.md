@@ -11,6 +11,8 @@ npm ci
 npm run dev
 ```
 
+默认调试模式支持界面热更新。修改 Electron 主进程或预加载接口后，请完全退出调试实例，再运行 `npm run dev`。需要同时监听这两部分代码时，可运行 `npm run dev -- --watch`。代码更新可能重启应用或重载窗口，中断当前连接。
+
 ## GitHub 自动构建与安装
 
 推送到 `main`、`master` 或推送 `v` 开头的标签，GitHub Actions 会分别构建 macOS ARM64 和 Windows x64。工作流进入默认分支后，也可以在 **Actions → Build TermDesk → Run workflow** 手动触发。

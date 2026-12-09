@@ -18,8 +18,9 @@ const props = withDefaults(defineProps<{
   label: string
   disabled?: boolean
 }>(), { disabled: false })
-const emit = defineEmits<{ 'update:modelValue': [value: string]; 'update:selectedValues': [values: string[]] }>()
+const emit = defineEmits<{ opened: []; 'update:modelValue': [value: string]; 'update:selectedValues': [values: string[]] }>()
 const open = ref(false)
+watch(open, value => { if (value) emit('opened') })
 const locked = computed(() => !securityPreview && securityState.locked)
 watch(locked, value => { if (value) open.value = false }, { flush: 'sync' })
 // Reka reserves an empty item value; prefixing also supports empty string options.
@@ -49,6 +50,7 @@ function update(value: unknown) {
       <SelectContent class="termdesk-select-content" :class="{ 'termdesk-select-wide': wideMenu }" position="popper" side="bottom" :align="wideMenu ? 'end' : 'start'" :side-offset="6" :avoid-collisions="true" :collision-padding="8" @close-auto-focus="locked && $event.preventDefault()">
         <SelectScrollUpButton class="termdesk-select-scroll" aria-label="向上滚动选项"><ChevronUp aria-hidden="true" /></SelectScrollUpButton>
         <SelectViewport class="termdesk-select-viewport">
+          <slot v-if="!options.length" name="empty" />
           <SelectItem v-for="option in options" :key="option.value" class="termdesk-select-item" :value="optionPrefix + option.value" :disabled="option.disabled" :text-value="option.label" :title="option.label">
             <SelectItemText class="termdesk-select-item-label">{{ option.label }}</SelectItemText>
             <SelectItemIndicator class="termdesk-select-indicator"><Check aria-hidden="true" /></SelectItemIndicator>

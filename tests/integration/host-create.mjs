@@ -74,6 +74,26 @@ try {
   await button('取消').click()
   await button('新增 Linux SSH').click()
   assert.equal((await field('认证方式').innerText()).trim(),'密码')
+  await button('取消').click()
+  await page.evaluate(()=>{
+    const workspace=JSON.parse(localStorage.getItem('termdesk-preview-v1'))
+    workspace.groups=[{id:'team',name:'测试分组',parent:''},{id:'ops',name:'运维',parent:'team'},{id:'lab',name:'实验室',parent:'ops'}]
+    localStorage.setItem('termdesk-preview-v1',JSON.stringify(workspace))
+  })
+  const groupNav=page.getByRole('navigation',{name:'主机分组'})
+  for(let i=0;i<2;i++){
+    await page.reload()
+    await page.locator('.host-library-card').first().waitFor()
+    assert.match(await groupNav.getByRole('button',{name:/未分组/}).getAttribute('class'),/selected/)
+    assert.equal(await groupNav.getByRole('button',{name:'展开测试分组',exact:true}).getAttribute('aria-expanded'),'false')
+    assert.equal(await groupNav.getByRole('button',{name:'运维',exact:false}).count(),0)
+    await groupNav.getByRole('button',{name:'展开测试分组',exact:true}).click()
+    const nested=groupNav.locator('.group-fold').nth(1)
+    assert.equal(await nested.getAttribute('aria-expanded'),'false')
+    await nested.click()
+    await groupNav.locator('.group-select').filter({hasText:'实验室'}).click()
+    await button('VMRack 服务器').click()
+  }
   assert.deepEqual(errors,[])
   console.log('PASS: three separate create dialogs, defaults, save, edit, cancel and persisted hosts')
 } finally {

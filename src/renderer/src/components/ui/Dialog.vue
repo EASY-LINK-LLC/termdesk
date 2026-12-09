@@ -8,14 +8,15 @@ import {
   DialogRoot,
   DialogTitle,
 } from "reka-ui";
-import { computed, ref, watch, onBeforeUnmount, type Component } from "vue";
+import { computed, ref, watch, onActivated, onDeactivated, onBeforeUnmount, type Component } from "vue";
 import { X } from "@lucide/vue";
 import { securityState, securityPreview } from '../../security';
 const props = defineProps<{
   open: boolean;
   title: string;
   titleIcon?: Component;
-  appearance?: 'credential' | 'signing';
+  eyebrow?: string;
+  appearance?: 'credential' | 'signing' | 'recharge';
   description?: string;
   wide?: boolean;
   busy?: boolean;
@@ -23,7 +24,11 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ "update:open": [value: boolean]; "open-auto-focus": [event: Event]; "close-auto-focus": [event: Event] }>();
 const locked = computed(() => !securityPreview && securityState.locked);
-const visible = computed(() => props.open && !locked.value);
+// Portaled dialogs must follow their owning page when KeepAlive parks it.
+const pageActive = ref(true);
+onActivated(() => { pageActive.value = true; });
+onDeactivated(() => { pageActive.value = false; });
+const visible = computed(() => props.open && !locked.value && pageActive.value);
 const scrolling = ref(false);
 let previousFocus: HTMLElement | null = null;
 let scrollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -56,13 +61,15 @@ onBeforeUnmount(hideScrollbar);
       ><DialogOverlay class="dialog-overlay" :class="{ 'dialog-contained-overlay': container, 'credential-overlay': appearance === 'credential' }" /><DialogContent
         v-bind="description ? {} : { 'aria-describedby': undefined }"
         class="dialog-content"
-        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential', 'signing-dialog': appearance === 'signing' }"
+        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential', 'signing-dialog': appearance === 'signing', 'recharge-dialog': appearance === 'recharge' }"
         @open-auto-focus="emit('open-auto-focus', $event)"
         @close-auto-focus="closeAutoFocus"
  @pointer-down-outside="$event.preventDefault()"
  @escape-key-down="busy && $event.preventDefault()"
         ><header class="dialog-header">
           <div>
+            <slot name="before-title" />
+            <span v-if="eyebrow" class="dialog-eyebrow">{{eyebrow}}</span>
             <DialogTitle class="dialog-title" :class="{ 'with-icon': titleIcon }"><component :is="titleIcon" v-if="titleIcon" aria-hidden="true" />{{ title }}</DialogTitle
             ><DialogDescription v-if="description" class="dialog-description">{{
               description
@@ -170,4 +177,21 @@ onBeforeUnmount(hideScrollbar);
 }
 .credential-dialog .dialog-footer :deep(.button.primary:hover:not(:disabled)) { background: #055cbf; }
 .credential-dialog .dialog-footer :deep(.button svg) { width: 15px; height: 15px; }
+
+.recharge-dialog{width:min(530px,calc(100vw - 28px));border-radius:20px}
+.recharge-dialog .dialog-header{position:relative;padding:24px 26px 16px;background:transparent}
+.recharge-dialog .dialog-header>div{min-width:0;overflow-wrap:anywhere}
+.recharge-dialog .dialog-title{font-size:25px;line-height:1.35;letter-spacing:-.5px}
+.recharge-dialog .dialog-description{margin:5px 0 0;font-size:13px;line-height:1.5}
+.recharge-dialog .dialog-close{position:absolute;right:24px;top:22px;width:28px;height:28px;border-radius:50%;background:var(--muted)}
+.recharge-dialog .dialog-close svg{width:14px;height:14px}
+.recharge-dialog .dialog-body{min-height:0;padding:0 26px 16px}
+.recharge-dialog .dialog-footer{align-items:center;justify-content:space-between;flex-wrap:wrap;padding:14px 26px;background:transparent}
+.recharge-dialog .dialog-footer :deep(.button){height:auto;min-height:34px}
+@media(max-width:480px),(max-height:550px){
+  .recharge-dialog .dialog-header{padding:15px 16px 10px}
+  .recharge-dialog .dialog-close{top:13px;right:14px}
+  .recharge-dialog .dialog-body{padding:0 16px 12px}
+  .recharge-dialog .dialog-footer{padding:10px 16px}
+}
 </style>

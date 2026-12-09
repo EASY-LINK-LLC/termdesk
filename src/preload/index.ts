@@ -6,7 +6,22 @@ import type { RdpListing } from '../shared/rdp'
 let fileListSequence=0
 const api: DesktopApi = {
   vmrack:{
+    recharge:(revision,account,network,amount)=>ipcRenderer.invoke('vmrack:recharge',revision,account,network,amount),
+    rechargeHistory:(revision,account)=>ipcRenderer.invoke('vmrack:recharge-history',revision,account),
     connection:()=>ipcRenderer.invoke('vmrack:connection'),list:(revision,account)=>ipcRenderer.invoke('vmrack:list',revision,account),
+    quote:(revision,account,kind,values)=>ipcRenderer.invoke('vmrack:quote',revision,account,kind,values),
+    purchaseWithPassword:(revision,account,ticket,password)=>ipcRenderer.invoke('vmrack:purchase-with-password',revision,account,ticket,password),
+    purchase:(revision,account,ticket)=>ipcRenderer.invoke('vmrack:purchase',revision,account,ticket),
+    order:(revision,account,id)=>ipcRenderer.invoke('vmrack:order',revision,account,id),
+    orderHistory:(revision,account)=>ipcRenderer.invoke('vmrack:order-history',revision,account),
+    catalog:(revision,account,which)=>ipcRenderer.invoke('vmrack:catalog',revision,account,which),
+    resources:(revision,account,kind,relatedId)=>ipcRenderer.invoke('vmrack:resources',revision,account,kind,relatedId),
+    createResource:(revision,account,kind,input)=>ipcRenderer.invoke('vmrack:create-resource',revision,account,kind,input),
+    editResource:(revision,account,kind,id,edit)=>ipcRenderer.invoke('vmrack:edit-resource',revision,account,kind,id,edit),
+    summary:(revision,id)=>ipcRenderer.invoke('vmrack:summary',revision,id),
+    transferToken:(revision,id)=>ipcRenderer.invoke('vmrack:transfer-token',revision,id),
+    userInfo:(revision,account)=>ipcRenderer.invoke('vmrack:user-info',revision,account),
+    rename:(revision,id,alias)=>ipcRenderer.invoke('vmrack:rename',revision,id,alias),
     disconnect:(revision,id)=>ipcRenderer.invoke('vmrack:disconnect',revision,id),developer:()=>ipcRenderer.invoke('vmrack:developer'),
     onChange:callback=>{const listener=()=>callback();ipcRenderer.on('vmrack:changed',listener);return()=>ipcRenderer.removeListener('vmrack:changed',listener)}
   },

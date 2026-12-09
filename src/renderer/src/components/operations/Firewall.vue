@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { notify } from '../../tips'
-import {computed,onMounted,ref,useId,watch} from 'vue'
+import {computed,ref,useId,watch} from 'vue'
 import {LockKeyhole,Plus,RefreshCw,ShieldCheck} from '@lucide/vue'
 import {zoneTargets,isZoneTarget,type OpsInput,blocksCurrentSsh,listPort,templateTypeLabel,newRule,parseRule,ruleLabel,type FirewallRule,type FirewallTemplate,type OpsResponse} from '../../../../shared/operations'
 import RootSessionNotice from '../RootSessionNotice.vue'
@@ -12,8 +12,8 @@ import FirewallTable from './FirewallTable.vue'
 import {firewallZones,firewalldRows,firewalldOutboundRows,templateRow,ufwRows} from '../../../../shared/firewallRows'
 import ListPortFields from './ListPortFields.vue'
 import RuleFields from './RuleFields.vue'
-import {read,errorText} from './client'
-const props=defineProps<{session:string;host:string;templates:FirewallTemplate[]}>()
+import {read,errorText,readFirewallStatus} from './client'
+const props=defineProps<{visible:boolean;session:string;host:string;templates:FirewallTemplate[]}>()
 const info=ref<OpsResponse['firewall']>(),error=ref(''),drafts=ref<FirewallRule[]>([])
 const templateOpen=ref(false),templateError=ref('')
 const chosen=ref(''),editor=ref(false),review=ref(false),form=ref(newRule()),formError=ref(''),busy=ref(false),loading=ref(false)
@@ -101,9 +101,9 @@ async function applyTarget() {
     busy.value=false
   }
 }
-async function refresh(useTerminal=false){
+async function refresh(){
  loading.value=true
- try{info.value=await read(props.session,'firewall',{useTerminal});error.value=''}
+ try{info.value=await readFirewallStatus(props.session);error.value=''}
  catch(e){info.value=undefined;error.value=errorText(e)}finally{loading.value=false}
 }
 function stage(items:FirewallRule[]){
@@ -144,22 +144,24 @@ async function apply(){
    const result=await read(props.session,'apply',{enable,useTerminal,manager:info.value.manager,zone:info.value.zone,allowPolicyReload:needsReload.value,rules:drafts.value.map(r=>({...r}))})
    drafts.value.splice(0,result.done)
    review.value=false
-   await refresh(useTerminal)
+   await refresh()
    const summary=(enable && !result.error?'已启用防火墙并验证 SSH 连接。':'')+'已处理 '+result.done+' 条规则'
    if(result.error)notify(summary+'。'+result.error,'error')
    else notify(summary)
  }catch(e){
-   review.value=false;await refresh(!!info.value?.terminalOnly)
+   review.value=false;await refresh()
    if(errorText(e)!==terminalRootRequired || !needsRoot.value)notify(errorText(e)+'。请核对远端规则后再试。','error')
  }finally{busy.value=false}
 }
-onMounted(()=>refresh())
+watch(()=>props.visible,visible=>{
+ if(visible && !busy.value && !loading.value)void refresh()
+},{immediate:true})
 </script>
 <template>
  <header class="fw-heading">
    <h2><ShieldCheck aria-hidden="true"/>防火墙</h2>
    <span class="fw-state" :class="{active:info?.active}">{{loading?'读取中':info?.active==null?'待确认':info.active?'已启用':'未启用'}}</span>
-   <Button size="icon-sm" variant="ghost" title="刷新防火墙规则" aria-label="刷新防火墙规则" :aria-busy="loading" :disabled="busy||loading" @click="refresh(true)"><RefreshCw :class="{spinning:loading}"/></Button>
+   <Button size="icon-sm" variant="ghost" title="刷新防火墙规则" aria-label="刷新防火墙规则" :aria-busy="loading" :disabled="busy||loading" @click="refresh()"><RefreshCw :class="{spinning:loading}"/></Button>
  </header>
  <RootSessionNotice v-if="needsRoot" class="fw-root-notice"/>
  <div class="fw-overview">

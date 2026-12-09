@@ -1,4 +1,10 @@
-import {accountInfo,saveAccount,savedProfile,removeAccount,listVmrack,makeProfile,readVmrackRecord,vmrackDocument} from './vmrack'
+import {confirmMetalPurchase} from './vmrackMetalConfirm'
+import {createRecharge} from './vmrackRecharge'
+import {PurchaseSession,purchaseCatalog,lookupOrder} from './vmrackPurchase'
+import {purchaseNames,purchaseFields,fixedSettings} from '../shared/vmrackPurchase'
+import {formatVmrackBalance} from '../shared/vmrack'
+import {listResources,editResource,createResource} from './vmrackResources'
+import {newAccountCache,accountInfo,saveAccount,savedProfile,renameAccount,removeAccount,getVmrackUserInfo,listVmrack,makeProfile,readVmrackRecord,vmrackDocument} from './vmrack'
 import { app, BrowserWindow, ipcMain, dialog, shell, powerMonitor, safeStorage } from 'electron'
 import { execFile } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -106,25 +112,25 @@ async function waitForUnlock(context:WindowContext,revision:number,signal?:Abort
  }
  return current(context,revision)&&!signal?.aborted
 }
-async function confirmUnlocked(context:WindowContext,revision:number,options:Electron.MessageBoxOptions,resume=true):Promise<Electron.MessageBoxReturnValue>{
+async function confirmUnlocked(context:WindowContext,revision:number,options:Electron.MessageBoxOptions|((signal:AbortSignal)=>Promise<boolean>),resume=true):Promise<Electron.MessageBoxReturnValue>{
  while(await waitForUnlock(context,revision)){
   const controller=new AbortController(),accessRevision=securityRevision
   confirmations.set(controller,context)
   let result:Electron.MessageBoxReturnValue|undefined
   context.modalDepth++;context.rdp.setObstructed(true)
-  try{result=await dialog.showMessageBox(context.window,{...options,signal:controller.signal})}
+  try{result=typeof options==='function'?{response:await options(controller.signal)?1:0,checkboxChecked:false}:await dialog.showMessageBox(context.window,{...options,signal:controller.signal})}
   catch(error){if(accessRevision===securityRevision&&current(context,revision))throw error}
   finally{confirmations.delete(controller);context.modalDepth--;context.rdp.setObstructed(context.rendererObstructed||context.modalDepth>0)}
   if(!current(context,revision))break
   if(accessRevision!==securityRevision){if(!resume)throw new Error('应用已锁定，请解锁后重新确认');continue}
   if(result)return result
  }
- return{response:options.cancelId??0,checkboxChecked:false}
+ return{response:typeof options==='function'?0:options.cancelId??0,checkboxChecked:false}
 }
 const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:migrate','security:pair','security:hardware','security:cancel','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
 // Accepted background reads/writes finish normally; user-granted capabilities and
 // clipboard/external-open actions must not survive a lock/unlock boundary.
-const epochBoundChannels=new Set(['vmrack:list','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
+const epochBoundChannels=new Set(['vmrack:recharge','vmrack:recharge-history','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:order-history','vmrack:catalog','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
 const securityOperations=new Set(['ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:manage','security:setup','security:unlock','security:migrate','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
 const taskChannels=new Map<string,SecurityTask>([['database:select','import'],['database:import','import'],['database:export','export'],['security:pair','pair'],['security:hardware','pair'],['security:password','password']])
 const vaultMutations=new Set(['fido:manage','vault:save','vault:update','vault:generate','vault:unbind','vault:rename','vault:remove','vault:bind'])
@@ -376,18 +382,135 @@ app.whenReady().then(async () => {
   }
   guardedHandle('vmrack:connection',()=>accountInfo(platformRecord()))
   guardedHandle('vmrack:developer',()=>shell.openExternal('https://www.vmrack.net/zh-CN/developer'))
-  guardedHandle('vmrack:list',async(event,expected:unknown,input:unknown)=>{
+  const platformSignal=()=>AbortSignal.any([platformAccess.signal,AbortSignal.timeout(60000)])
+  const recharging=new Set<string>()
+  const metalLabels=new WeakMap<WindowContext,{scope:string;catalogs:Map<string,Map<string,string>>}>()
+  const purchases=new WeakMap<WindowContext,PurchaseSession>()
+  for(const channel of ['vmrack:recharge','vmrack:recharge-history','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:order-history','vmrack:catalog'] as const){
+    guardedHandle(channel,async(event,expected:unknown,id:unknown,arg:unknown,values:unknown)=>{
+      const context=check(event),revision=context.revision,epoch=securityRevision
+      const profile=savedProfile(checkPlatformRevision(expected),id)
+      const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+      if(channel==='vmrack:recharge-history')return profile.recharges??[]
+      if(channel==='vmrack:recharge'){
+        if(recharging.has(profile.revision))throw new Error('此账号正在创建充值单，请稍候')
+        recharging.add(profile.revision)
+        try{
+          const receipt=await createRecharge(profile,arg,values,platformSignal())
+          verify()
+          const latest=platformRecord(),target=savedProfile(latest,id)
+          const {id:orderId,network,amount,expires}=receipt
+          target.recharges=[{id:orderId,network,amount,expires},...(target.recharges??[]).filter(r=>r.id!==orderId)].slice(0,50)
+          try{security.write(vmrackDocument,JSON.stringify(latest))}
+          catch{throw new Error('充值单 '+orderId+' 已返回，但未保存。请先核对该单，请勿重复转账。')}
+          return receipt
+        }finally{recharging.delete(profile.revision)}
+      }
+      if(channel==='vmrack:order-history')return profile.purchaseOrderIds??[]
+      const scope=JSON.stringify([revision,epoch,expected,id])
+      if(channel==='vmrack:order'||channel==='vmrack:catalog'){
+        const result=channel==='vmrack:order'?await lookupOrder(profile,arg,platformSignal()):await purchaseCatalog(profile,arg,platformSignal())
+        verify()
+        if(Array.isArray(result)&&typeof arg==='string'&&['metalProducts','metalImages','lines','keys'].includes(arg)){
+          let labels=metalLabels.get(context)
+          if(labels?.scope!==scope){labels={scope,catalogs:new Map()};metalLabels.set(context,labels)}
+          labels.catalogs.set(arg,new Map(result.map(o=>[o.value,o.label])))
+        }
+        return result
+      }
+      const session=purchases.get(context)??new PurchaseSession()
+      purchases.set(context,session)
+      if(channel==='vmrack:quote'){
+        const result=await session.quote(profile,scope,arg,values,platformSignal())
+        verify();return result
+      }
+      const customPassword=channel==='vmrack:purchase-with-password'
+      if(customPassword&&typeof values!=='string')throw new Error('缺少服务器登录密码')
+      const order=await session.submit(profile,scope,arg,async quote=>{
+        if(quote.kind==='metal'){
+          const v=quote.values,labels=metalLabels.get(context)
+          const label=(catalog:string,id:string)=>(labels?.scope===scope&&labels.catalogs.get(catalog)?.get(id))||id
+          const model={account:[profile.alias||'VMRack 账号',profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3),'洛杉矶'].join(' · '),
+            amount:formatVmrackBalance(quote.total),term:v.tenancy_months+' 个月',rows:[
+              ['机器规格',label('metalProducts',v.product_id)],['公网线路',label('lines',v.bandwidth_type_id)+' · '+v.bandwidth+' Mbps'],
+              ['附加 IPv4',v.additional_ip_count+' 个'],['系统镜像',label('metalImages',v.image_id)],
+              ['登录方式',v.key_pair_id?'SSH 密钥 · '+label('keys',v.key_pair_id):customPassword?'自定义密码':'平台生成密码']
+            ] as [string,string][]}
+          const reply=await confirmUnlocked(context,revision,signal=>confirmMetalPurchase(context.window,signal,model),false)
+          return reply.response===1
+        }
+        const config=purchaseFields[quote.kind].filter(f=>quote.values[f.key]!==undefined).map(f=>{
+          const v=quote.values[f.key]
+          return f.label+'  '+(f.options?.find(o=>o.value===v)?.label??v)
+        })
+        if(quote.kind==='vps'&&!quote.values.key_pair_id)config.push('登录方式  '+(customPassword?'自定义密码':'平台生成密码'))
+        const detail=[profile.alias||'VMRack 账号',profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3),'洛杉矶',...config,fixedSettings(quote.kind),'从账户余额支付，最终金额由 VMRack 在下单时计算。'].filter(Boolean).join('\n')
+        const reply=await confirmUnlocked(context,revision,{type:'question',message:'购买'+purchaseNames[quote.kind]+'，报价 '+formatVmrackBalance(quote.total)+'？',detail,buttons:['取消','确认下单'],defaultId:0,cancelId:0},false)
+        return reply.response===1
+      },verify,platformSignal,fetch,customPassword?values:undefined)
+      if(order){
+        // The platform may have accepted the order even if the renderer subsequently closed.
+        if(epoch===securityRevision&&!security.status().locked){
+          const latest=platformRecord(),target=latest.accounts.find(a=>a.revision===profile.revision)
+          if(target){
+            target.purchaseOrderIds=[order.id,...(target.purchaseOrderIds??[]).filter(i=>i!==order.id)].slice(0,50)
+            try{security.write(vmrackDocument,JSON.stringify(latest))}
+            catch{throw new Error('已取得订单 '+order.id+'，但未保存到本地。请用此订单号查询，请勿重复下单。')}
+          }
+        }
+      }
+      return order
+    })
+  }
+  guardedHandle('vmrack:list',async(event,expected:unknown,id:unknown)=>{
     const context=check(event),revision=context.revision,epoch=securityRevision
-    const saved=checkPlatformRevision(expected)
-    const existing=typeof input==='string'
-    const profile=existing?savedProfile(saved,input):makeProfile(input,saved)
-    const signal=AbortSignal.any([platformAccess.signal,AbortSignal.timeout(60000)])
-    const servers=await listVmrack(profile,signal)
+    const profile=savedProfile(checkPlatformRevision(expected),id)
+    const servers=await listVmrack(profile,platformSignal())
     requireCurrent(context,revision,epoch)
     checkPlatformRevision(expected)
-    const next=existing?saved:saveAccount(saved,profile)
-    if(!existing)savePlatform(context,next)
-    return {...accountInfo(next),servers}
+    return servers
+  })
+  for(const channel of ['vmrack:resources','vmrack:create-resource','vmrack:edit-resource'] as const){
+    guardedHandle(channel,async(event,expected:unknown,account:unknown,kind:unknown,id:unknown,edit:unknown)=>{
+      const context=check(event),revision=context.revision,epoch=securityRevision
+      const profile=savedProfile(checkPlatformRevision(expected),account)
+      const result=channel==='vmrack:resources'?await listResources(profile,kind,id,platformSignal())
+        :channel==='vmrack:create-resource'?await createResource(profile,kind,id,platformSignal())
+        :await editResource(profile,kind,id,edit,platformSignal())
+      requireCurrent(context,revision,epoch)
+      checkPlatformRevision(expected)
+      return result
+    })
+  }
+  guardedHandle('vmrack:summary',async(event,expected:unknown,id:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),id)
+    const info=await getVmrackUserInfo(profile,platformSignal())
+    requireCurrent(context,revision,epoch)
+    const latest=checkPlatformRevision(expected)
+    const cache=newAccountCache(info)
+    Object.assign(savedProfile(latest,id),cache)
+    security.write(vmrackDocument,JSON.stringify(latest))
+    return cache.summary
+  })
+  guardedHandle('vmrack:transfer-token',(_event,expected:unknown,id:unknown)=>
+    savedProfile(checkPlatformRevision(expected),id).transferToken??null)
+  guardedHandle('vmrack:user-info',async(event,expected:unknown,input:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const saved=checkPlatformRevision(expected)
+    const profile=makeProfile(input,saved)
+    const info=await getVmrackUserInfo(profile,platformSignal())
+    requireCurrent(context,revision,epoch)
+    const latest=checkPlatformRevision(expected)
+    const next=saveAccount(latest,{...profile,...newAccountCache(info)})
+    savePlatform(context,next)
+    return accountInfo(next)
+  })
+  guardedHandle('vmrack:rename',(event,expected:unknown,id:unknown,alias:unknown)=>{
+    const context=check(event)
+    const next=renameAccount(checkPlatformRevision(expected),id,alias)
+    savePlatform(context,next)
+    return accountInfo(next)
   })
   guardedHandle('vmrack:disconnect',(event,expected:unknown,id:unknown)=>{
     const saved=checkPlatformRevision(expected)

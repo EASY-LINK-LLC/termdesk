@@ -214,9 +214,9 @@ try{
  console.log('Checking light/dark responsive form')
  const screenshots=join(root,'tests/integration/.generated');await mkdir(screenshots,{recursive:true})
  await page.getByRole('tab',{name:'主机库',exact:true}).click()
- for(const skin of ['Termius Dark','Termius Light']){
+ for(const skin of ['Dark','Light']){
   await page.locator('.sidebar-bottom button').click()
-  await page.getByRole('combobox',{name:'应用皮肤',exact:true}).click();await page.getByRole('option',{name:skin,exact:true}).click()
+  await page.getByRole('combobox',{name:'外观主题',exact:true}).click();await page.getByRole('option',{name:skin,exact:true}).click()
   await page.getByRole('tab',{name:'主机库',exact:true}).click()
   await page.getByRole('button',{name:'新增 Windows RDP',exact:true}).click()
   await page.getByRole('dialog',{name:'新增 Windows RDP',exact:true}).waitFor()

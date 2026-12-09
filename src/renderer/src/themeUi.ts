@@ -5,9 +5,9 @@ function blend(background:string,color:string,opacity:number){
  return '#'+[1,3,5].map(offset=>Math.round(parseInt(background.slice(offset,offset+2),16)*(1-opacity)+parseInt(color.slice(offset,offset+2),16)*opacity).toString(16).padStart(2,'0')).join('')
 }
 
-/** Local Termius 9.40.1 neutral colors and terminal UI overlays; other skins reuse the same hierarchy. */
+/** Neutral interface colors and terminal overlays for the built-in palettes; other skins reuse the same hierarchy. */
 export function createSkinTokens(theme:TerminalTheme){
- const light=theme.id==='termius-light',dark=theme.id==='termius-dark',background=theme.colors.background!,foreground=theme.colors.foreground!,ui=theme.uiColor
+ const light=theme.id==='light',dark=theme.id==='dark',background=theme.colors.background!,foreground=theme.colors.foreground!,ui=theme.uiColor
  const surface=light?'#ffffff':dark?'#1d2033':blend(background,ui,.08)
  const workspace=light?'#edf1f2':surface
  const card=light?'#ffffff':dark?'#282b3d':blend(background,ui,.16)
