@@ -1,7 +1,7 @@
 {
   "name": "termdesk",
   "productName": "TermDesk",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "description": "Local-first SSH desktop workspace",
   "author": "Work",
