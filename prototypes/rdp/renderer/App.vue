@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, triggerRef, watch, useId } from 'vue'
-import { Activity, Eye, EyeOff, Files, GripVertical, Keyboard, LockKeyhole, Maximize, Minimize, Monitor, Pin, PanelRightClose, PanelRightOpen, Plus, Power, RefreshCw, X } from '@lucide/vue'
+import { Activity, Eye, EyeOff, GripVertical, Keyboard, LockKeyhole, Maximize, Minimize, Monitor, Pin, PanelRightClose, PanelRightOpen, Plus, Power, RefreshCw, X } from '@lucide/vue'
 import Button from '../../../src/renderer/src/components/ui/Button.vue'
 import PasswordVisibilityButton from '../../../src/renderer/src/components/ui/PasswordVisibilityButton.vue'
 import Input from '../../../src/renderer/src/components/ui/Input.vue'
@@ -350,7 +350,7 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
               <slot name="access-tools" :ready="canCommand"/>
               <Button variant="ghost" :aria-expanded="tab.diagnosticsVisible" @click="toggleDiagnostics"><Activity/>诊断</Button><Button variant="ghost" @click="closeTab(tab.key)"><Power/>断开</Button>
               <Button v-if="fullscreen" class="rdp-pin" variant="ghost" size="icon-sm" :title="pinned ? '取消固定工具栏' : '固定工具栏'" :aria-label="pinned ? '取消固定工具栏' : '固定工具栏'" :aria-pressed="pinned" @click="togglePin"><Pin/></Button>
-              <div v-if="tab.clipboardFiles.length || clipboardBusy(tab)" class="rdp-clipboard-filebar" aria-live="polite"><Files/><span class="rdp-clipboard-names" :title="tab.clipboardFiles.map(file => file.name).join('、')">{{clipboardBusy(tab) ? tab.clipboardMessage || '正在准备剪贴板，请等待完成…' : tab.clipboardMessage || `远程剪贴板 · ${tab.clipboardFiles.length} 项：${tab.clipboardFiles.map(file => file.name).join('、')}`}}</span><span v-if="tab.clipboardFiles.length" class="rdp-file-drag" :draggable="Boolean(api?.startFileDrag && canUseClipboard(tab))" :aria-disabled="!api?.startFileDrag || !canUseClipboard(tab)" title="拖到本机文件夹后才开始下载" @dragstart="startFileDrag(tab, $event)"><GripVertical/>拖到本机</span></div>
+              <span v-if="tab.clipboardFiles.length && api?.startFileDrag && canUseClipboard(tab)" class="rdp-file-drag" draggable="true" title="拖到本机文件夹后才开始下载" @dragstart="startFileDrag(tab, $event)"><GripVertical/>拖到本机</span>
             </nav>
             <aside v-observe-overlay v-if="tab.diagnosticsVisible" :id="elementId('rdp-diagnostics')" class="rdp-diagnostics" aria-label="RDP 诊断" @pointerdown.capture="leaveViewport"><header><h2>诊断</h2><Button variant="ghost" size="icon-sm" aria-label="关闭诊断" @click="toggleDiagnostics"><X/></Button></header><dl><template v-for="([label, value], index) in diagnosticRows" :key="`${label}-${index}`"><dt>{{label}}</dt><dd>{{value}}</dd></template></dl><div v-if="tab.code" class="rdp-diagnostic-error"><strong>{{tab.code}}</strong><p>{{tab.message}}</p></div></aside>
           </div>
@@ -369,8 +369,7 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
 .rdp-overlays>*{pointer-events:auto;max-width:100%;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:var(--popover-shadow)}
 .rdp-overlays .rdp-diagnostics{flex:0 1 auto}
 .rdp-session-toolbar{max-height:50%;flex-direction:row;flex-wrap:wrap;height:auto;min-height:42px;padding-block:6px}.rdp-session-toolbar>.button{width:auto}
-.rdp-file-drag{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 9px;border:1px dashed var(--border);border-radius:6px;font-size:11px;white-space:nowrap}.rdp-file-drag[aria-disabled=true]{opacity:.4}.rdp-file-drag[draggable=true]{cursor:grab}.rdp-file-drag>svg,.rdp-clipboard-filebar>svg{width:15px;height:15px;flex-shrink:0}
-.rdp-clipboard-filebar{display:flex;align-items:center;gap:8px;min-width:0;width:100%;padding:4px 8px;border-radius:7px;background:var(--surface);font-size:11px}.rdp-clipboard-names{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rdp-clipboard-filebar>.button{width:auto;flex-shrink:0}
+.rdp-file-drag{cursor:grab;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 9px;border:1px dashed var(--border);border-radius:6px;font-size:11px;white-space:nowrap}.rdp-file-drag>svg{width:15px;height:15px;flex-shrink:0}
 .is-rdp-fullscreen .rdp-session-body{padding:0}
 .is-rdp-fullscreen .rdp-native-viewport{border-radius:0}
 .is-rdp-fullscreen .rdp-overlays{inset:0 8px 8px}
