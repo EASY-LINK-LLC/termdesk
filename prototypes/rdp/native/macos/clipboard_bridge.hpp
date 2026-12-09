@@ -125,6 +125,8 @@ class ClipboardBridge {
     ~Download() { if (fileFd >= 0) close(fileFd); if (rootFd >= 0) close(rootFd); }
   };
   static constexpr uint32_t kFileFormat = 0xc001, kChunk = 65536;
+  // Explorer chooses its own range size when reading our file offers.
+  static constexpr uint32_t kMaxFileResponse = 16 * 1024 * 1024;
   static constexpr uint64_t kMaximumTransfer = uint64_t(8) * 1024 * 1024 * 1024;
   std::recursive_mutex mutex_;
   Writer writer_;
@@ -339,13 +341,14 @@ class ClipboardBridge {
     if (request->dwFlags == FILECONTENTS_SIZE && request->cbRequested == 8) {
       bytes.resize(8); for (int i = 0; i < 8; ++i) bytes[i] = uint8_t(file.size >> (i * 8));
       response.common.msgFlags = CB_RESPONSE_OK;
-    } else if (request->dwFlags == FILECONTENTS_RANGE && request->cbRequested > 0 && request->cbRequested <= kChunk) {
+    } else if (request->dwFlags == FILECONTENTS_RANGE && request->cbRequested > 0) {
       const uint64_t offset = uint64_t(request->nPositionLow) | (uint64_t(request->nPositionHigh) << 32);
-      if (offset <= file.size) {
+      if (offset <= file.size && std::min<uint64_t>(request->cbRequested, file.size - offset) <= kMaxFileResponse) {
         bytes.resize(size_t(std::min<uint64_t>(request->cbRequested, file.size - offset)));
         ssize_t got;
         do { got = pread(fd, bytes.data(), bytes.size(), off_t(offset)); } while (got < 0 && errno == EINTR);
         if (got >= 0 && size_t(got) == bytes.size()) response.common.msgFlags = CB_RESPONSE_OK;
+        else bytes.clear();
       }
     }
     close(fd); response.cbRequested = uint32_t(bytes.size()); response.requestedData = bytes.data();

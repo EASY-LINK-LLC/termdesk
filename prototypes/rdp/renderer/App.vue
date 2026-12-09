@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, triggerRef, watch, useId } from 'vue'
-import { Activity, ClipboardCopy, ClipboardPaste, Eye, EyeOff, Files, GripVertical, Keyboard, LockKeyhole, Maximize, Monitor, PanelRightClose, PanelRightOpen, Plus, Power, RefreshCw, Upload, X } from '@lucide/vue'
+import { Activity, Eye, EyeOff, Files, GripVertical, Keyboard, LockKeyhole, Maximize, Minimize, Monitor, Pin, PanelRightClose, PanelRightOpen, Plus, Power, RefreshCw, X } from '@lucide/vue'
 import Button from '../../../src/renderer/src/components/ui/Button.vue'
 import PasswordVisibilityButton from '../../../src/renderer/src/components/ui/PasswordVisibilityButton.vue'
 import Input from '../../../src/renderer/src/components/ui/Input.vue'
@@ -12,7 +12,7 @@ import { DirtyRectPresenter, validateFrame, type RdpFrame } from './frames'
 import { createKeyboardInput, createWheelAccumulator, mapPointerButton, projectPointer, PTR_FLAGS_DOWN, PTR_FLAGS_MOVE } from './input'
 import { createMoveBatcher, type PointerPosition } from './inputQueue'
 
-const props = withDefaults(defineProps<{ embedded?:boolean; setupTarget?:HTMLElement|null; bridge?:RdpPrototypeApi; target?:{name:string;address:string;port:number;username:string;domain?:string}; visible?:boolean }>(),{embedded:false,visible:true})
+const props = withDefaults(defineProps<{ embedded?:boolean; covered?:boolean; setupTarget?:HTMLElement|null; bridge?:RdpPrototypeApi; target?:{name:string;address:string;port:number;username:string;domain?:string}; visible?:boolean }>(),{embedded:false,visible:true})
 const emit=defineEmits<{state:[value:string];session:[id:string];close:[]}>()
 const instanceId=useId(), elementId=(id:string)=>props.embedded?instanceId+'-'+id:id
 const api = props.bridge || window.rdpPrototype
@@ -44,7 +44,32 @@ const model = createPrototypeModel(api, {
 state.value = model.state
 const active = computed(() => state.value.tabs.find(tab => tab.key === state.value.activeKey))
 const renderingFrames = computed(() => state.value.info?.rendering === 'frames')
-const canCommand = computed(() => Boolean(props.visible && api && active.value?.id && active.value.state === 'connected' && !state.value.formOpen && !state.value.locked))
+const canCommand = computed(() => !state.value.formOpen && !state.value.locked && props.visible && Boolean(api && active.value?.id && active.value.state === 'connected'))
+const fullscreen = computed(() => canCommand.value && state.value.tabs.some(tab => tab.key === state.value.activeKey && tab.fullscreen))
+const pinned = ref(true), toolbarOpen = ref(true)
+let hideTimer: ReturnType<typeof setTimeout>
+function revealToolbar() {
+  clearTimeout(hideTimer)
+  toolbarOpen.value = true
+}
+function hideToolbarSoon() {
+  clearTimeout(hideTimer)
+  hideTimer = setTimeout(() => {
+    if (!pinned.value && !active.value?.diagnosticsVisible && !fullscreenTools()?.matches(':focus-within'))
+      toolbarOpen.value = false
+  }, 450)
+}
+function fullscreenTools() {
+  return active.value && viewportElements.get(active.value.key)?.parentElement?.querySelector<HTMLElement>('.rdp-session-toolbar')
+}
+function togglePin(event: MouseEvent) {
+  pinned.value = !pinned.value
+  if (!pinned.value && event.detail) (event.currentTarget as HTMLElement).blur()
+  if (pinned.value) revealToolbar()
+  else if (!fullscreenTools()?.matches(':hover')) hideToolbarSoon()
+}
+watch(fullscreen, () => { pinned.value = true; revealToolbar(); scheduleBounds() })
+watch([toolbarOpen, pinned], scheduleBounds)
 const stateNames = { connecting: '正在连接', connected: '已连接', closed: '连接已关闭', error: '连接失败', 'certificate-required': '需要验证远程证书' } as const
 const diagnosticRows = computed(() => {
   metricTick.value
@@ -62,7 +87,9 @@ function clearQueuedInput(id: string) { inputGenerations.set(id, (inputGeneratio
 function releaseInput(id: string) { clearQueuedInput(id); pointerButtons.delete(id); if (api) void api.releaseInput(id).catch(() => {}) }
 function releaseAll() { viewportFocus.value = ''; for (const tab of state.value.tabs) if (tab.id) releaseInput(tab.id) }
 function leaveViewport() { const tab = active.value; if (tab?.id) releaseInput(tab.id); viewportFocus.value = ''; const host = tab && inputHosts.get(tab.key); if (host && document.activeElement === host) host.blur(); scheduleBounds() }
-function releaseToTools(tab: PrototypeTab) { if (!props.visible || disposed || tab.key !== state.value.activeKey) return; leaveViewport(); (toolsButton.value?.$el as HTMLElement | undefined)?.focus() }
+function releaseToTools(tab: PrototypeTab) { if (!props.visible || disposed || tab.key !== state.value.activeKey) return; leaveViewport()
+  if (fullscreen.value) { revealToolbar(); void nextTick(() => fullscreenTools()?.querySelector<HTMLElement>('.rdp-pin')?.focus()) }
+  else (toolsButton.value?.$el as HTMLElement | undefined)?.focus() }
 function markViewportFocused(tab: PrototypeTab) { if (!props.visible || disposed || state.value.locked || state.value.formOpen || tab.key !== state.value.activeKey || tab.state !== 'connected') return; viewportFocus.value = tab.key; const previous = focusBarriers.get(tab.id) || Promise.resolve(); focusBarriers.set(tab.id, Promise.all([previous.catch(() => {}), syncBounds()]).then(() => {})) }
 function focusViewport(tab: PrototypeTab) { if (!props.visible || disposed || state.value.locked || state.value.formOpen || tab.key !== state.value.activeKey || tab.state !== 'connected') return; (renderingFrames.value ? inputHosts.get(tab.key) : viewportElements.get(tab.key))?.focus({ preventScroll: true }); markViewportFocused(tab) }
 function bindInputHost(key: string, element: unknown) { if (element instanceof HTMLTextAreaElement) inputHosts.set(key, element); else inputHosts.delete(key) }
@@ -124,8 +151,8 @@ function syncBounds(): Promise<void> {
   const requests = state.value.tabs.filter(tab => tab.id).map(tab => {
     const element = viewportElements.get(tab.key), rect = element?.getBoundingClientRect()
     const visible = Boolean(props.visible && rect && rect.width > 0 && rect.height > 0 && state.value.activeKey === tab.key && ['connecting', 'connected'].includes(tab.state) && !state.value.formOpen && !state.value.locked && document.visibilityState === 'visible')
-    const overlays = visible && element && rect && state.value.info?.rendering === 'native' ? nativeOverlayRects(element, rect) : undefined
-    return { id: tab.id, overlays, rect: rect && visible ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.max(1, Math.floor(rect.width)), height: Math.max(1, Math.floor(rect.height)) } : hiddenRect, visible, focused: visible && viewportFocus.value === tab.key && document.hasFocus() }
+    const overlays = visible && element && rect && state.value.info?.rendering === 'native' ? (props.covered ? [{x:0,y:0,width:Math.floor(rect.width),height:Math.floor(rect.height)}] : nativeOverlayRects(element, rect)) : undefined
+    return { id: tab.id, overlays, rect: rect && visible ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.max(1, Math.floor(rect.width)), height: Math.max(1, Math.floor(rect.height)) } : hiddenRect, visible, focused: visible && !props.covered && viewportFocus.value === tab.key && document.hasFocus() }
   })
   const layout = JSON.stringify(requests)
   if (layout === lastLayout) return model.whenPresented()
@@ -187,13 +214,6 @@ async function pasteFromKeyboard(tab: PrototypeTab) {
   if (!bridge?.clipboard || !inputReady(tab)) return
   clipboardPending.add(tab.id)
   try { await queueInput(tab, () => bridge.clipboard({ id: tab.id, action: 'to-remote' }), '剪贴板操作未完成，请检查连接状态。') }
-  finally { clipboardPending.delete(tab.id) }
-}
-async function copyClipboard(tab: PrototypeTab, action: 'to-remote' | 'to-local') {
-  if (!api?.clipboard || !canUseClipboard(tab)) return
-  leaveViewport(); clipboardPending.add(tab.id)
-  try { await api.clipboard({ id: tab.id, action }) }
-  catch { if (existing(tab.id)) model.notify('剪贴板操作未完成，请检查连接状态。') }
   finally { clipboardPending.delete(tab.id) }
 }
 function dragOver(tab: PrototypeTab, event: DragEvent) { if (!event.dataTransfer?.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = api?.dropFiles && canUseClipboard(tab) ? 'copy' : 'none' }
@@ -265,11 +285,16 @@ function surfaceVisibility(value: boolean) {
     scheduleBounds()
   }
 }
+watch(()=>props.covered,invalidateBounds)
 watch(()=>props.visible,surfaceVisibility,{flush:'sync'})
 watch(()=>props.setupTarget,target=>{if(!target&&!props.visible)form.password=''},{flush:'sync'})
 watch(()=>state.value.locked,value=>{if(value){form.password='';revealPassword.value=false;releaseAll()}})
 watch(()=>{const tab=state.value.tabs.find(tab=>tab.key===state.value.activeKey);return [tab?.id,tab?.state]},()=>{if(active.value?.id)emit('session',active.value.id);if(active.value?.state)emit('state',active.value.state)})
-defineExpose({connect:async()=>{await model.loadInfo();await submitConnection()},showConnectionDetails:toggleDiagnostics,focusTerminal:()=>{if(active.value)focusViewport(active.value);return true},showSftpConnection:()=>{}})
+async function windowsSecurity(id:string) {
+  await syncBounds()
+  if (active.value?.id === id && !props.covered && props.visible && canCommand.value) await command('ctrl-alt-del')
+}
+defineExpose({windowsSecurity,connect:async()=>{await model.loadInfo();await submitConnection()},openForm,showConnectionDetails:toggleDiagnostics,focusTerminal:()=>{if(active.value)focusViewport(active.value);return true},showSftpConnection:()=>{}})
 function unload() { form.password = ''; releaseAll(); model.dispose(); if(!props.embedded)clearTips() }
 onMounted(() => {
   observer = new ResizeObserver(scheduleBounds); for (const element of viewportElements.values()) observer.observe(element)
@@ -277,12 +302,12 @@ onMounted(() => {
   metricsTimer = window.setInterval(() => { metricTick.value++ }, 1000)
   void model.loadInfo(); if(!props.embedded)void nextTick(() => document.getElementById('rdp-host')?.focus())
 })
-onBeforeUnmount(() => { disposed = true; form.password = ''; releaseAll(); moves.clear(); wheelAccumulators.clear(); cancelAnimationFrame(wheelFrame); model.dispose(); if(!props.embedded)clearTips(); observer?.disconnect(); cancelAnimationFrame(boundsFrame); clearInterval(metricsTimer); window.removeEventListener('resize', scheduleBounds); window.removeEventListener('blur', windowBlur); window.removeEventListener('focus', scheduleBounds); window.removeEventListener('beforeunload', unload); document.removeEventListener('visibilitychange', visibility); waitingFrames.clear(); presenters.clear(); localFrames.clear() })
+onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password = ''; releaseAll(); moves.clear(); wheelAccumulators.clear(); cancelAnimationFrame(wheelFrame); model.dispose(); if(!props.embedded)clearTips(); observer?.disconnect(); cancelAnimationFrame(boundsFrame); clearInterval(metricsTimer); window.removeEventListener('resize', scheduleBounds); window.removeEventListener('blur', windowBlur); window.removeEventListener('focus', scheduleBounds); window.removeEventListener('beforeunload', unload); document.removeEventListener('visibilitychange', visibility); waitingFrames.clear(); presenters.clear(); localFrames.clear() })
 </script>
 
 <template>
-  <div :id="embedded ? undefined : 'rdp-prototype'" class="rdp-prototype" :style="embedded ? {height:'100%'} : undefined" :class="{ 'is-darwin': state.info?.platform === 'darwin', 'is-win32': state.info?.platform === 'win32', 'has-native-desktop': !renderingFrames && !state.formOpen && !state.locked && (active?.state === 'connecting' || active?.state === 'connected') }">
-    <header v-if="!embedded" class="rdp-titlebar" @pointerdown="leaveViewport">
+  <div :id="embedded ? undefined : 'rdp-prototype'" class="rdp-prototype" :style="embedded ? {height:'100%'} : undefined" :class="{ 'is-rdp-fullscreen': fullscreen, 'is-darwin': state.info?.platform === 'darwin', 'is-win32': state.info?.platform === 'win32', 'has-native-desktop': !renderingFrames && !state.formOpen && !state.locked && (active?.state === 'connecting' || active?.state === 'connected') }">
+    <header v-if="!embedded && !fullscreen" class="rdp-titlebar" @pointerdown="leaveViewport">
       <Button :id="elementId('rdp-new-connection')" class="rdp-fixed-tab" :disabled="state.locked" @click="openForm"><Monitor/>RDP 原型</Button>
       <div class="rdp-tab-strip" role="tablist" aria-label="RDP 会话">
         <div v-for="tab in state.tabs" :key="tab.key" class="rdp-tab" :class="{ selected: state.activeKey === tab.key && !state.formOpen, connected: tab.state === 'connected', failed: tab.state === 'error' || tab.state === 'certificate-required' }" :data-tab-key="tab.key" :data-session-id="tab.id" :data-state="tab.state">
@@ -300,7 +325,7 @@ onBeforeUnmount(() => { disposed = true; form.password = ''; releaseAll(); moves
         <form :id="elementId('rdp-connection-form')" class="rdp-connection-form" @submit.prevent="submitConnection" @invalid.capture="notifyFormInvalid" @keydown.enter="formEnter">
           <header><h1>{{embedded ? target?.name : '新建 RDP 连接'}}</h1><Button v-if="state.tabs.length" variant="ghost" size="icon" aria-label="关闭新建连接" @click="closeForm"><X/></Button></header>
           <div class="rdp-form-fields"><div v-if="!embedded" class="rdp-address-row"><label>主机地址<Input :id="elementId('rdp-host')" v-model="form.host" label="主机地址" placeholder="IP 地址或域名" required maxlength="253" autocomplete="off"/></label><label>端口<Input :id="elementId('rdp-port')" v-model="form.port" label="RDP 端口" type="number" min="1" max="65535" required/></label></div><div v-if="!embedded" class="rdp-identity-row"><label>账号<Input :id="elementId('rdp-username')" v-model="form.username" label="RDP 账号" placeholder="administrator" maxlength="256" autocomplete="off"/></label><label><span>域 <span class="rdp-optional">可选</span></span><Input :id="elementId('rdp-domain')" v-model="form.domain" label="RDP 域" placeholder="LAB" maxlength="256" autocomplete="off"/></label></div><p v-if="embedded" class="rdp-backend-unavailable">{{form.domain ? form.domain+'\\' : ''}}{{form.username}}@{{form.host}}:{{form.port}}</p><slot name="authentication" :form="form"><label>密码<div class="rdp-password"><Input :id="elementId('rdp-password')" v-model="form.password" label="RDP 密码" :type="revealPassword ? 'text' : 'password'" autocomplete="off" maxlength="4096"/><PasswordVisibilityButton :aria-label="revealPassword ? '隐藏密码' : '显示密码'" @click="revealPassword = !revealPassword"><Eye v-if="revealPassword"/><EyeOff v-else/></PasswordVisibilityButton></div></label></slot><p v-if="!state.info" class="rdp-backend-unavailable" role="status">正在检查 RDP 后端…</p><p v-if="state.info && !state.info.available" :id="elementId('rdp-backend-unavailable')" class="rdp-backend-unavailable" role="status">{{state.info.reason || '当前平台的 RDP 后端不可用。'}}</p></div>
-          <footer><Button :disabled="creating || (!embedded && !state.tabs.length)" @click="embedded ? emit('close') : closeForm()">取消</Button><Button :id="elementId('rdp-connect')" variant="primary" type="submit" :disabled="creating || !state.info?.available">{{creating ? '正在创建…' : '连接'}}</Button></footer>
+          <footer><Button :disabled="creating || (!embedded && !state.tabs.length)" @click="embedded && active?.state!=='connected' ? emit('close') : closeForm()">取消</Button><Button :id="elementId('rdp-connect')" variant="primary" type="submit" :disabled="creating || !state.info?.available">{{creating ? '正在创建…' : '连接'}}</Button></footer>
         </form>
       </section>
       <div v-else-if="setupTarget&&active" class="file-empty-state" role="status">
@@ -318,13 +343,14 @@ onBeforeUnmount(() => { disposed = true; form.password = ''; releaseAll(); moves
             <div v-if="tab.state !== 'connected'" class="rdp-state-panel"><Monitor class="rdp-state-icon" aria-hidden="true"/><h2>{{stateNames[tab.state]}}</h2><p v-if="tab.message">{{tab.message}}</p><code v-if="tab.code">{{tab.code}}</code><div v-if="tab.state !== 'connecting'" class="rdp-state-actions"><Button @click="openForm"><RefreshCw/>{{embedded ? '重新连接' : '新建连接'}}</Button><Button @click="closeTab(tab.key)">关闭</Button></div></div>
           </div>
           <div class="rdp-overlays">
-            <nav v-observe-overlay v-if="tab.toolbarVisible" class="rdp-session-toolbar" aria-label="远程桌面工具栏" @pointerdown.capture="leaveViewport">
+            <button v-if="fullscreen && !pinned && !tab.diagnosticsVisible" v-observe-overlay type="button" class="rdp-reveal" aria-label="显示全屏工具栏" @pointerenter="revealToolbar" @pointerleave="hideToolbarSoon" @focus="releaseToTools(tab)" @click="releaseToTools(tab)"></button>
+            <nav v-observe-overlay v-if="fullscreen ? toolbarOpen : tab.toolbarVisible" @pointerenter="fullscreen && revealToolbar()" @pointerleave="fullscreen && hideToolbarSoon()" @focusout="fullscreen && hideToolbarSoon()" @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)" class="rdp-session-toolbar" aria-label="远程桌面工具栏" @pointerdown.capture="leaveViewport">
               <span class="rdp-toolbar-address"><Monitor/>{{tab.host}}:{{tab.port}}</span><span class="rdp-toolbar-space"/><span class="rdp-fit-label"><Maximize/>适应窗口</span>
-              <Button variant="ghost" :disabled="!canCommand" @click="command('ctrl-alt-del')"><Keyboard/>Ctrl + Alt + Del</Button><Button variant="ghost" :disabled="!canCommand" @click="command('fullscreen')"><Maximize/>全屏</Button>
-              <Button variant="ghost" :disabled="!api?.clipboard || !canUseClipboard(tab)" @click="copyClipboard(tab, 'to-remote')"><ClipboardPaste/>粘贴到远端</Button><Button variant="ghost" :disabled="!api?.clipboard || !canUseClipboard(tab)" @click="copyClipboard(tab, 'to-local')"><ClipboardCopy/>复制到本机</Button>
-              <span class="rdp-file-dropzone" :aria-disabled="!api?.dropFiles || !canUseClipboard(tab)" title="文件通过远程剪贴板粘贴到当前远程文件窗口" @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)"><Upload/>拖入文件粘贴</span>
+              <Button variant="ghost" :disabled="!canCommand" @click="command('ctrl-alt-del')"><Keyboard/>Ctrl + Alt + Del</Button><Button variant="ghost" :disabled="!canCommand" @click="command('fullscreen')"><Minimize v-if="fullscreen"/><Maximize v-else/>{{fullscreen ? '退出全屏' : '全屏'}}</Button>
+              <slot name="access-tools" :ready="canCommand"/>
               <Button variant="ghost" :aria-expanded="tab.diagnosticsVisible" @click="toggleDiagnostics"><Activity/>诊断</Button><Button variant="ghost" @click="closeTab(tab.key)"><Power/>断开</Button>
-              <div v-if="tab.clipboardFiles.length || clipboardBusy(tab)" class="rdp-clipboard-filebar" aria-live="polite"><Files/><span class="rdp-clipboard-names" :title="tab.clipboardFiles.map(file => file.name).join('、')">{{clipboardBusy(tab) ? tab.clipboardMessage || '正在准备剪贴板，请等待完成…' : tab.clipboardMessage || `远程剪贴板 · ${tab.clipboardFiles.length} 项：${tab.clipboardFiles.map(file => file.name).join('、')}`}}</span><Button v-if="tab.clipboardFiles.length" variant="ghost" :disabled="!api?.clipboard || !canUseClipboard(tab)" @click="copyClipboard(tab, 'to-local')">复制到本机</Button><span v-if="tab.clipboardFiles.length" class="rdp-file-drag" :draggable="Boolean(api?.startFileDrag && canUseClipboard(tab))" :aria-disabled="!api?.startFileDrag || !canUseClipboard(tab)" title="拖到本机文件夹后才开始下载" @dragstart="startFileDrag(tab, $event)"><GripVertical/>拖到本机</span></div>
+              <Button v-if="fullscreen" class="rdp-pin" variant="ghost" size="icon-sm" :title="pinned ? '取消固定工具栏' : '固定工具栏'" :aria-label="pinned ? '取消固定工具栏' : '固定工具栏'" :aria-pressed="pinned" @click="togglePin"><Pin/></Button>
+              <div v-if="tab.clipboardFiles.length || clipboardBusy(tab)" class="rdp-clipboard-filebar" aria-live="polite"><Files/><span class="rdp-clipboard-names" :title="tab.clipboardFiles.map(file => file.name).join('、')">{{clipboardBusy(tab) ? tab.clipboardMessage || '正在准备剪贴板，请等待完成…' : tab.clipboardMessage || `远程剪贴板 · ${tab.clipboardFiles.length} 项：${tab.clipboardFiles.map(file => file.name).join('、')}`}}</span><span v-if="tab.clipboardFiles.length" class="rdp-file-drag" :draggable="Boolean(api?.startFileDrag && canUseClipboard(tab))" :aria-disabled="!api?.startFileDrag || !canUseClipboard(tab)" title="拖到本机文件夹后才开始下载" @dragstart="startFileDrag(tab, $event)"><GripVertical/>拖到本机</span></div>
             </nav>
             <aside v-observe-overlay v-if="tab.diagnosticsVisible" :id="elementId('rdp-diagnostics')" class="rdp-diagnostics" aria-label="RDP 诊断" @pointerdown.capture="leaveViewport"><header><h2>诊断</h2><Button variant="ghost" size="icon-sm" aria-label="关闭诊断" @click="toggleDiagnostics"><X/></Button></header><dl><template v-for="([label, value], index) in diagnosticRows" :key="`${label}-${index}`"><dt>{{label}}</dt><dd>{{value}}</dd></template></dl><div v-if="tab.code" class="rdp-diagnostic-error"><strong>{{tab.code}}</strong><p>{{tab.message}}</p></div></aside>
           </div>
@@ -343,6 +369,12 @@ onBeforeUnmount(() => { disposed = true; form.password = ''; releaseAll(); moves
 .rdp-overlays>*{pointer-events:auto;max-width:100%;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:var(--popover-shadow)}
 .rdp-overlays .rdp-diagnostics{flex:0 1 auto}
 .rdp-session-toolbar{max-height:50%;flex-direction:row;flex-wrap:wrap;height:auto;min-height:42px;padding-block:6px}.rdp-session-toolbar>.button{width:auto}
-.rdp-file-dropzone,.rdp-file-drag{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 9px;border:1px dashed var(--border);border-radius:6px;font-size:11px;white-space:nowrap}.rdp-file-dropzone[aria-disabled=true],.rdp-file-drag[aria-disabled=true]{opacity:.4}.rdp-file-drag[draggable=true]{cursor:grab}.rdp-file-dropzone>svg,.rdp-file-drag>svg,.rdp-clipboard-filebar>svg{width:15px;height:15px;flex-shrink:0}
+.rdp-file-drag{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 9px;border:1px dashed var(--border);border-radius:6px;font-size:11px;white-space:nowrap}.rdp-file-drag[aria-disabled=true]{opacity:.4}.rdp-file-drag[draggable=true]{cursor:grab}.rdp-file-drag>svg,.rdp-clipboard-filebar>svg{width:15px;height:15px;flex-shrink:0}
 .rdp-clipboard-filebar{display:flex;align-items:center;gap:8px;min-width:0;width:100%;padding:4px 8px;border-radius:7px;background:var(--surface);font-size:11px}.rdp-clipboard-names{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.rdp-clipboard-filebar>.button{width:auto;flex-shrink:0}
+.is-rdp-fullscreen .rdp-session-body{padding:0}
+.is-rdp-fullscreen .rdp-native-viewport{border-radius:0}
+.is-rdp-fullscreen .rdp-overlays{inset:0 8px 8px}
+.is-rdp-fullscreen .rdp-session-toolbar{position:relative;align-self:center}
+.is-rdp-fullscreen .rdp-pin[aria-pressed=true]{background:var(--primary-soft);color:var(--primary)}
+.rdp-overlays>.rdp-reveal{position:absolute;top:0;left:-8px;width:calc(100% + 16px);max-width:none;height:12px;min-height:0;padding:0;background:transparent;border:0;border-radius:0;box-shadow:none}
 </style>

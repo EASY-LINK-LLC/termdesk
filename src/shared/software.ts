@@ -1,7 +1,13 @@
+import type { DatabaseInventory } from './dockerDatabase'
+
 export const softwareNames = {
-  docker: 'Docker', nginx: 'Nginx', mysql: 'MySQL', postgresql: 'PostgreSQL', redis: 'Redis', supervisor: 'Supervisor'
+  supervisor: 'Supervisor', docker: 'Docker', nginx: 'Nginx', mysql: 'MySQL', postgresql: 'PostgreSQL', redis: 'Redis'
 } as const
 export type SoftwareId = keyof typeof softwareNames
+
+export function dockerEngineVersion(packages:Record<string,string>) {
+  return packages['docker-ce'] || packages['docker.io'] || packages['moby-engine']
+}
 
 export interface SoftwareChoice {
   name: string
@@ -17,14 +23,15 @@ export interface SoftwareCatalog {
   reason: string
 }
 export interface SoftwareSelection {
-  product: SoftwareId
+  product: SoftwareId | 'systemd'
   manager: SoftwareCatalog['manager']
   choice: SoftwareChoice
 }
 
 
 export interface SoftwareInventory {
-  manager: SoftwareCatalog['manager']
+  databases?: DatabaseInventory
+  manager: SoftwareCatalog['manager'] | 'none'
   products: Record<SoftwareId, Record<string,string>>
 }
 export interface SoftwareRemoval {

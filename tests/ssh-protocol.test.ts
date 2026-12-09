@@ -6,8 +6,29 @@ import type { Socket } from 'node:net'
 import { authenticateSshPort, probeSshPort } from '../src/main/sshPortMigration'
 import { FidoAgent, type HardwareIdentity } from '../src/main/fidoAgent'
 import { SshSessions } from '../src/main/ssh'
+import { readGatewayFingerprint } from '../src/main/rdpGateway'
 import type { SshEvent } from '../src/shared/ssh'
 function pair(dropServer=()=>false){let a:Duplex,b:Duplex;a=new Duplex({read(){},write(chunk,_encoding,done){setImmediate(()=>{b.push(Buffer.from(chunk));done()})},final(done){b.push(null);done()}});b=new Duplex({read(){},write(chunk,_encoding,done){setImmediate(()=>{if(!dropServer())a.push(Buffer.from(chunk));done()})},final(done){a.push(null);done()}});return [a,b]}
+it('reads the RDP gateway host fingerprint without attempting authentication',async()=>{
+ const [clientSocket,serverSocket]=pair()
+ const host=utils.generateKeyPairSync('ed25519')
+ const parsed=utils.parseKey(host.private)
+ if(parsed instanceof Error)throw parsed
+ const authentication=vi.fn()
+ const server=new Server({hostKeys:[host.private]},connection=>{
+  connection.on('error',()=>{}).on('authentication',authentication)
+ })
+ server.injectSocket(serverSocket as Socket)
+ const connect=Client.prototype.connect
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,config){
+  return connect.call(this,{...config,sock:clientSocket})
+ })
+ try {
+  const actual=await readGatewayFingerprint('gateway.test',22289,new AbortController().signal)
+  expect(actual).toBe('SHA256:'+createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/,''))
+  expect(authentication).not.toHaveBeenCalled()
+ } finally {spy.mockRestore();clientSocket.destroy();serverSocket.destroy()}
+})
 it.each(['password','key','encrypted-key','bad-password'])('negotiates real SSH protocol with %s entirely in memory',async(mode)=>{
  const [clientSocket,serverSocket]=pair()
  const {privateKey}=generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{type:'pkcs1',format:'pem'},publicKeyEncoding:{type:'pkcs1',format:'pem'}})

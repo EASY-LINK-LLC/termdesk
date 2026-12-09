@@ -72,6 +72,17 @@ export class Vault {
   }
   return {hardware:lookup(id),backups:alternates.map(lookup)}
  }
+ // RDP gateway grants refer to key identities independently of the Windows account.
+ rdpGatewayKeys(ids:string[],forLogin=false){return this.serial(async()=>{
+  const data=await this.read(), hardware=this.hardwareEntries()
+  return ids.map(id=>{
+   const device=hardware.find(e=>'fido:'+e.id===id)
+   if(device?.publicKey)return {publicKey:device.publicKey,hardware:forLogin?device:undefined}
+   const entry=data.entries.find(e=>e.id===id&&e.kind==='key')
+   if(!entry?.privateKey||!entry.publicKey)throw new Error('所选登录密钥已不存在')
+   return {publicKey:entry.publicKey,privateKey:forLogin?entry.privateKey:undefined,passphrase:forLogin?entry.passphrase:undefined}
+  })
+ })}
  accountPublicKeys(username:string, ids:string[]) {return this.serial(async()=>{
   const data=await this.read()
   const hardware=ids.some(isFidoReference) ? this.hardwareEntries() : []

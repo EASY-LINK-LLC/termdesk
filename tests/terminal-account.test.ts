@@ -9,12 +9,22 @@ import shellUid from '../src/main/terminal-shell-uid.sh?raw'
 import { describe, expect, it, vi } from 'vitest'
 import { installKeyCommand } from '../src/main/linuxAccount'
 import * as accountCommands from '../src/main/linuxAccount'
-import { existingAccountScript, loginAccountAdminEnabled, terminalIsRoot } from '../src/main/terminalAccount'
+import { existingAccountScript, loginAccountAdminEnabled, terminalIsRoot, withVerifiedTerminalScript } from '../src/main/terminalAccount'
 
 const keys = ['sk-ssh-ed25519@openssh.com AQID', 'sk-ssh-ed25519@openssh.com BAUG']
 const namespace = 'termdesk-sudo-' + 'a'.repeat(64)
 
 describe('existing account in the foreground terminal', () => {
+  it('passes the complete checksum wrapper as one shell argument', async () => {
+    const exec = vi.spyOn(accountCommands,'execute').mockResolvedValue({code:0,output:'/tmp/termdesk-account.abcdefghijkl'})
+    try {
+      await withVerifiedTerminalScript({} as Client,'devops','true',new AbortController().signal,async command=>{
+        const parsed = spawnSync('sh',['-c', `set -- ${command}; printf '%s\\0' "$@"`],{encoding:'utf8'})
+        expect(parsed.status).toBe(0)
+        expect(parsed.stdout.split('\0')).toEqual(['/bin/sh','-c',expect.stringContaining('sha256sum -c --status || exit 31; /bin/sh "$work"'),'sh','devops',''])
+      })
+    } finally { exec.mockRestore() }
+  })
   it.each(['0','1001','busy','nested-ssh','unverified'])('reads %s through a separate exec channel', async value => {
     const client = Object.assign(new EventEmitter(), {
       exec(cmd:string, open:(e:null, stream:ClientChannel)=>void) {

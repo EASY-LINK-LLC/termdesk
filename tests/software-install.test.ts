@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
 import type { ClientChannel } from 'ssh2'
 import { describe, expect, it } from 'vitest'
-import { waitForInstall, reviewedInstall, removeCommand, softwareProduct } from '../src/main/softwareInstall'
+import { waitForInstall, reviewedInstall, removeCommand, softwareProduct, databaseActionScript } from '../src/main/softwareInstall'
 import type { SoftwareChoice, SoftwareCatalog, SoftwareInventory } from '../src/shared/software'
 
 const choice:SoftwareChoice={name:'docker-ce',version:'3:29.0-1',action:'install',preferred:true,
@@ -11,6 +11,15 @@ const catalog:SoftwareCatalog={manager:'dnf',installed:{},choices:[choice],reaso
 const request={product:'docker' as const,manager:catalog.manager,choice}
 
 describe('host software installation',()=>{
+  it('allows a reviewed systemd install from the services page and rejects upgrades and removal',()=>{
+    const systemd={name:'systemd',version:'255.1',packages:{systemd:'255.1'},action:'install' as const,preferred:true}
+    const current:SoftwareCatalog={manager:'apt',installed:{},choices:[systemd],reason:''}
+    const selection={product:'systemd' as const,manager:current.manager,choice:systemd}
+    expect(reviewedInstall(selection,current).packages).toEqual(systemd.packages)
+    const upgrade={...systemd,action:'upgrade' as const}
+    expect(()=>reviewedInstall({...selection,choice:upgrade},{...current,choices:[upgrade]})).toThrow('已安装')
+    expect(()=>removeCommand({product:'systemd',packages:systemd.packages} as never,{} as SoftwareInventory)).toThrow('仅支持安装')
+  })
   it('submits one pinned transaction for Docker and checks the Compose CLI afterwards',()=>{
     expect(reviewedInstall(request,catalog)).toEqual({product:'docker',manager:'dnf',packages:choice.packages,downgrade:false})
   })
@@ -52,4 +61,13 @@ it.each([0,42])('waits for the actual package transaction exit code %s',async co
   if(code)await expect(done).rejects.toThrow('安装失败')
   else await expect(done).resolves.toBeUndefined()
   expect(channel.listenerCount('data')).toBe(0)
+})
+
+
+it.each(['mysql','postgresql','redis'] as const)('restricts %s to a reviewed Docker operation',product=>{
+  expect(()=>softwareProduct({product})).toThrow('仅支持 Docker')
+  expect(()=>databaseActionScript({product,action:'deploy',port:0,tag:'17'})).toThrow('端口')
+  expect(()=>databaseActionScript({product,action:'deploy',port:1234,tag:'other/image'})).toThrow('镜像版本')
+  expect(()=>databaseActionScript({product,action:'remove',containerId:'other'})).toThrow('选择')
+  expect(databaseActionScript({product,action:'remove',containerId:'f'.repeat(64)})).toContain('manage_database(*')
 })

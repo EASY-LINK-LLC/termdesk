@@ -2,8 +2,9 @@ import { accountLoginKeys, isFidoReference } from '../shared/vault'
 import { atFirewallShellPrompt, readTerminalFirewall, runTerminalCommand, type FirewallTerminalCapture } from './terminalFirewall'
 import { applyInRootTerminal, confirmFirewallConnection } from './firewallActivation'
 import { managedTerminalScript, directoryScanScript, parseOperationResult, runOperation } from './operations'
-import { reviewedInstall, submitOfficialInstall, waitForInstall, removeCommand, softwareProduct } from './softwareInstall'
+import { reviewedInstall, databaseActionScript, submitSoftwareScript, officialInstallScript, runRootInstall, waitForInstall, removeCommand, softwareProduct } from './softwareInstall'
 import type { SoftwareRemoval, SoftwareSelection } from '../shared/software'
+import type { DatabaseAction } from '../shared/dockerDatabase'
 import type { OpsKind, OpsResponse } from '../shared/operations'
 import { sudoNamespace, SudoAgent } from './sudoAgent'
 import { SoftwareSudoAgent, type ElevationKeys } from './softwareSudoAgent'
@@ -264,17 +265,23 @@ export class SshSessions {
       if(!user)throw new Error('请选择当前登录的本地普通账户')
       controller.signal.throwIfAborted()
       const script=existingAccountScript(username,String(user.uid),keys,admin,sudoNamespace(session.hostKey,username))
-      const code=await runTerminalAccountScript(client,channel,username,script,controller.signal,()=>this.emit({id,type:'account-command-ready'}),()=>this.checkTerminalRevision(session,revision))
+      const {code,output}=await withVerifiedTerminalScript(client,username,script,controller.signal,async command=>{
+        if (!await terminalIsRoot(client)) throw new Error('请回到当前主机的 root 提示符后重试')
+        this.checkTerminalRevision(session,revision)
+        if (session.editingInput || !atFirewallShellPrompt(session.promptLine ?? ''))
+          throw new Error('请先完成或取消当前终端输入，再应用账户配置')
+        return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,'account')
+      })
       if (code===20) throw new Error('当前终端已退出 root，请重新提权并刷新')
       if (code===35) throw new Error('DSA 密钥不支持此账户的提权策略')
-      if (code!==0) throw new Error('配置未完成，请检查终端输出后重试')
-    } finally {session.terminalAccount=undefined}
+      if (code!==0) throw new Error('账户配置未完成：'+(output.slice(-300) || '退出码 '+code))
+    } finally {session.firewallCapture=undefined;session.terminalAccount=undefined}
   }
   async operation(id:string,kind:OpsKind,input:unknown) {
     const session=this.get(id)
     if(session.mode!=='terminal'||session.state!=='connected'||!session.client)throw new Error('请先连接 SSH 终端')
     const tasks=session.operations??=new Map()
-    const taskKey = kind === 'setZoneTarget' ? 'apply' : kind === 'softwareRemove' ? 'softwareInstall' : kind
+    const taskKey = kind === 'setZoneTarget' ? 'apply' : (kind === 'softwareRemove' || kind === 'dockerDatabase' || kind === 'serviceAction') ? 'softwareInstall' : kind
     if(kind==='unitConfig'||kind==='softwareVersions'||kind==='softwareInventory')tasks.get(taskKey)?.abort()
     else if(tasks.has(taskKey))throw new Error('该工具正在执行，请稍后重试')
     const controller=new AbortController()
@@ -282,15 +289,27 @@ export class SshSessions {
     try {
       const uid = await this.checkOperationTarget(session)
       controller.signal.throwIfAborted()
-      if (kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
+      if (kind === 'softwareInventory') {
+        const inventory=await runOperation(session.client,kind,undefined,controller.signal)
+        if(!inventory.databases?.permissionDenied || uid!=='0' || session.host.username==='root')
+          return {...inventory,terminalRoot:uid==='busy'?null:uid==='0'}
+      }
+      const serviceDetails=kind==='containers'||kind==='logs'||kind==='supervisorServices'
+      if(serviceDetails){
+        try{return await runOperation(session.client,kind,input,controller.signal)}
+        catch(error){
+          if(uid!=='0'||session.host.username==='root'||!(error instanceof Error)||!/permission denied|permissionerror|access denied/i.test(error.message))throw error
+        }
+      }
+      if (serviceDetails || kind === 'serviceAction' || kind === 'softwareInventory' || kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
         const payload = {...(input as object), login:session.host.username}
         if (kind === 'tuning') {
           const info = await runOperation(session.client,kind,payload,controller.signal)
           return {...info,root:uid==='0'}
         }
-        if ((kind === 'nginxAction' || kind === 'applyTuning') && uid !== '0') throw new Error(terminalRootRequired)
+        if ((kind === 'serviceAction' || kind === 'nginxAction' || kind === 'applyTuning') && uid !== '0') throw new Error(terminalRootRequired)
         const elevated = session.host.username !== 'root' && uid === '0'
-          && (kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
+          && (serviceDetails || kind === 'serviceAction' || kind === 'softwareInventory' || kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
         if (!elevated) return await runOperation(session.client,kind,payload,controller.signal)
         const channel = session.channel, revision = session.inputRevision
         if (!channel || session.terminalAccount) throw new Error('当前终端正忙，请稍后重试')
@@ -306,42 +325,55 @@ export class SshSessions {
           const script = managedTerminalScript(kind,payload)
           const result = await withVerifiedTerminalScript(session.client,session.host.username,script,controller.signal,command=>{
             ensureIdle()
-            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,kind.startsWith('nginx')?'nginx':'tuning')
+            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,serviceDetails||kind==='serviceAction'||kind==='softwareInventory'?'software':kind.startsWith('nginx')?'nginx':'tuning')
           })
           if (result.code) throw new Error('远端操作未完成，请刷新后检查实际状态')
+          if(kind==='softwareInventory')return {...parseOperationResult<OpsResponse['softwareInventory']>(result.output),terminalRoot:true}
           return parseOperationResult<OpsResponse[typeof kind]>(result.output)
         } finally { session.firewallCapture=undefined; session.terminalAccount=undefined }
       }
-      if (kind === 'softwareInventory') {
-        const inventory = await runOperation(session.client,kind,undefined,controller.signal)
-        return {...inventory,terminalRoot:uid==='busy' ? null : uid==='0'}
-      }
-      if (kind === 'softwareInstall' || kind === 'softwareRemove') {
+      if (kind === 'softwareInstall' || kind === 'softwareRemove' || kind === 'dockerDatabase') {
         const requireRoot=(foreground:string)=>{
           if(foreground==='busy')throw new Error('当前终端正在运行其他程序，请回到空闲 Shell 再管理软件')
           if(foreground!=='0')throw new Error(terminalRootRequired)
         }
         requireRoot(uid)
-        const product=softwareProduct(input), client=session.client, revision=session.inputRevision
+        const client=session.client, revision=session.inputRevision
+        const directInstall=kind==='softwareInstall' && session.host.username==='root'
         const ensureIdle=()=>{
           controller.signal.throwIfAborted()
           if(session.state!=='connected'||!session.channel||session.terminalAccount||session.editingInput
             ||session.inputRevision!==revision||!atFirewallShellPrompt(session.promptLine??''))
             throw new Error('请先回到当前终端的空白 Shell 提示符，再提交软件操作')
         }
-        ensureIdle()
-        const catalog=kind==='softwareInstall' ? await runOperation(client,'softwareVersions',{product},controller.signal) : undefined
-        const removal=kind==='softwareRemove' ? removeCommand(input as SoftwareRemoval,await runOperation(client,'softwareInventory',undefined,controller.signal)) : undefined
+        if(!directInstall)ensureIdle()
         const submit=async(command:string)=>{
           ensureIdle()
           requireRoot(await foregroundShellUid(client))
           ensureIdle()
-          if(kind==='softwareInstall')
+          if(kind!=='softwareRemove')
             await waitForInstall(session.channel!,command,value=>this.write(id,value+'\r'),controller.signal)
           else this.write(id,command+'\r')
         }
-        if(catalog)await submitOfficialInstall(client,reviewedInstall(input as SoftwareSelection,catalog),submit)
-        else if(removal)await submit(removal)
+        if(kind==='dockerDatabase'){
+          await submitSoftwareScript(client,databaseActionScript(input as DatabaseAction),submit)
+          return {completed:true}
+        }
+        const product=softwareProduct(input)
+        if(kind==='softwareInstall'){
+          const catalog=await runOperation(client,'softwareVersions',{product},controller.signal)
+          const script=officialInstallScript(reviewedInstall(input as SoftwareSelection,catalog))
+          if(directInstall){
+            controller.signal.throwIfAborted()
+            requireRoot(await this.checkOperationTarget(session))
+            this.checkTerminalRevision(session,revision)
+            if(session.terminalAccount)throw new Error('当前终端正忙，请稍后重试')
+            await runRootInstall(client,script,controller.signal,text=>this.emit({id,type:'software-install-output',text}))
+          }else await submitSoftwareScript(client,script,submit)
+        }else{
+          const inventory=await runOperation(client,'softwareInventory',undefined,controller.signal)
+          await submit(removeCommand(input as SoftwareRemoval,inventory))
+        }
         return kind==='softwareInstall'?{installed:true}:{submitted:true}
       }
       if (kind === 'apply') {

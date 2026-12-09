@@ -207,7 +207,7 @@ def exercise(directory):
         fixture.wait(lambda event: event.get('type') == 'clipboard-text' and event.get('text') == '远端剪贴板🙂', source='helper', after=start)
 
         local = directory / '本地文件.bin'
-        data = bytes((n * 19 + 7) % 253 for n in range(210123))
+        data = bytes((n * 19 + 7) % 253 for n in range(6 * 1024 * 1024 + 123))
         local.write_bytes(data)
         start = len(fixture.events)
         fixture.send_helper(dict(type='clipboard-set', generation=2, files=[dict(path=str(local.resolve()), name=local.name)]))
@@ -218,7 +218,7 @@ def exercise(directory):
         received = fixture.wait(lambda event: event.get('type') == 'local-file-received', after=start)
         assert received['size'] == len(data) and received['sha256'] == hashlib.sha256(data).hexdigest()
         chunks = [event['count'] for origin, event in fixture.events[start:] if origin == 'peer' and event.get('type') == 'local-file-chunk']
-        assert len(chunks) >= 4 and max(chunks) <= 65536
+        assert len(chunks) == 7 and max(chunks) == 1024 * 1024 and chunks[-1] == 123
 
         start = len(fixture.events)
         fixture.send_peer(dict(type='offer-file'))
@@ -288,7 +288,7 @@ def exercise(directory):
         fixture.send_helper(dict(type='clipboard-files-request', requestId='locked-download', generation=locked_offer['generation'], directory=str(locked_destination.resolve())))
         fixture.wait(lambda event: event.get('type') == 'clipboard-error' and event.get('requestId') == 'locked-download', source='helper', after=start)
         assert not list(locked_destination.iterdir()), 'locked session created download files'
-        print('PASS server-applied display sizes, real loopback NLA/Unicode, bidirectional CLIPRDR text/files (64KiB max), no-overwrite, stale generation, Finder copy-intent, disabled privacy and lock rejection')
+        print('PASS server-applied display sizes, real loopback NLA/Unicode, bidirectional CLIPRDR text/files (1MiB reads from client, 64KiB reads from server), no-overwrite, stale generation, Finder copy-intent, disabled privacy and lock rejection')
     except BaseException:
         fixture.diagnose()
         raise

@@ -10,6 +10,53 @@ spec.loader.exec_module(ops)
 
 
 class Services(unittest.TestCase):
+    def test_stop_docker_includes_its_active_activation_socket(self):
+        with patch.object(ops.os, "geteuid", return_value=0), patch.object(ops.os.path, "isdir", return_value=True), \
+             patch.object(ops, "run", side_effect=["LoadState=loaded\nActiveState=active", "active\n", ""]) as run:
+            self.assertTrue(ops.handle("serviceAction", {"product":"docker","action":"stop"}))
+            self.assertEqual(run.call_args.args[0], ["systemctl", "stop", "docker.service", "docker.socket"])
+
+    def test_supervisord_rpm_unit_and_stale_request(self):
+        replies = ["LoadState=not-found\n", "LoadState=loaded\nActiveState=inactive\n"]
+        with patch.object(ops.os, "geteuid", return_value=0), patch.object(ops.os.path, "isdir", return_value=True), \
+             patch.object(ops, "run", side_effect=replies * 2 + [""]) as run:
+            with self.assertRaisesRegex(ValueError, "状态已变化"):
+                ops.handle("serviceAction", {"product":"supervisor","action":"restart"})
+            self.assertTrue(ops.handle("serviceAction", {"product":"supervisor","action":"start"}))
+            self.assertEqual(run.call_args.args[0], ["systemctl", "start", "supervisord.service"])
+
+    def test_container_host_uses_packaged_supervisor_init_script(self):
+        with patch.object(ops.os.path, "isdir", return_value=False), patch.object(ops.os, "access", return_value=True), \
+             patch.object(ops.os, "geteuid", return_value=0), patch.object(ops, "run", side_effect=[
+                 ops.CommandError(3,"stopped"), "", "", ""
+             ]) as run:
+            self.assertEqual(ops.handle("serviceOverview", {"product":"supervisor"}), {
+                "state":"stopped","manager":"/etc/init.d/supervisor"})
+            self.assertTrue(ops.handle("serviceAction", {"product":"supervisor","action":"restart"}))
+            self.assertEqual(run.call_args.args[0], ["/etc/init.d/supervisor", "restart"])
+
+    def test_rejects_unprivileged_or_arbitrary_service_commands(self):
+        with patch.object(ops.os, "geteuid", return_value=1000), patch.object(ops, "run") as run:
+            with self.assertRaisesRegex(ValueError, "root"):
+                ops.handle("serviceAction", {"product":"docker","action":"stop"})
+            with self.assertRaisesRegex(ValueError, "未知"):
+                ops.handle("serviceAction", {"product":"docker","action":"disable"})
+            with self.assertRaisesRegex(ValueError, "未知"):
+                ops.handle("serviceOverview", {"product":"ssh"})
+            run.assert_not_called()
+
+    def test_services_distinguishes_missing_tool_inactive_manager_and_empty_list(self):
+        with patch.object(ops.shutil, "which", return_value=None) as which, \
+             patch.object(ops.os.path, "isdir", return_value=False) as active, \
+             patch.object(ops, "run", return_value="") as run:
+            self.assertEqual(ops.handle("services", {}), {"status": "missing", "rows": []})
+            which.return_value = "/usr/bin/systemctl"
+            self.assertEqual(ops.handle("services", {}), {"status": "inactive", "rows": []})
+            run.assert_not_called()
+            active.return_value = True
+            self.assertEqual(ops.handle("services", {}), {"status": "ready", "rows": []})
+            run.assert_called_once()
+
     def test_systemd_configuration_paths(self):
         output = "DropInPaths=/etc/demo.d/10-a.conf /etc/demo.d/20-b c.conf\nFragmentPath=/usr/lib/demo.service\n"
         with patch.object(ops, "run", return_value=output) as run:

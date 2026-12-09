@@ -13,3 +13,5 @@ body:has(#rdp-prototype.is-win32.has-native-desktop) .operation-tip:last-child{d
 body:has(#rdp-prototype.is-win32.has-native-desktop) .tip-message{max-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 body:has(#rdp-prototype.is-win32.has-native-desktop) .tip-icon{margin-top:0}
 body:has(#rdp-prototype.is-win32.has-native-desktop) .tips-stack .tip-dismiss{width:24px;height:24px;min-height:24px;margin:-2px -4px -2px 0}
+
+.desktop:has(.rdp-prototype.is-rdp-fullscreen) > .unified-titlebar{display:none}

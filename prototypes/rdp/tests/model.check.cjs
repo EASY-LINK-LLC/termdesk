@@ -50,6 +50,24 @@ function fixture(options = {}) {
 }
 const settled = () => new Promise(resolve => setImmediate(resolve))
 
+test('opens the toolbar on connection and preserves a manual collapse per tab', async () => {
+  const { model, connect, emit } = fixture()
+  await connect()
+  const first = model.state.tabs[0]
+  assert.equal(first.toolbarVisible, false)
+  emit({ id: first.id, type: 'state', state: 'connected' })
+  assert.equal(first.toolbarVisible, true)
+  model.toggleToolbar()
+  emit({ id: first.id, type: 'state', state: 'connected' })
+  await connect()
+  const second = model.state.tabs[1]
+  emit({ id: second.id, type: 'state', state: 'connected' })
+  model.selectTab(first.key)
+  assert.equal(first.toolbarVisible, false)
+  assert.equal(second.toolbarVisible, true)
+  model.dispose()
+})
+
 test('cancel keeps the initial connection form visible when no tab exists', () => {
   const { model, calls } = fixture()
   model.closeForm()

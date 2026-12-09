@@ -8,11 +8,9 @@ import sys
 
 os.environ.update(LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin")
 PRODUCTS = {
+    "systemd": (["systemd"], ["systemd"]),
     "docker": (["docker-ce", "docker.io"], ["docker-ce", "moby-engine"]),
     "nginx": (["nginx"], ["nginx"]),
-    "mysql": (["mysql-server", "mysql-community-server"], ["mysql-community-server", "mysql-server"]),
-    "postgresql": ([], ["postgresql-server"]),
-    "redis": (["redis-server"], ["redis"]),
     "supervisor": (["supervisor"], ["supervisor"]),
 }
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9:.+~_^-]{0,199}")
@@ -31,6 +29,40 @@ def query(args, accepted=(0,)):
     return result.stdout
 
 
+def database_inventory():
+    containers = {product: [] for product in ("mysql", "postgresql", "redis")}
+    result = dict(containers=containers, error="")
+    if not shutil.which("docker"):
+        result["error"] = "请先在常用软件中安装 Docker 和 Compose 插件"
+        return result
+    template = '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Label "com.termdesk.database"}}'
+    try:
+        # A read-only inventory must not wake a socket-activated Docker daemon.
+        if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+            socket = query(["systemctl", "show", "-p", "ActiveState", "--value", "docker.socket"], accepted=(0, 4))
+            if socket.strip() == "active":
+                engine = query(["systemctl", "show", "-p", "ActiveState", "--value", "docker.service"], accepted=(0, 4))
+                if engine.strip() != "active":
+                    result["error"] = "请先启动 Docker 服务"
+                    return result
+        rows = query(["docker", "--host", "unix:///var/run/docker.sock", "ps", "-a", "--no-trunc", "--format", template])
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        result["permissionDenied"] = "permission denied" in str(exc).lower()
+        result["error"] = "无法读取 Docker 容器，请检查 Docker 服务和当前账户权限"
+        return result
+    for row in rows.splitlines():
+        fields = row.split("|")
+        if len(fields) != 5:
+            continue
+        cid, name, image, state, label = fields
+        repo = re.fullmatch(r"(?:(?:docker\.io/)?library/|docker\.io/)?(mysql|postgres|redis)(?::[\w.-]+)?(?:@sha256:[a-f0-9]{64})?", image)
+        managed = label in containers and name == "termdesk-" + label
+        product = label if managed else ({"mysql":"mysql", "postgres":"postgresql", "redis":"redis"}[repo[1]] if repo else None)
+        if product:
+            containers[product].append(dict(id=cid, name=name, image=image, state=state, managed=managed))
+    return result
+
+
 def inventory(patterns):
     if shutil.which("dpkg-query") and shutil.which("apt-get"):
         manager = "apt"
@@ -41,9 +73,9 @@ def inventory(patterns):
         arch = query(["rpm", "--eval", "%{_arch}"]).strip()
         rows = query(["rpm", "-qa", "--qf", r"%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}|%{ARCH}|installed\n"])
     else:
-        raise ValueError("当前主机需要 APT 或 DNF 才能管理软件包")
-    products = {product: {} for product in PRODUCTS}
-    matchers = {product: re.compile(patterns[product]) for product in PRODUCTS}
+        return dict(manager="none", products={product: {} for product in patterns}, databases=database_inventory())
+    products = {product: {} for product in patterns}
+    matchers = {product: re.compile(patterns[product]) for product in patterns}
     for line in rows.splitlines():
         parts = line.split("|")
         if len(parts) != 4:
@@ -55,7 +87,7 @@ def inventory(patterns):
             if matcher.fullmatch(name):
                 products[product][name] = version[2:] if manager == "dnf" and version.startswith("0:") else version
                 break
-    return dict(manager=manager, products=products)
+    return dict(manager=manager, products=products, databases=database_inventory())
 
 
 def package_info():
@@ -102,8 +134,6 @@ def rank_versions(item, available):
 
 def rpm_packages(names):
     arch = query(["rpm", "--eval", "%{_arch}"]).strip()
-    # repoquery patterns are restricted here to the catalog (including PGDG server packages).
-    pattern = r"postgresql[0-9]+-server"
     info = {n: package_info() for n in names if "*" not in n}
     available = {}
     for installed, args in (
@@ -115,7 +145,7 @@ def rpm_packages(names):
             if len(fields) != 3 or fields[2] not in (arch, "noarch"):
                 continue
             name, version = fields[:2]
-            if name not in info and not ("postgresql*-server" in names and re.fullmatch(pattern, name)):
+            if name not in info:
                 continue
             version = re.sub(r"^(?:\(none\)|0):", "", version)
             if not VERSION.fullmatch(version):
@@ -154,21 +184,11 @@ def catalog(product):
     if not apt and not (shutil.which("dnf") and shutil.which("rpm")):
         raise ValueError("当前系统需要 APT 或 DNF 才能查询并安装软件")
     names = list(PRODUCTS[product][0 if apt else 1])
-    if product == "postgresql":
-        if apt:
-            majors = [n for n in query(["apt-cache", "pkgnames", "postgresql-"]).splitlines()
-                      if re.fullmatch(r"postgresql-\d+", n)]
-            deps = query(["apt-cache", "depends", "postgresql"], accepted=(0, 100))
-            default = re.search(r"Depends:\s*(postgresql-\d+)\b", deps)
-            names = sorted(set(majors), key=lambda n: (not default or n != default[1], -int(n.split("-")[1])))
-        else:
-            names.append("postgresql*-server")
     extras = COMPOSE + ["docker-ce-cli"] if product == "docker" else []
     info = (apt_packages if apt else rpm_packages)(names + extras) if names or extras else {}
     primary = [n for n in info if n not in extras]
     primary.sort(key=lambda n: not bool(info[n]["installed"]))
-    # Keep the installed Docker or MySQL distribution when multiple vendors coexist in the index.
-    if product in ("docker", "mysql"):
+    if product == "docker":
         primary = [next((n for n in primary if info[n]["installed"] or info[n]["versions"]), primary[0])]
     choices = []
     installed = {n: p["installed"] for n, p in info.items() if p["installed"]}

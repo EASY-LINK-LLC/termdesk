@@ -19,7 +19,7 @@ function handlers(names, context) {
 test('a late release event cannot focus a hidden RDP toolbar', () => {
   let released = 0, focused = 0
   const context = handlers(['releaseToTools'], {
-    props:{visible:false}, disposed:false, state:{value:{activeKey:'rdp'}},
+    props:{visible:false}, disposed:false, fullscreen:{value:false}, state:{value:{activeKey:'rdp'}},
     leaveViewport:()=>released++, toolsButton:{value:{$el:{focus:()=>focused++}}},
   })
   context.releaseToTools({key:'rdp'})
@@ -59,4 +59,20 @@ test('hiding sends native bounds without waiting for RAF; showing waits for DOM 
   calls.length = 0
   context.surfaceVisibility(true)
   assert.deepEqual(calls,['session','after-layout'])
+})
+
+test('password change opens Windows security only for the original visible desktop after layout', async () => {
+  const calls=[]
+  const context=handlers(['windowsSecurity'],{
+    syncBounds:async()=>calls.push('layout'),active:{value:{id:'original'}},props:{covered:false,visible:true},
+    canCommand:{value:true},command:async action=>calls.push(action),
+  })
+  await context.windowsSecurity('original')
+  assert.deepEqual(calls.splice(0),['layout','ctrl-alt-del'])
+  context.props.covered=true
+  await context.windowsSecurity('original')
+  context.props.covered=false
+  context.syncBounds=async()=>{calls.push('layout');context.active.value.id='other'}
+  await context.windowsSecurity('original')
+  assert.deepEqual(calls,['layout','layout'])
 })

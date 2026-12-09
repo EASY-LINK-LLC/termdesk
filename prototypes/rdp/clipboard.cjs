@@ -31,7 +31,7 @@ function createClipboardController(options) {
     if (!session || typeof session.id !== 'string' || !session.id) throw failure('clipboard-invalid-session')
     let entry = records.get(session.id)
     if (!entry) {
-      entry = { session, retired: false, paused: false, revision: 0, enabled: false, generation: 0, localGeneration: 0, remote: null, ready: null, materializing: null, pending: new Map(), cancellations: new Map(), localStamp: null, publishQueue: Promise.resolve(), sessionDirectory: null, intentTimer: null, copyIntent: null, copyJob: null }
+      entry = { session, retired: false, paused: false, revision: 0, enabled: false, generation: 0, localGeneration: 0, remote: null, ready: null, materializing: null, pending: new Map(), cancellations: new Map(), localStamp: null, explicitFileIdentity: null, publishQueue: Promise.resolve(), sessionDirectory: null, intentTimer: null, copyIntent: null, copyJob: null }
       records.set(session.id, entry)
     }
     if (entry.session !== session || entry.retired || disposed) throw failure('clipboard-cancelled')
@@ -204,7 +204,7 @@ function createClipboardController(options) {
       current(entry, revision)
       requireAllowed(entry)
       await action()
-      if (!entry.retired) entry.localStamp = fingerprint
+      if (!entry.retired) { entry.localStamp = fingerprint; entry.explicitFileIdentity = null }
     })
     localWrites = task.catch(() => {})
     return task
@@ -216,6 +216,7 @@ function createClipboardController(options) {
       current(entry, intent.revision)
       await action()
       entry.localStamp = fingerprint
+      entry.explicitFileIdentity = null
     })
     localWrites = task.catch(() => {})
     return task
@@ -267,11 +268,31 @@ function createClipboardController(options) {
       await windowsSync(entry, 'to-remote')
       return { kind: 'clipboard' }
     }
-    const snapshot = paths === undefined ? await localSnapshot() : { kind: 'files', paths, stamp: stamp(['files', paths]) }
-    const offer = snapshot.kind === 'files' ? { ...snapshot, files: await validateFiles(snapshot.paths) } : snapshot
-    entry.localStamp = snapshot.stamp
-    current(entry, revision)
-    const task = entry.publishQueue.catch(() => {}).then(() => publish(entry, offer, revision))
+    return publishLocal(entry, revision, paths)
+  }
+  function publishLocal(entry, revision, paths, automatic = false) {
+    const owner = activation
+    const skipPoll = () => automatic && (owner !== activation || !permitted(entry) || entry.copyIntent || entry.copyJob)
+    const task = entry.publishQueue.catch(() => {}).then(async () => {
+      current(entry, revision)
+      if (skipPoll()) return
+      requireAllowed(entry)
+      // An explicit file offer (drop or generated script) need not be on the OS
+      // clipboard. Only a later local copy should replace it during polling.
+      const identity = paths !== undefined || automatic && entry.explicitFileIdentity !== null ? await localIdentity() : null
+      if (automatic && identity !== null && identity === entry.explicitFileIdentity) return
+      const snapshot = paths === undefined ? await localSnapshot() : { kind: 'files', paths, stamp: stamp(['files', paths]) }
+      if (automatic && entry.explicitFileIdentity === null && snapshot.stamp === entry.localStamp) return
+      const offer = snapshot.kind === 'files' ? { ...snapshot, files: await validateFiles(snapshot.paths) } : snapshot
+      current(entry, revision)
+      if (skipPoll()) return
+      requireAllowed(entry)
+      const result = await publish(entry, offer, revision)
+      current(entry, revision)
+      entry.localStamp = snapshot.stamp
+      entry.explicitFileIdentity = paths === undefined ? null : identity
+      return result
+    })
     entry.publishQueue = task.catch(() => {})
     return task
   }
@@ -444,15 +465,13 @@ function createClipboardController(options) {
   }
   async function poll() {
     if (disposed || polling || !selected || platform === 'win32') return
-    const entry = selected, revision = activation
+    const entry = selected, revision = entry.revision
     try {
       enabled(entry, permitted(entry))
       if (!permitted(entry)) return
       if (entry.copyIntent || entry.copyJob) return
       polling = true
-      const snapshot = await localSnapshot()
-      if (revision !== activation || !permitted(entry) || snapshot.stamp === entry.localStamp) return
-      await toRemote(entry.session, snapshot.kind === 'files' ? snapshot.paths : undefined)
+      await publishLocal(entry, revision, undefined, true)
     } catch (error) { if (permitted(entry)) report(entry, error.code) }
     finally { polling = false }
   }
@@ -483,6 +502,7 @@ function createClipboardController(options) {
     entry.paused = true; entry.revision++
     clearCopyIntent(entry)
     entry.localStamp = null
+    entry.explicitFileIdentity = null
     enabled(entry, false)
     clearTimeout(entry.intentTimer); entry.intentTimer = null
     for (const key of entry.pending.keys()) complete(entry, key, failure('clipboard-cancelled'))

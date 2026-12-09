@@ -3,19 +3,21 @@ import { notify } from '../../tips'
 import { computed, reactive, ref } from 'vue'
 import { configFields, generateSoftwareConfig } from '../../../../shared/softwareConfig'
 import { softwareNames, type SoftwareId } from '../../../../shared/software'
-import { assetLifetimes, nginxModes, nginxSiteDefaults, previewNginxSite, type NginxSiteForm } from '../../../../shared/nginxSiteConfig'
+import { assetLifetimes, nginxModes, nginxSiteDefaults, previewNginxSite } from '../../../../shared/nginxSiteConfig'
 import Select from '../ui/Select.vue'
 import Dialog from '../ui/Dialog.vue'
 import Button from '../ui/Button.vue'
 import Input from '../ui/Input.vue'
 
-const props=defineProps<{product:SoftwareId}>()
+const props=defineProps<{product:SoftwareId; file?:{filename:string;text:string}}>()
 const emit=defineEmits<{close:[]}>()
 const value=ref<string>(configFields[props.product].value), executable=ref('')
 const nginx = reactive({...nginxSiteDefaults})
+const textDraft = reactive({...nginxSiteDefaults})
 const nginxPreview = computed(() => previewNginxSite(nginx))
 type TextField = keyof typeof fields
 const touched = reactive(new Set<TextField>())
+const focusedField = ref<TextField>()
 const fields = {
   domain: {label: '站点域名', placeholder: 'www.example.com'},
   httpPort: {label: 'HTTP 端口', placeholder: '80'},
@@ -33,7 +35,13 @@ const visibleFields = computed(() => {
   return keys
 })
 function fieldError(key: TextField) {
+  if (focusedField.value === key) return undefined
   return nginx[key] || touched.has(key) ? nginxPreview.value.errors[key] : undefined
+}
+function commitField(key: TextField) {
+  nginx[key] = textDraft[key]
+  touched.add(key)
+  focusedField.value = undefined
 }
 function setLifetime(value: string) {
   const option = assetLifetimes.find(item => item.value === value)
@@ -44,7 +52,11 @@ function setMode(value: string) {
   if (match) nginx.mode = match.value
 }
 const preview=computed(()=>{
-  if(props.product==='nginx')return {file:nginxPreview.value.file}
+  if(props.file)return {file:props.file}
+  if(props.product==='nginx'){
+    const editing = visibleFields.value.some(key => textDraft[key] !== nginx[key])
+    return {file:editing ? undefined : nginxPreview.value.file}
+  }
   try{return {file:generateSoftwareConfig(props.product,value.value.trim(),executable.value.trim())}}
   catch(error){return {error:error instanceof Error?error.message:'参数无效'}}
 })
@@ -70,8 +82,8 @@ function save(){
         <label>站点类型<Select :model-value="nginx.siteType" :options="[{value:'static',label:'静态网站'},{value:'proxy',label:'反向代理'}]" label="站点类型" @update:model-value="type => { if(type==='static' || type==='proxy') nginx.siteType=type }"/></label>
         <label v-for="key in visibleFields" :key="key" :class="{full:key!=='httpPort' && key!=='httpsPort'}">
           {{fields[key].label}}
-          <Input v-model="nginx[key]" :label="fields[key].label" :placeholder="fields[key].placeholder"
-            :aria-invalid="!!fieldError(key)" :spellcheck="false" @blur="touched.add(key)"/>
+          <Input v-model="textDraft[key]" :label="fields[key].label" :placeholder="fields[key].placeholder"
+            :aria-invalid="!!fieldError(key)" :spellcheck="false" @focus="focusedField=key" @blur="commitField(key)"/>
           <small v-if="fieldError(key)" class="op-error">{{fieldError(key)}}</small>
         </label>
         <details class="full tuning">
@@ -91,7 +103,7 @@ function save(){
           </div>
         </details>
       </div>
-      <label v-else>{{configFields[product].label}}<Input v-model="value" :label="configFields[product].label"/></label>
+      <label v-else-if="!file">{{configFields[product].label}}<Input v-model="value" :label="configFields[product].label"/></label>
       <label v-if="product==='supervisor'">可执行文件路径<Input v-model="executable" label="可执行文件路径" placeholder="/usr/local/bin/worker"/></label>
       <label v-if="preview.file">{{preview.file.filename}}<pre class="op-log config-text" tabindex="0">{{preview.file.text}}</pre></label>
       <p v-if="product==='nginx' && !preview.file" class="op-note">填写站点参数后可预览、复制或保存配置。</p>

@@ -1,3 +1,5 @@
+export class WorkspacePasswordError extends Error {}
+
 export const LOCK_MINUTES = [1, 5, 10, 30] as const
 export type LockMinutes = typeof LOCK_MINUTES[number]
 export const taskLabels={pair:'配对 YubiKey',password:'修改解锁方式',import:'导入数据库',export:'导出数据库'} as const

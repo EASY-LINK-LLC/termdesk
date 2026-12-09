@@ -9,6 +9,7 @@ release/
 native/*.node
 native/*.node.*.tmp
 .test
+/logs/
 
 # Local test runs, workspace data and developer configuration
 __pycache__/

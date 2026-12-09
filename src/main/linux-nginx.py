@@ -3,11 +3,9 @@ import fnmatch
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 os.environ.update(LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin")
@@ -119,60 +117,21 @@ def run(argv, check=True):
     return proc
 
 
-def master_commands():
-    masters = []
-    for entry in Path("/proc").glob("[0-9]*"):
-        try:
-            if (entry / "comm").read_text().strip() != "nginx":
-                continue
-            uids = re.search(r"^Uid:\s+(\d+)\s+(\d+)", (entry / "status").read_text(), re.M)
-            if not uids or uids.groups() != ("0", "0"):
-                continue
-            cmd = (entry / "cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
-            if cmd.startswith("nginx: master process "):
-                masters.append(cmd)
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            continue
-    return masters
-
-
 def service():
-    if Path("/run/systemd/system").is_dir() and shutil.which("systemctl"):
-        result = run(["systemctl", "show", "nginx.service", "-p", "LoadState", "-p", "ActiveState", "-p", "ExecStart"])
-        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-        if fields.get("LoadState") != "not-found":
-            state = fields.get("ActiveState")
-            return ("systemd", "running" if state == "active" else "stopped" if state in ("inactive", "failed") else "unknown",
-                    fields.get("ExecStart", "").partition("argv[]=")[2].partition(" ; ")[0])
-    if os.access("/etc/init.d/nginx", os.X_OK):
-        proc = run(["/etc/init.d/nginx", "status"], False)
-        if proc.returncode not in (0, 1, 2, 3):
-            raise ValueError((proc.stderr or proc.stdout or "无法读取 nginx 服务状态").strip())
-        return "sysv", "running" if proc.returncode == 0 else "stopped", ""
-    masters = master_commands()
-    if len(masters) > 1:
-        raise ValueError("检测到多个 Nginx 主进程，无法确定服务实例")
-    return "native", "running" if masters else "stopped", ""
+    if not shutil.which("systemctl") or not Path("/run/systemd/system").is_dir():
+        raise ValueError("当前主机未运行 systemd 或缺少 systemctl，无法管理 nginx.service")
+    result = run(["systemctl", "show", "nginx.service", "-p", "LoadState", "-p", "ActiveState", "-p", "ExecStart"])
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    load = fields.get("LoadState")
+    if load != "loaded":
+        raise ValueError("systemd 未加载 nginx.service（" + (load or "未知状态") + "）")
+    active = fields.get("ActiveState")
+    state = "running" if active == "active" else "stopped" if active in ("inactive", "failed") else "unknown"
+    return state, fields.get("ExecStart", "").partition("argv[]=")[2].partition(" ; ")[0]
 
 
-def config_args(start_command, manager=""):
-
-    # The service owns the binary. Forward only configuration/prefix paths.
-    # Never execute the service's command line or request-supplied arguments.
-    masters = [] if start_command else master_commands()
-    if len(masters) > 1:
-        raise ValueError("检测到多个 Nginx 主进程，无法确定配置")
-    command = start_command or next(iter(masters), "")
-    if manager == "sysv" and not command:
-        defaults = Path("/etc/default/nginx")
-        if defaults.exists():
-            for line in defaults.read_text().splitlines():
-                assignment = re.match(r"^\s*(?:export\s+)?DAEMON_OPTS=(.*)$", line)
-                if assignment:
-                    value = shlex.split(assignment[1], comments=True)
-                    command = " ".join(value)
-                    if "$" in command or "`" in command:
-                        raise ValueError("无法静态解析 /etc/default/nginx 中的 DAEMON_OPTS")
+def config_args(command):
+    # Only forward the service's configuration and prefix paths.
     args = []
     for match in re.finditer(r"""(?:^|\s)-(c|p)\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))""", command):
         args.extend(["-" + match[1], next(value for value in match.groups()[1:] if value is not None)])
@@ -186,11 +145,11 @@ def operation(kind, data):
     if kind == "nginxOverview":
         status_error = ""
         try:
-            manager, state, command = service()
+            state, command = service()
         except (ValueError, OSError, subprocess.SubprocessError) as error:
-            manager, state, command, status_error = "", "unknown", "", str(error)
+            state, command, status_error = "unknown", "", str(error)
         try:
-            dump = run([binary, *config_args(command, manager), "-T"]).stdout
+            dump = run([binary, *config_args(command), "-T"]).stdout
             if len(dump) > 8 * 1024 * 1024:
                 raise ValueError("Nginx 配置转储超过 8 MiB")
             config = parse_dump(dump)
@@ -202,29 +161,13 @@ def operation(kind, data):
         raise ValueError("未知 Nginx 操作")
     if os.geteuid() != 0:
         raise ValueError("请在当前终端切换到 root 后重试")
-    manager, state, command = service()
+    state, command = service()
     if state != ("stopped" if action == "start" else "running"):
         raise ValueError("服务状态已变化，请刷新后重试")
-    args = [binary, *config_args(command, manager)]
+    args = [binary, *config_args(command)]
     if action in ("start", "restart", "reload"):
         run([*args, "-t"])
-    if manager == "systemd":
-        run(["systemctl", action, "nginx.service"])
-    elif manager == "sysv":
-        run(["/etc/init.d/nginx", action])
-    elif action == "reload":
-        run([*args, "-s", "reload"])
-    else:
-        if action in ("stop", "restart"):
-            run([*args, "-s", "quit"])
-            for _ in range(40):
-                if not master_commands():
-                    break
-                time.sleep(0.1)
-            else:
-                raise ValueError("Nginx 正在退出，请刷新服务状态")
-        if action in ("start", "restart"):
-            run(args)
+    run(["systemctl", action, "nginx.service"])
     return True
 
 

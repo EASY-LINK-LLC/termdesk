@@ -67,10 +67,6 @@ def apt_source(directory, distro, suite, arch, vendor):
         key = directory / "docker.asc"
         official_key(key, url + "/gpg")
         entries.append(entry(url, suite, "stable", key))
-    if vendor == "mysql":
-        key = directory / "mysql.asc"
-        official_key(key, "https://repo.mysql.com/RPM-GPG-KEY-mysql-2025")
-        entries.append(entry("https://repo.mysql.com/apt/debian", suite, "mysql-8.4-lts", key))
     listing = directory / "official.list"
     body = ("\n".join(entries)+"\n").encode()
     if not listing.exists() or listing.read_bytes() != body:
@@ -132,6 +128,8 @@ def run_source(args):
 
 
 def prepare_official(product):
+    if product in ("mysql", "postgresql", "redis"):
+        raise ValueError("此软件仅支持 Docker 部署")
     os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin",LC_ALL="C")
     release = platform_release()
     distro = release.get("ID","")
@@ -143,10 +141,6 @@ def prepare_official(product):
     vendor = "base"
     if product == "docker":
         vendor = "docker"
-    elif product == "mysql" and distro=="debian":
-        if arch != "amd64":
-            raise ValueError("Oracle MySQL 官方 Debian APT 仓库未提供此架构的 MySQL Server 包（"+arch+"）")
-        vendor = "mysql"
     elif product=="supervisor" and not apt:
         vendor = "epel"
     uid = os.geteuid()

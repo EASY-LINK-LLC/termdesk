@@ -146,7 +146,7 @@ async function submit() {
   busy.value = true
   try {
     const api = window.termdesk?.ssh
-    if (!api?.createAccount) throw new Error('请重启 TermDesk 以启用初始化账户')
+    if (!api?.createAccount) throw new Error('请重启 TermDesk 后再配置安全登录')
     if (result.value?.pendingStep) result.value = await api.retryAccountKey(props.sessionId, result.value.username, '')
     else {
       const request = api.createAccount(props.sessionId, {username:username.value, port:Number(proposedPort.value), rootPassword:rootPassword.value, sudo:sudo.value, credentialIds:[...credentialIds.value]})
@@ -245,12 +245,11 @@ function back() {
           <Button variant="ghost" size="icon-sm" :aria-label="revealed ? '隐藏 root 密码' : '显示 root 密码'" :title="revealed ? '隐藏密码' : '显示密码'" @click="revealed=!revealed"><EyeOff v-if="revealed"/><Eye v-else/></Button>
           <Button variant="ghost" size="icon-sm" aria-label="复制 root 密码" title="复制密码" @click="copyPassword"><Copy/></Button>
         </div>
-        <p class="hint">{{ result && (!result.pendingStep || result.pendingStep === 'finish') ? 'root 密码已更新并加密保存。可在主机管理中右键导出。' : '初始化会更新服务器的 root 密码。新密码仅加密保存到这台主机的记录中。' }}</p>
+        <p class="hint">{{ result && (!result.pendingStep || result.pendingStep === 'finish') ? 'root 密码已更新并加密保存。可在主机管理中右键导出。' : '此次配置会更新服务器的 root 密码。新密码仅加密保存到这台主机的记录中。' }}</p>
       </section>
       <div v-if="!result" class="actions">
         <Button v-if="existingMode" type="submit" variant="primary" :disabled="!canConfigure" :aria-disabled="checkingPermission || !canConfigure">{{ busy ? '正在配置…' : '应用账户配置' }}</Button>
-        <p v-if="existingMode && shellRoot" class="hint">点击应用后，在当前 root 终端按回车执行。</p>
-        <Button v-if="!existingMode" type="submit" variant="primary" :disabled="!canInitialize" :aria-disabled="checkingPermission || !canInitialize">{{ busy ? '正在初始化…' : '初始化账户' }}</Button>
+        <Button v-if="!existingMode" type="submit" variant="primary" :disabled="!canInitialize" :aria-disabled="checkingPermission || !canInitialize">{{ busy ? '正在配置…' : accountToolNames.init }}</Button>
         <Button v-if="isRoot" variant="ghost" :disabled="busy || !!permissionError || !validLinuxUsername(username)" @click="enableSu">为已有账户启用 su</Button>
       </div>
     </form>

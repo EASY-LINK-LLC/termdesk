@@ -2,14 +2,16 @@
 import {computed,nextTick,onMounted,onBeforeUnmount,ref,watch} from 'vue'
 import type {OpsResponse} from '../../../../shared/operations'
 import {read,errorText} from './client'
+import {notify} from '../../tips'
 import ToolHeader from './ToolHeader.vue'
 import Button from '../ui/Button.vue'
 import Select from '../ui/Select.vue'
-const props=defineProps<{title:string;session:string;docker:boolean;supervisor:boolean}>()
-const emit=defineEmits<{back:[];configFile:[path:string]}>()
+const props=defineProps<{title:string;session:string;docker:boolean;supervisor:boolean;embedded?:boolean}>()
+const emit=defineEmits<{back:[];refresh:[];configFile:[path:string]}>()
 const services=ref<{name:string;state:string;config?:string}[]>([]),containers=ref<OpsResponse['containers']>([])
 const query=ref(''),selected=ref(''),logs=ref<string[]>([]),details=ref(''),error=ref(''),loading=ref(true)
 const output=ref<HTMLElement>()
+const systemdStatus=ref<OpsResponse['services']['status']>(),installing=ref(false),installOutput=ref('')
 const configPaths=ref<string[]>([]),configError=ref(''),configLoading=ref(false),listRevision=ref(0)
 const range=ref(props.docker?'100':'15'),follow=ref(!props.docker)
 let rev=0,disposed=false,timer:ReturnType<typeof setTimeout>,reading=false,pending=false
@@ -24,13 +26,37 @@ function stateColor(state:string){
 }
 async function list(){
   loading.value=true;error.value=''
+  systemdStatus.value=undefined
   try{
     if(props.docker)containers.value=await read(props.session,'containers')
-    else services.value=props.supervisor?await read(props.session,'supervisorServices'):await read(props.session,'services')
+    else if(props.supervisor)services.value=await read(props.session,'supervisorServices')
+    else {
+      const result=await read(props.session,'services')
+      services.value=result.rows
+      systemdStatus.value=result.status
+    }
     listRevision.value++
     const items=props.docker?containers.value.map(c=>c.id):services.value.map(s=>s.name)
     if(!items.includes(selected.value))selected.value=items[0]??''
-  }catch(e){error.value=errorText(e)}finally{loading.value=false}
+  }catch(e){selected.value='';services.value=[];containers.value=[];error.value=errorText(e)}finally{loading.value=false}
+}
+async function installSystemd(){
+  if(installing.value||systemdStatus.value!=='missing')return
+  installing.value=true;installOutput.value=''
+  const unsubscribe=window.termdesk?.ssh?.onEvent(event=>{
+    if(!disposed && event.id===props.session && event.type==='software-install-output')
+      installOutput.value=(installOutput.value+event.text).slice(-8192)
+  })
+  try{
+    const catalog=await read(props.session,'softwareVersions',{product:'systemd'})
+    if(disposed)return
+    const choice=catalog.choices.find(item=>item.preferred)
+    if(catalog.installed.systemd)throw new Error('systemd 软件包已安装，请检查远端的 systemctl 文件')
+    if(!choice||choice.action!=='install')throw new Error(catalog.reason||'官方软件源没有可安装的默认 systemd 版本')
+    await read(props.session,'softwareInstall',{product:'systemd',manager:catalog.manager,choice})
+    notify('systemd 软件包已安装')
+  }catch(e){notify(errorText(e),'error')}
+  finally{unsubscribe?.();if(!disposed)await list();installing.value=false}
 }
 async function update(){
   clearTimeout(timer)
@@ -79,12 +105,19 @@ watch(follow,v=>{if(v)void update();else clearTimeout(timer)})
 onMounted(list);onBeforeUnmount(()=>{disposed=true;rev++;clearTimeout(timer)})
 </script>
 <template>
- <ToolHeader :title="title" refresh-label="刷新列表" :refreshing="loading" @back="emit('back')" @refresh="list"/>
+ <ToolHeader v-if="!embedded" :title="title" refresh-label="刷新列表" :refreshing="loading" :busy="installing" @back="emit('back')" @refresh="emit('refresh');list()"/>
+ <template v-if="systemdStatus==='missing'">
+   <p class="op-note">远端缺少 systemctl，可安装 systemd 软件包。管理服务还需要以 systemd 作为 PID 1 启动。</p>
+   <Button size="sm" variant="primary" :disabled="installing" @click="installSystemd">{{installing?'正在安装…':'安装 systemd'}}</Button>
+   <pre v-if="installOutput" class="op-log" aria-label="安装输出">{{installOutput.trimEnd()}}</pre>
+ </template>
+ <p v-else-if="systemdStatus==='inactive'" class="op-note">已检测到 systemctl。请以 systemd 作为 PID 1 启动此环境，再刷新服务列表。</p>
+ <template v-else>
  <input v-model="query" class="input" :placeholder="docker?'搜索项目或容器':supervisor?'搜索 Supervisor 服务':'搜索 systemd 服务'" aria-label="筛选列表"/>
- <div class="op-caption"><strong>{{docker?'Compose 项目':'服务'}}</strong></div>
+ <div class="op-caption"><strong>{{docker?(embedded?'容器':'Compose 项目'):supervisor?'受管进程':'服务'}}</strong></div>
  <div class="op-box op-scroll"><template v-for="(item,index) in entries" :key="item.id"><h4 v-if="docker&&item.group!==entries[index-1]?.group">{{item.group}}</h4>
  <button class="op-row" :class="{chosen:selected===item.id}" @click="selected=item.id"><span>{{item.label}}</span><small class="op-state" :class="stateColor(item.state)">{{item.state}}</small></button></template>
- <p v-if="!entries.length" class="op-note">{{loading?'正在读取…':'没有匹配的记录'}}</p></div>
+ <p v-if="!entries.length&&!error" class="op-note">{{loading?'正在读取…':supervisor&&!query?'暂无受管进程':'没有匹配的记录'}}</p></div>
  <p v-if="error" class="op-error" role="status">{{error}}</p>
  <template v-if="selected"><h3>{{entries.find(r=>r.id===selected)?.label??selected}}</h3><p v-if="details" class="op-note">{{details}}</p>
  <template v-if="!docker"><h3>服务配置文件</h3>
@@ -92,4 +125,5 @@ onMounted(list);onBeforeUnmount(()=>{disposed=true;rev++;clearTimeout(timer)})
  <p v-else :class="configError?'op-error':'op-note'" role="status">{{configError||(configLoading?'正在读取配置路径…':'未找到此服务的配置文件')}}</p></template>
  <div v-if="!supervisor" class="op-actions"><Select v-model="range" :options="rangeOptions" label="日志范围"/><Button size="sm" @click="follow=!follow">{{follow?'暂停跟踪':'开始跟踪'}}</Button></div>
  <pre v-if="!supervisor" ref="output" class="op-log">{{logs.join('\n')||'暂无日志'}}</pre></template>
+ </template>
 </template>

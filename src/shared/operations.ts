@@ -1,5 +1,6 @@
+import type { DatabaseAction } from './dockerDatabase'
 import type { TuningOverview, LimitDetails, TuningChange } from './linuxTuning'
-import type { SoftwareInventory, SoftwareRemoval, SoftwareCatalog, SoftwareId, SoftwareSelection } from './software'
+import type { SoftwareInventory, SoftwareRemoval, SoftwareCatalog, SoftwareSelection } from './software'
 export type RuleDirection = 'in' | 'out'
 export interface FirewallRule {
   direction?: RuleDirection
@@ -91,21 +92,26 @@ export type ZoneTarget = typeof zoneTargets[number]
 export function isZoneTarget(value: unknown): value is ZoneTarget {
   return zoneTargets.some(target => target === value)
 }
+export type ManagedService = 'docker' | 'supervisor'
+export type ServiceAction = 'start' | 'stop' | 'restart'
 export type NginxAction = 'start' | 'stop' | 'restart' | 'reload'
 export interface NginxSite {
   names:string[]; listen:string[]; roots:string[]; proxies:string[]; file:string; default:boolean
 }
 export interface OpsResponse {
+  serviceOverview:{state:'running'|'stopped'|'unknown';manager:string}
+  serviceAction:boolean
   nginxOverview:{state:'running'|'stopped'|'unknown';statusError:string;error:string;config:{path:string;text:string;workers:string;sites:NginxSite[]}|null}
   nginxAction:boolean
   tuning:TuningOverview
   tuningLimits:LimitDetails
   applyTuning:string
   softwareInventory:SoftwareInventory & {terminalRoot:boolean|null}
+  dockerDatabase:{completed:boolean}
   softwareRemove:{submitted:boolean}
   softwareVersions:SoftwareCatalog
   softwareInstall:{installed:boolean}
-  services:{name:string;state:string}[]
+  services:{status:'missing'|'inactive'|'ready';rows:{name:string;state:string}[]}
   supervisorServices:{name:string;state:string;config:string}[]
   unitConfig:string[]
   journal:string[]
@@ -119,14 +125,17 @@ export interface OpsResponse {
   apply:{done:number;error:string}
 }
 export interface OpsInput {
+  serviceOverview:{product:ManagedService}
+  serviceAction:{product:ManagedService;action:ServiceAction}
   nginxOverview?:never
   nginxAction:{action:NginxAction}
   tuning?:never
   tuningLimits:{unit:string}
   applyTuning:TuningChange
   softwareInventory?:never
+  dockerDatabase:DatabaseAction
   softwareRemove:SoftwareRemoval
-  softwareVersions:{product:SoftwareId}
+  softwareVersions:{product:SoftwareSelection['product']}
   softwareInstall:SoftwareSelection
   setZoneTarget:{zone:string;previous:ZoneTarget;target:ZoneTarget;confirmReload:true}
   supervisorServices?:never; unitConfig:{unit:string}

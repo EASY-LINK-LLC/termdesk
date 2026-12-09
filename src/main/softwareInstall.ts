@@ -1,20 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Client, ClientChannel } from 'ssh2'
 import { execute } from './linuxAccount'
+import { databaseCompose, isDockerDatabase, type DatabaseAction, type DockerDatabase } from '../shared/dockerDatabase'
+import databaseScript from './docker-database.py?raw'
 import officialSources from './official-software.py?raw'
 import { softwareNames, type SoftwareCatalog, type SoftwareId, type SoftwareSelection, type SoftwareInventory, type SoftwareRemoval } from '../shared/software'
 
-const primaryPackages: Record<SoftwareId,RegExp> = {
+type NativeProduct = Exclude<SoftwareId,DockerDatabase>
+const primaryPackages: Record<NativeProduct|'systemd',RegExp> = {
   docker: /^(docker-ce|docker\.io|moby-engine)$/, nginx: /^nginx$/,
-  mysql: /^(mysql-server|mysql-community-server)$/, postgresql: /^(postgresql-\d+|postgresql(?:\d+)?-server)$/,
-  redis: /^(redis-server|redis)$/, supervisor: /^supervisor$/
+  supervisor: /^supervisor$/, systemd: /^systemd$/
 }
 const composePackages = ['docker-compose-plugin','docker-compose-v2','docker-compose']
 
-export function softwareProduct(input:unknown): SoftwareId {
+export function softwareProduct(input:unknown): NativeProduct|'systemd' {
   const product=(input as {product?:unknown}|null)?.product
+  if(product==='systemd')return product
   if(typeof product!=='string'||!Object.hasOwn(softwareNames,product))throw new Error('请选择目录内的软件')
-  return product as SoftwareId
+  if(isDockerDatabase(product))throw new Error('此软件仅支持 Docker 部署')
+  return product as NativeProduct
 }
 
 export function reviewedInstall(selection:SoftwareSelection,current:SoftwareCatalog) {
@@ -25,6 +29,7 @@ export function reviewedInstall(selection:SoftwareSelection,current:SoftwareCata
     ||row.action!==chosen.action||row.action==='same'
     ||JSON.stringify(row.packages)!==JSON.stringify(chosen.packages))
     throw new Error('软件包状态或版本已变化，请刷新后重新确认')
+  if(product==='systemd' && row.action!=='install')throw new Error('systemd 已安装，请刷新服务状态')
   const specs=Object.entries(row.packages)
   if(/[^a-z0-9.-]/.test(row.name)||!primaryPackages[product].test(row.name)||row.packages[row.name]!==row.version
     ||(product==='docker'&&!composePackages.some(n=>Object.hasOwn(row.packages,n))))
@@ -38,14 +43,64 @@ export function reviewedInstall(selection:SoftwareSelection,current:SoftwareCata
   return {product,manager:current.manager,packages:row.packages,downgrade:row.action==='downgrade'}
 }
 
-export async function submitOfficialInstall(client:Client, plan:ReturnType<typeof reviewedInstall>,
-  submit:(command:string)=>Promise<void>) {
+export function officialInstallScript(plan:ReturnType<typeof reviewedInstall>) {
   const data=JSON.stringify(plan)
-  const script=officialSources+'\nimport json\ntry:\n    install_official(**json.loads('+JSON.stringify(data)+'))\nexcept Exception as exc:\n    raise SystemExit(str(exc))\n'
+  return officialSources+'\nimport json\ntry:\n    install_official(**json.loads('+JSON.stringify(data)+'))\nexcept Exception as exc:\n    raise SystemExit(str(exc))\n'
+}
+
+// A direct root login can run the noninteractive package transaction without
+// typing into the user's PTY. The exec channel supplies the actual exit status.
+export function runRootInstall(client:Client, script:string, signal:AbortSignal, output:(text:string)=>void) {
+  signal.throwIfAborted()
+  return new Promise<void>((resolve,reject)=>{
+    let channel:ClientChannel|undefined, settled=false
+    const finish=(error?:Error)=>{
+      if(settled)return
+      settled=true
+      clearTimeout(timer)
+      signal.removeEventListener('abort',cancel)
+      client.off('close',disconnected)
+      if(error)reject(error);else resolve()
+    }
+    const stop=(message:string)=>{
+      finish(new Error(message))
+      channel?.destroy()
+    }
+    const cancel=()=>stop('安装回执中断，请刷新确认软件状态')
+    const disconnected=()=>finish(new Error('SSH 连接中断，请刷新确认软件状态'))
+    const timer=setTimeout(()=>stop('等待安装超时，请刷新确认软件状态'),30*60*1000)
+    client.once('close',disconnected)
+    signal.addEventListener('abort',cancel,{once:true})
+    client.exec('exec /usr/bin/python3 -I -u - 2>&1',(error,stream)=>{
+      if(error){finish(new Error('SSH 服务器未能打开安装通道'));return}
+      channel=stream
+      stream.once('error',disconnected)
+      if(settled){stream.destroy();return}
+      stream.setEncoding('utf8')
+      stream.on('data',(text:string)=>{if(!settled)output(text)})
+      stream.stderr.resume()
+      stream.once('close',(code:number|null)=>finish(code===0?undefined:new Error(
+        typeof code==='number'?'软件安装失败（退出码 '+code+'），请查看安装输出':'未收到安装退出状态，请刷新确认软件状态')))
+      stream.end(script)
+    })
+  })
+}
+
+export function databaseActionScript(input:DatabaseAction) {
+  if (!isDockerDatabase(input?.product)) throw new Error('请选择支持 Docker 部署的数据库')
+  let config=''
+  if (input.action==='deploy') config=databaseCompose(input.product,input.port,input.tag).text
+  else if (input.action!=='remove' || typeof input.containerId!=='string' || !/^[a-f0-9]{64}$/.test(input.containerId) || input.containerId.length!==64)
+    throw new Error('请刷新后重新选择要移除的容器')
+  const args=[input.product, input.action, config, input.action==='remove'?input.containerId:'']
+  return databaseScript+'\nmanage_database(*'+JSON.stringify(args)+')\n'
+}
+
+export async function submitSoftwareScript(client:Client,script:string,submit:(command:string)=>Promise<void>) {
   const bytes=Buffer.byteLength(script)
   const hash=createHash('sha256').update(script).digest('hex')
   const staged=await execute(client,'umask 077; f=$(mktemp /tmp/termdesk-software.XXXXXXXXXXXX) || exit 1; cat > "$f" && printf "%s" "$f" || { rm -f -- "$f"; exit 1; }',Buffer.from(script))
-  if(staged.code||!/^\/tmp\/termdesk-software\.[A-Za-z0-9]{12}$/.test(staged.output))throw new Error('无法准备官方源安装程序')
+  if(staged.code||!/^\/tmp\/termdesk-software\.[A-Za-z0-9]{12}$/.test(staged.output))throw new Error('无法准备软件操作脚本')
   const file=staged.output
   // Read once into memory and verify exactly those bytes before running with administrator privileges.
   const loader=[
@@ -79,7 +134,7 @@ export function waitForInstall(channel:ClientChannel,command:string,write:(line:
     const read=(chunk:Buffer)=>{
       const text=tail+chunk.toString('latin1')
       const result=status.exec(text)
-      if(result){finish(result[1]==='0'?undefined:new Error('软件安装失败，请查看终端中的包管理器输出'));return}
+      if(result){finish(result[1]==='0'?undefined:new Error('软件安装失败或容器操作未完成，请查看终端输出'));return}
       tail=text.slice(-100)
     }
     const timer=setTimeout(closed,30*60*1000)
@@ -100,6 +155,7 @@ export const managedPackages: Record<SoftwareId,string> = {
 
 export function removeCommand(selection:SoftwareRemoval, current:SoftwareInventory) {
   const product=softwareProduct(selection)
+  if(product==='systemd')throw new Error('systemd 仅支持安装')
   const entries=Object.entries(selection.packages??{})
   if(!entries.length||selection.manager!==current.manager||!['apt','dnf'].includes(current.manager))
     throw new Error('请选择已安装的软件包')

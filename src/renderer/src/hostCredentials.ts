@@ -19,11 +19,11 @@ export function useHostCredentials(draft:Host,open:Ref<boolean>,api:VaultApi|und
    const [list,bound]=await Promise.all([api.list(true),host?api.forHost(host):Promise.resolve(null)])
    if(!current())return
    items.value=list.map(item=>bound&&item.id===bound.id?bound:item);currentId.value=bound?.id||'';bindingsLoaded=true
-   if(!changed){const matches=bound&&host&&identity(draft)===identity(host)&&list.some(item=>item.id===bound.id);choice.value=matches?bound.id:'';alternates.value=matches?[...bound.alternates??[]]:[];if(bound&&!matches)changed=true}
+   if(!changed){const matches=bound&&(draft.protocol!=='rdp'||bound.kind==='password')&&host&&identity(draft)===identity(host)&&list.some(item=>item.id===bound.id);choice.value=matches?bound.id:'';alternates.value=matches?[...bound.alternates??[]]:[];if(bound&&!matches)changed=true}
   }catch(value){if(current()){error.value=message(value);available.value=false}}
   finally{if(current()){loading.value=false;initialized.value=true}}
  }
- function begin(host?:Host){reset();original=host?{...host,tags:[...host.tags]}:undefined;if(host?.protocol!=='serial')void refresh()}
+ function begin(host?:Host){reset();original=host?{...host,tags:[...host.tags]}:undefined;if(draft.protocol!=='serial')void refresh()}
  function choose(id:string){
   const item=items.value.find(value=>value.id===id)
   if(id&&(!available.value||!item||draft.protocol==='rdp'&&item.kind!=='password'))return

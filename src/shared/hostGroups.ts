@@ -17,7 +17,7 @@ export function groupId(group: StoredGroup): string {
   return typeof group === 'string' ? group : group.id
 }
 
-export function groupRows(groups: StoredGroup[]): GroupRow[] {
+export function groupRows(groups: StoredGroup[], nameOrder?: Intl.Collator): GroupRow[] {
   const children = new Map<string, HostGroup[]>()
   const ids = new Set<string>()
   for (const source of groups) {
@@ -34,7 +34,10 @@ export function groupRows(groups: StoredGroup[]): GroupRow[] {
 
   const rows: GroupRow[] = []
   function visit(parent: string, ancestors: string[], prefix: string) {
-    for (const { id, name, parent: parentId } of children.get(parent) ?? []) {
+    const siblings = children.get(parent)
+    if (!siblings) return
+    if (nameOrder) siblings.sort((a, b) => nameOrder.compare(a.name, b.name))
+    for (const { id, name, parent: parentId } of siblings) {
       if (ancestors.length >= MAX_GROUP_DEPTH) throw new Error('分组最多支持五级')
       const lineage = [...ancestors, id]
       const path = prefix ? prefix + ' / ' + name : name

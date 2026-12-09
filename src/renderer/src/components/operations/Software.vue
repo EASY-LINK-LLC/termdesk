@@ -1,32 +1,36 @@
 <script setup lang="ts">
 import { notify } from '../../tips'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { softwareNames, type SoftwareCatalog, type SoftwareChoice, type SoftwareId } from '../../../../shared/software'
+import { dockerEngineVersion, softwareNames, type SoftwareCatalog, type SoftwareChoice, type SoftwareId } from '../../../../shared/software'
 import type { OpsResponse } from '../../../../shared/operations'
 import { terminalRootRequired } from '../../../../shared/ssh'
 import RootSessionNotice from '../RootSessionNotice.vue'
 import { read, errorText } from './client'
 import ToolHeader from './ToolHeader.vue'
 import NginxManager from './NginxManager.vue'
+import ServiceManager from './ServiceManager.vue'
 import SoftwareConfig from './SoftwareConfig.vue'
 import Dialog from '../ui/Dialog.vue'
 import Select from '../ui/Select.vue'
 import Button from '../ui/Button.vue'
 
 const props=defineProps<{session:string;product:SoftwareId;visible:boolean;inventory?:OpsResponse['softwareInventory'];inventoryError:string}>()
-const emit=defineEmits<{back:[];terminal:[];refresh:[]}>()
+const emit=defineEmits<{back:[];terminal:[];refresh:[];configFile:[path:string]}>()
 const configOpen=ref(false),removeOpen=ref(false),removal=ref<string[]>([])
 const installed=computed(()=>props.inventory?.products[props.product]??{})
-const nginxInstalled=computed(()=>props.product==='nginx' && Object.keys(installed.value).length>0)
-const needsCatalog=computed(()=>props.product!=='nginx'||(!!props.inventory&&!nginxInstalled.value))
+const versionsOpen=ref(false)
+const version=computed(()=>props.product==='docker'?dockerEngineVersion(installed.value):Object.values(installed.value)[0])
+const showManager=computed(()=>!!version.value&&!versionsOpen.value)
+const needsCatalog=computed(()=>!!props.inventory&&!showManager.value)
 const catalog=ref<SoftwareCatalog>(), selection=ref('')
 const loading=ref(false), submitting=ref(false), error=ref('')
+const installOutput=ref('')
 const labels={install:'确认安装',same:'已安装',upgrade:'确认升级',downgrade:'确认降级',complete:'确认补全安装'}
 let revision=0,disposed=false
 onBeforeUnmount(()=>{disposed=true;revision++})
 function choiceId(choice:SoftwareChoice){return choice.name+'='+choice.version}
 const options=computed(()=>catalog.value?.choices.map(c=>({
-  value:choiceId(c),label:(props.product==='postgresql'?c.name+' · ':'')+c.version+(c.preferred?'（软件源默认）':'')
+  value:choiceId(c),label:c.version+(c.preferred?'（软件源默认）':'')
 }))??[])
 const selected=computed(()=>catalog.value?.choices.find(c=>choiceId(c)===selection.value))
 async function refresh(){
@@ -46,16 +50,20 @@ async function install(){
   const choice=selected.value,manager=catalog.value?.manager
   if(!props.inventory?.terminalRoot||!choice||!manager||choice.action==='same'||submitting.value)return
   submitting.value=true;error.value=''
+  installOutput.value=''
+  const unsubscribe=window.termdesk?.ssh?.onEvent(event=>{
+    if(!disposed && event.type==='software-install-output' && event.id===props.session)
+      installOutput.value=(installOutput.value+event.text).slice(-8192)
+  })
   try{
-    notify('正在从官方源安装，请在终端查看进度。','info')
     emit('terminal')
     await read(props.session,'softwareInstall',{product:props.product,manager,choice:{...choice,packages:{...choice.packages}}})
     if(disposed)return
-    if(props.product!=='nginx')await refresh()
+    versionsOpen.value=false
     emit('refresh')
     notify(softwareNames[props.product]+' 安装完成')
   }catch(e){submissionError(e)}
-  finally{submitting.value=false}
+  finally{unsubscribe?.();submitting.value=false}
 }
 function submissionError(e:unknown){
   const text=errorText(e)
@@ -86,12 +94,20 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
 </script>
 
 <template>
-  <template v-if="nginxInstalled && inventory">
+  <template v-if="showManager && inventory && (product==='supervisor' || product==='docker')">
+    <ServiceManager v-if="visible" :key="session+product" :session="session" :product="product" :version="version!" :root="inventory.terminalRoot" :busy="submitting"
+      @back="emit('back')" @refresh="emit('refresh')" @generate="configOpen=true" @versions="versionsOpen=true" @remove="reviewRemoval" @config-file="emit('configFile',$event)"/>
+  </template>
+  <template v-else-if="showManager && inventory">
     <NginxManager :key="session" :session="session" :version="Object.values(installed)[0]" :root="inventory.terminalRoot" :visible="visible" @back="emit('back')" @refresh="emit('refresh')" @generate="configOpen=true" @remove="reviewRemoval"/>
     <p v-if="error" class="op-error" role="alert">{{error}}</p>
   </template>
+  <template v-else-if="!inventory">
+    <ToolHeader :title="softwareNames[product]" back-label="返回软件列表" refresh-label="刷新安装状态" :refreshing="!inventoryError" @back="emit('back')" @refresh="emit('refresh')"/>
+    <p :class="inventoryError?'op-error':'op-note'" role="status">{{inventoryError||'正在读取安装状态…'}}</p>
+  </template>
   <template v-else>
-  <ToolHeader :title="softwareNames[product]" back-label="返回软件列表" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="emit('back')" @refresh="emit('refresh');refresh()"/>
+  <ToolHeader :title="softwareNames[product]" :back-label="versionsOpen?'返回管理页':'返回软件列表'" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="versionsOpen?versionsOpen=false:emit('back')" @refresh="emit('refresh');refresh()"/>
   <div class="software-form">
     <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
     <p v-else-if="inventory?.terminalRoot===null" class="op-note">请回到空闲终端后刷新权限。</p>
@@ -101,7 +117,7 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
     <p v-if="inventoryError" class="op-error" role="status">{{inventoryError}}</p>
     <section v-if="inventory"><h3>已装版本</h3>
         <div v-if="Object.keys(installed).length" class="op-box"><div v-for="(version,name) in installed" :key="name" class="package-line"><span>{{name}}</span><code>{{version}}</code></div></div>
-        <p v-else class="op-note">包管理器中未安装</p>
+        <p v-else class="op-note">{{inventory.manager==='none'?'当前系统没有 APT 或 DNF':'包管理器中未安装'}}</p>
       </section>
     <template v-if="catalog">
       <label v-if="options.length">目标版本<Select v-model="selection" label="目标版本" :options="options" :disabled="submitting"/></label>
@@ -111,6 +127,7 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
         <div class="op-actions"><Button variant="primary" size="sm" :disabled="submitting||!inventory?.terminalRoot||selected.action==='same'" @click="install">{{submitting?'处理中…':labels[selected.action]}}</Button></div>
       </template>
     </template>
+    <pre v-if="installOutput" class="op-log install-output" aria-label="最近安装输出">{{installOutput.trimEnd()}}</pre>
     <p v-if="error" class="op-error" role="alert">{{error}}</p>
   </div>
   </template>
@@ -126,6 +143,7 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
 .software-form label{display:grid;gap:6px}
 .software-form h3{margin:0 0 6px}
 .software-form .op-note,.software-form .op-actions{margin:0}
+.install-output{max-height:14rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .package-line{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:8px 10px;overflow-wrap:anywhere}
 .package-line+.package-line{border-top:1px solid var(--toolbar-divider)}
 .package-line code{min-width:0;text-align:right;font-size:12px;color:var(--muted-foreground)}

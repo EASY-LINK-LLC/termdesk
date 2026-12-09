@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 import { temporaryHost } from '../src/renderer/src/quickConnect'
-import { prepareRdpHost } from '../src/renderer/src/rdpConnection'
+import { suggestRdpPort, prepareRdpHost } from '../src/renderer/src/rdpConnection'
+
+it('suggests a different editable RDP listener port',()=>{
+  for(const current of [3389,20000,22289,49151,65535]){
+    const next=suggestRdpPort(current)
+    expect(next).not.toBe(current)
+    expect(next).toBeGreaterThanOrEqual(20000)
+    expect(next).toBeLessThanOrEqual(49151)
+  }
+})
 
 const host = { ...temporaryHost({ address: 'windows.test', port: 3389, username: 'Administrator', explicitPort: true }, 'quick-test'), protocol: 'rdp' as const, domain: 'OFFICE' }
 describe('RDP quick connection persistence', () => {

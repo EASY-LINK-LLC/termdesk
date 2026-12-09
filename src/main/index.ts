@@ -8,6 +8,7 @@ import { mkdir, readFile, writeFile, rename, stat, realpath } from 'node:fs/prom
 import { mergeWorkspace } from '../shared/workspaceMerge'
 import { createEmptyWorkspace, isSshHost, parseWorkspace, type Host } from '../shared/model'
 import type { WindowBootstrap } from '../shared/window'
+import { RdpPortSettings } from './rdpPortSettings'
 import { createRdpService, type RdpRuntime } from './rdp'
 import { validateAccountInput } from './linuxAccount'
 import type { LinuxAccountInput, LinuxAccountResult } from '../shared/linuxAccount'
@@ -29,11 +30,13 @@ import { SerialSessions } from './serial'
 import { HostSystems } from './hostSystems'
 import { HostTrust, SshSessions } from './ssh'
 import type { Credentials } from '../shared/ssh'
+import { createDebugLog, failureDetails } from './debugLog'
+import { isOpsKind } from './operations'
 function fidoRoot(){return app.isPackaged?join(process.resourcesPath,'fido2'):join(app.getAppPath(),'native/fido2')}
 app.setName('TermDesk')
 const MAX_WINDOWS=8,MAX_PROCESS_SESSIONS=128
 interface WindowContext {
- window:BrowserWindow; rdp:RdpRuntime; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
+ window:BrowserWindow; rdp:RdpRuntime; rdpPorts:RdpPortSettings; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
 }
 const contexts=new Map<number,WindowContext>()
 const cleanupTasks=new Set<Promise<void>>()
@@ -70,7 +73,7 @@ let idleTimer:ReturnType<typeof setInterval>|undefined
 const unlockWaiters=new Set<()=>void>()
 const confirmations=new Map<AbortController,WindowContext>()
 let finderDragBridge:FinderDragBridge|null=null
-function traceNativeDrag(stage:string,token:string,detail=''){if(process.env.ELECTRON_RENDERER_URL)console.info('[finder-drag]',stage,token.slice(0,8),detail)}
+function traceNativeDrag(stage:string,_token:string,detail=''){debugLog?.write('finder-drag',{stage,detail})}
 function validHost(host:unknown):Host { return parseWorkspace({version:1,hosts:[host],groups:(host as {group?:string})?.group?[(host as {group:string}).group]:[],theme:'dark',demo:false}).hosts[0] }
 function alive(context:WindowContext){return !context.window.isDestroyed()&&!context.window.webContents.isDestroyed()&&contexts.get(context.window.webContents.id)===context}
 function current(context:WindowContext,revision:number){return alive(context)&&context.revision===revision}
@@ -88,7 +91,7 @@ function broadcastSecurity(state=security.status()){
  for(const context of contexts.values())if(alive(context))context.window.webContents.send('security:state',windowSecurity(context,state))
 }
 function securityChanged(state:SecurityState){
- for(const context of contexts.values())context.rdp.setSuspended(state.locked)
+ for(const context of contexts.values()){context.rdp.setSuspended(state.locked)}
  if(state.locked){platformAccess.abort();platformAccess=new AbortController();securityOwner?.fidoAbort?.abort();securityOwner=undefined;flow?.abort.abort();flow=undefined;pairDrafts.clear();imports.clear();securityRevision++;for(const controller of confirmations.keys())controller.abort();for(const context of contexts.values()){context.sessions.lock();for(const key of context.keyFiles.values())key.fill(0);context.keyFiles.clear()}}
  broadcastSecurity(state)
  if(!state.locked)wakeUnlockWaiters()
@@ -131,7 +134,7 @@ function notifyVaultChanged(owner:WindowContext){
  }
 }
 function guardedHandle(channel:string,listener:(event:Electron.IpcMainInvokeEvent,...args:any[])=>unknown){
- ipcMain.handle(channel,async(event,...args)=>{
+ async function invoke(event:Electron.IpcMainInvokeEvent,...args:any[]){
   const context=check(event,lockedChannels.has(channel)),revision=context.revision,accessRevision=securityRevision
   // The hardware bridge has one cancellation signal. Only its owner may cancel it.
   const exclusive=securityOperations.has(channel)
@@ -156,7 +159,9 @@ function guardedHandle(channel:string,listener:(event:Electron.IpcMainInvokeEven
    else sendKeyPrompt(request,{id,stage:'failed',message:error instanceof Error?error.message:'YubiKey 操作失败'})
    throw new Error(YUBIKEY_ERROR_PRESENTED)
   }finally{if(request&&securityOwner===request)securityOwner=undefined}
- })
+ }
+ ipcMain.handle(channel,debugLog ? (event,...args)=>debugLog.ipc(channel,event.sender.id,()=>invoke(event,...args),
+  channel==='ssh:operation' && isOpsKind(args[1]) ? args[1] : undefined) : invoke)
 }
 function sshEndpoint(host:Host){const address=host.address.trim().toLowerCase().replace(/^\[|\]$/g,'').replace(/\.$/,'');try{return new URL('http://'+(address.includes(':')?'['+address+']':address)).hostname+':'+host.port}catch{return address+':'+host.port}}
 // A pending local save must finish before a second session rotates the same server.
@@ -212,6 +217,7 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
  let finderDrag:FinderDragController|undefined
  const sessions=new SshSessions(event=>{
   const context=owner();if(!current(context,revision))return
+  if(event.type==='state')debugLog?.write('ssh.state',{windowId:window.webContents.id,session:event.id,state:event.state,...failureDetails(event.message)})
   if(event.type==='system'){
    void hostSystems.remember(sessions.host(event.id),event.system).catch(()=>{})
    return
@@ -243,11 +249,18 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
   return await waitForUnlock(context,revision)&&result.response===1
  },undefined,(source,target)=>sshEndpoint(sessions.host(source))===sshEndpoint(sessions.host(target)),id=>sshEndpoint(sessions.host(id)))
  if(finderDragBridge)finderDrag=new FinderDragController({bridge:finderDragBridge,files,nativeHandle:()=>window.getNativeWindowHandle(),verifySession:id=>{if(!current(owner(),revision))throw new Error('窗口已关闭或页面已重新载入');sessions.host(id)},trace:traceNativeDrag,notify:event=>{traceNativeDrag(event.type,event.token,event.type==='end'?(event.cancelled?'cancelled':'copy'):'');if(current(owner(),revision))window.webContents.send('files:native-drag-event',event)}})
- const rdp=createRdpService(window,event=>{const context=owner();if(current(context,revision))window.webContents.send('rdp:event',event)},()=>{const context=owner();if(current(context,revision)&&!security.status().locked)security.activity()},security)
+ const rdpPorts=new RdpPortSettings(window)
+ const rdp=createRdpService(window,event=>{
+  if(event.type==='state'){
+   debugLog?.write('rdp.state',{windowId:window.webContents.id,session:event.id,state:event.state,code:event.code})
+   if(['closed','error','certificate-required'].includes(event.state))rdpPorts.end(event.id)
+  }
+  const context=owner();if(current(context,revision))window.webContents.send('rdp:event',event)
+ },()=>{const context=owner();if(current(context,revision)&&!security.status().locked)security.activity()},security)
  const serial = new SerialSessions(event => {
    if (current(owner(), revision)) window.webContents.send('serial:event', event)
  })
- return{sessions,files,finderDrag,rdp,serial}
+ return{sessions,files,finderDrag,rdp,rdpPorts,serial}
 }
 function cancelWindowSecurity(context:WindowContext){
  context.selectionEpoch++
@@ -262,6 +275,7 @@ function clearResources(context:WindowContext){
  for(const [controller,owner] of confirmations)if(owner===context)controller.abort()
  wakeUnlockWaiters()
  const {files,sessions,keyFiles,sessionIds}=context
+ context.rdpPorts.dispose()
  const rdpTask=context.rdp.dispose().catch(()=>{});cleanupTasks.add(rdpTask);void rdpTask.finally(()=>cleanupTasks.delete(rdpTask))
  context.serial.closeAll()
  context.finderDrag?.dispose()
@@ -296,7 +310,20 @@ function createWindow(host?:Host):WindowContext {
  })
  window.webContents.setWindowOpenHandler(()=>({action:'deny'}))
  window.webContents.on('will-navigate',event=>event.preventDefault())
- window.webContents.on('render-process-gone',()=>clearResources(context))
+ if(debugLog){
+  const windowId=window.webContents.id
+  window.webContents.on('did-fail-load',(_event,code,_description,_url,isMainFrame)=>debugLog.write('renderer.load-error',{windowId,code,isMainFrame}))
+  window.webContents.on('preload-error',(_event,_path,error)=>debugLog.write('preload.error',{windowId,...failureDetails(error)}))
+  window.webContents.on('console-message',details=>{
+   if(details.level!=='warning' && details.level!=='error')return
+   const source=details.sourceId.split(/[?#]/,1)[0].match(/\/(src\/(?:[\w.-]+\/)*[\w.-]+\.(?:vue|ts|js))$/)?.[1]
+   debugLog.write('renderer.'+details.level,{windowId,source,line:details.lineNumber,...failureDetails(details.message)})
+  })
+ }
+ window.webContents.on('render-process-gone',(_event,details)=>{
+  debugLog?.write('renderer.gone',{windowId:window.webContents.id,reason:details.reason,exitCode:details.exitCode})
+  clearResources(context)
+ })
  window.webContents.on('did-start-navigation',(_event,_url,_inPlace,isMainFrame)=>{if(isMainFrame)clearResources(context)})
  const senderId=window.webContents.id
  window.on('close',()=>{const task=context.rdp.dispose().catch(()=>{});cleanupTasks.add(task);void task.finally(()=>cleanupTasks.delete(task))})
@@ -306,6 +333,13 @@ function createWindow(host?:Host):WindowContext {
  return context
 }
 const ownsWorkspace=app.requestSingleInstanceLock()
+const debugLog=ownsWorkspace && !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+ ? createDebugLog(join(app.getAppPath(),'logs')) : undefined
+if(debugLog){
+ debugLog.write('app.start',{version:app.getVersion(),platform:process.platform,arch:process.arch})
+ process.on('uncaughtExceptionMonitor',error=>debugLog.write('main.uncaught',failureDetails(error)))
+ app.on('quit',(_event,exitCode)=>debugLog.write('app.quit',{exitCode}))
+}
 if(!ownsWorkspace)app.quit()
 else app.on('second-instance',()=>{const primary=[...contexts.values()].find(alive);if(primary){primary.window.restore();primary.window.show();primary.window.focus()}})
 app.whenReady().then(async () => {
@@ -540,11 +574,15 @@ app.whenReady().then(async () => {
   })
   guardedHandle('rdp:obstruct',(event,value)=>{const context=check(event,true);if(typeof value!=='boolean')throw new Error('无效视图状态');context.rendererObstructed=value;context.rdp.setObstructed(value||context.modalDepth>0)})
   ipcMain.on('rdp:file-drag',(event,id)=>{try{check(event).rdp.startFileDrag(idOf(id))}catch{}})
+  guardedHandle('rdp:port-script',(event,input)=>{
+    const c=check(event),revision=c.revision,access=securityRevision
+    return c.rdpPorts.deliver(c.rdp,idOf(input.id),input.port,input.delivery,()=>requireCurrent(c,revision,access))
+  })
   guardedHandle('rdp:connect',async(event,value)=>{
    const context=check(event),revision=context.revision,accessRevision=securityRevision
    if(!value||typeof value!=='object')throw new Error('RDP 连接信息无效')
    const host=validHost(value.host)
-   if(host.protocol!=='rdp'||host.auth!=='password')throw new Error('请选择 RDP 密码主机')
+   if(value.keyLogin!==undefined||value.smartcard!==undefined||host.protocol!=='rdp'||host.auth!=='password')throw new Error('请选择 RDP 密码主机')
    if(value.password!==undefined&&(typeof value.password!=='string'||value.password.length>4096)||value.useSaved!==undefined&&typeof value.useSaved!=='boolean'||value.remember!==undefined&&typeof value.remember!=='boolean'||value.useSaved&&(value.password!==undefined||value.remember))throw new Error('RDP 认证信息无效')
    let password:string|undefined
    try{

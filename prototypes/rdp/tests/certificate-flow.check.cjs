@@ -39,6 +39,7 @@ async function bridge(t, base, settings = {}) {
       this.webContents = new EventEmitter()
       Object.assign(this.webContents, { mainFrame: { url: pathToFileURL(join(root, '.generated/renderer/index.html')).href }, isDestroyed: () => false, send: (_channel, value) => events.push(copy(value)), setWindowOpenHandler() {}, setIgnoreMenuShortcuts() {} })
     }
+    isFullScreen() { return false }
     isDestroyed() { return false }
     isMinimized() { return false }
     isFocused() { return focused }

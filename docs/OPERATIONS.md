@@ -6,8 +6,8 @@ SSH 终端登录成功后，右侧默认展开「运维工具」列表。各子�
 
 | 工具 | 操作与统计口径 |
 | --- | --- |
-| 账户管理 | 「初始化账户」和「清理用户」从此处分开进入，返回后回到运维工具首页。权限与操作范围见[账户说明](CREDENTIALS.md#初始化-linux-账户)。 |
-| systemd | 从 systemd 读取服务和定时器，失败项优先。可按名称筛选、查看最近 15 分钟、1 小时或 24 小时范围内的最近 100 行 journal 日志，开启跟踪时每两秒更新。选中单元后可点击主配置文件或已加载的 drop-in 路径，通过当前会话在 SFTP 右栏预览。 |
+| 账户管理 | 「配置安全登录」和「清理用户」从此处分开进入，返回后回到运维工具首页。权限与操作范围见[账户说明](CREDENTIALS.md#初始化-linux-账户)。 |
+| systemd | 远端缺少 systemctl 时可在此安装 systemd 软件包。使用 systemd 启动的主机可读取服务和定时器，失败项优先。可按名称筛选、查看最近 15 分钟、1 小时或 24 小时范围内的最近 100 行 journal 日志，开启跟踪时每两秒更新。选中单元后可点击主配置文件或已加载的 drop-in 路径，通过当前会话在 SFTP 右栏预览。 |
 | Supervisor | 通过 supervisorctl status 列出进程及状态。按程序、分组和实例名称匹配主配置或 [include] 中的定义文件，点击路径在 SFTP 中预览。支持 /etc/supervisord.conf 与 /etc/supervisor/supervisord.conf；无法匹配时显示提示。 |
 | 磁盘占用 | 单个挂载点以容量卡片展示，多个挂载点使用可滚动列表，逐行显示容量和 inode 使用率。进入子目录后仍高亮所属挂载点；目录大小条以当前列表最大项为基准。选择挂载点或点击扫描后列出同一文件系统内的直属普通文件和子目录，子目录由 GNU du 汇总，普通文件按实际分配空间计量，合并按大小显示前 1000 项。右键可在 SFTP 中进入目录或定位并选中文件。普通账户登录后切换到 root，手动扫描可复用已核实的空闲 root Shell。其他情况下使用 SSH 登录账户扫描。支持取消和逐层查看；在 SFTP 中打开目录仍使用 SSH 登录账户，切回原终端时保留磁盘浏览路径、扫描结果和选中项。 |
 | Docker 容器 | 通过服务器上的 Docker CLI 及本地 Unix socket 读取容器，按 Compose 项目分组。支持查看镜像、退出码、重启次数及最近 50、100 或 200 行日志。 |
@@ -19,17 +19,23 @@ SSH 终端登录成功后，右侧默认展开「运维工具」列表。各子�
 
 ## 软件管理
 
-SSH 会话右栏的「软件管理」标签位于扳手右侧。打开即可查看 Docker、Nginx、MySQL、PostgreSQL、Redis 和 Supervisor 的安装状态。点选卡片可查看已装包、选择目标版本、安装、升级或降级；Docker 默认包含 Compose 插件。安装和卸载均需要当前终端的 root 权限。普通用户可查看已装软件及可选版本；在终端执行 su 后点击右上角刷新，即可提交安装或卸载。账户管理、防火墙和软件管理共用同一张 root 权限提示卡。完成后可刷新软件状态。
+SSH 会话右栏的「常用软件」提供部署和状态查询。Docker、Nginx 和 Supervisor 使用远端系统的 APT 或 DNF；Docker 安装包含 Compose 插件。从官方软件源选择版本并确认后，直接以 root 登录时，安装在独立 SSH 通道执行，最近的安装输出显示在软件面板。通过 su 提权时，安装进度显示在当前终端。卸载时可逐项选择软件包，在终端确认包管理器列出的变更。安装和卸载需要空闲的 root 终端。
 
-卸载前可逐项勾选包名和版本。提交时重新核对当前主机已装版本，使用包管理器的 remove 操作，关闭自动清理依赖；最终事务及受影响的依赖以终端显示为准。
+Docker Engine 和 Supervisor 安装后直接进入管理页，可查看版本、启动、停止、重启、生成配置或卸载。管理页优先使用 systemd 单元，在未运行 systemd 的主机上使用软件包提供的启动脚本。Docker 运行时可查看容器和日志，Supervisor 运行时可查看受管进程及配置文件。停止和重启前需要确认，操作后自动刷新服务状态。
 
-「生成配置」根据所选软件生成可复制或保存到本机的 UTF-8 文件。Docker 可设置日志大小，Nginx、MySQL、PostgreSQL、Redis 可设置本机监听端口，Supervisor 可填写程序名称和可执行文件绝对路径。生成的内容供管理员审阅和部署。
+Nginx 的状态和启停、重启、重载均由 systemctl 管理 nginx.service。启动、重启和重载前会先运行 nginx -t。主机缺少 systemd 或服务单元时，面板显示原因，仍可查看可读取的配置。
+
+### 数据库容器
+
+MySQL、PostgreSQL 和 Redis 仅通过 Docker Compose 部署。先在远端主机安装 Docker Engine 和 Compose 插件，再选官方镜像版本和本机监听端口。端口绑定远端主机的 `127.0.0.1`，MySQL 默认 3306、PostgreSQL 默认 5432、Redis 默认 6379。
+
+项目目录为 `/etc/termdesk/databases/<产品 ID>/`（`mysql`、`postgresql` 或 `redis`）。部署生成 `compose.yaml` 和仅 root 可读的 `.env`，数据库密码保存在 `DB_PASSWORD` 中。MySQL 管理账号为 `root`，PostgreSQL 为 `postgres`，Redis 使用默认用户。数据挂载在项目的 `data/`。移除容器保留数据与凭据，重新部署有数据的项目须选择原镜像版本。
+
+列表包括已停止的容器。可移除由 TermDesk 创建的对应容器。已有系统包和独立部署的数据库保留原样。查看或复制配置时不会显示真实密码。
 
 ### 软件版本来源
 
-打开软件详情时，TermDesk 根据远端 Ubuntu、Debian、Rocky Linux 或 CentOS Stream 的发行版本和原生架构，自动同步官方仓库索引。发行版包使用对应发行版官方仓库，Docker 使用 Docker 官方仓库，EL 的 Supervisor 使用 Fedora EPEL。Debian amd64 的 MySQL 使用 Oracle MySQL 8.4 LTS 仓库，Debian ARM64 缺少对应的 MySQL Server APT 包时会提示架构限制。发行版停止维护或官方仓库无法连通时显示查询错误。
-
-查询和安装使用同一份官方源规则，保留包签名校验。仓库配置和元数据缓存按用户、发行版、架构与仓库组合隔离，APT 索引和 DNF 元数据通常复用一小时。选定版本并确认后，TermDesk 核对版本，在当前终端自动提交非交互安装，提交前再次确认当前 Shell 为 root。收到包管理器成功回执后，详情页自动刷新版本和安装状态。卸载仍沿用包管理器的交互确认。PostgreSQL 安装另一个主版本后，数据库集群迁移需要另行安排。
+包安装支持 Ubuntu、Debian、Rocky Linux 和 CentOS Stream。查询与安装使用相同的官方仓库与签名校验。数据库使用 Docker Hub 的官方镜像。[MySQL](https://hub.docker.com/_/mysql) · [PostgreSQL](https://hub.docker.com/_/postgres) · [Redis](https://hub.docker.com/_/redis)
 
 ## Linux 参数优化
 

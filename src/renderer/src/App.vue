@@ -140,13 +140,16 @@ const editing = ref(false), groupDialog = ref(false), deleting = ref(false), rem
 const renamingGroup = ref('')
 const removingGroup = ref('')
 const groupRemovalBusy = ref(false)
-const draft = reactive<Host>({ id: '', name: '', address: '', protocol:'ssh',domain:'',port: 22, username: 'root', group: '', tags: [], favorite: false, auth: 'key', note: '' })
+const removeGroupHosts = ref(false)
+const draft = reactive<Host>({ id: '', name: '', address: '', protocol:'ssh',domain:'',port: 22, username: 'root', group: '', tags: [], favorite: false, auth: 'password', note: '' })
 const tagText = ref(''), editingId = ref('')
 const rows = computed(() => groupRows(workspace.value.groups))
+const nameOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+const sidebarGroups = computed(() => groupRows(workspace.value.groups, nameOrder))
 const byGroup = computed(() => new Map(rows.value.map(row => [row.id, row])))
 const groupParent = ref('')
 const folded = ref(new Set<string>())
-const visibleGroups = computed(() => rows.value.filter(row => row.lineage.slice(0, -1).every(id => !folded.value.has(id))))
+const visibleGroups = computed(() => sidebarGroups.value.filter(row => row.lineage.slice(0, -1).every(id => !folded.value.has(id))))
 const branches = computed(() => new Set(rows.value.map(row => row.parent)))
 const groupCounts = computed(() => {
   const counts = new Map<string, number>()
@@ -171,7 +174,14 @@ function matchesGroup(id: string) {
   return id === group.value || Boolean(byGroup.value.get(id)?.lineage.includes(group.value))
 }
 const serialPath = ref(''), serialSettings = ref({...defaultSerialSettings})
-const protocolOptions=[{value:'ssh',label:'SSH'},{value:'rdp',label:'RDP'},{value:'serial',label:'串口'}]
+type HostProtocol = NonNullable<Host['protocol']>
+const createHostDialogs = [
+ { value:'ssh', label:'SSH', title:'新增 Linux SSH' },
+ { value:'rdp', label:'RDP', title:'新增 Windows RDP' },
+ { value:'serial', label:'串口', title:'新增串口' }
+] as const
+const hostDialogs = [...createHostDialogs, { value:'edit', title:'编辑主机' }] as const
+const hostDialogMode = ref<HostProtocol | 'edit'>('ssh')
 const hostAuthOptions=computed(()=>draft.protocol==='rdp'?[{value:'password',label:'密码'}]:[{value:'key',label:'SSH 密钥'},{value:'password',label:'密码'}])
 function setProtocol(value:string) {
  if(value!=='ssh' && value!=='rdp' && value!=='serial')return
@@ -208,7 +218,15 @@ const rdpObstructed=computed(()=>editing.value||groupDialog.value||Boolean(remov
 watch(rdpObstructed,value=>{void window.termdesk?.rdp?.obstruct(value).catch(()=>{})},{flush:'sync'})
 let saveQueue = Promise.resolve()
 const quickTarget=computed(()=>parseQuickConnect(query.value))
-const filtered = computed(() => workspace.value.hosts.filter(h => matchesGroup(h.group) && ([h.name,h.address,h.username,...h.tags].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())||quickTarget.value&&matchesQuickConnect(h,quickTarget.value))))
+const filtered = computed(() => {
+  const search = query.value.trim().toLowerCase()
+  return workspace.value.hosts
+    .filter(host => matchesGroup(host.group) && (
+      [host.name, host.address, host.username, ...host.tags].join(' ').toLowerCase().includes(search)
+      || quickTarget.value && matchesQuickConnect(host, quickTarget.value)
+    ))
+    .sort((a, b) => nameOrder.compare(a.name, b.name))
+})
 const quickConnection=computed(()=>searchConnection(query.value,workspace.value.hosts,filtered.value,selected.value))
 const removingHost=computed(()=>workspace.value.hosts.find(host=>host.id===removingHostId.value))
 const active = computed(() => tabs.value.find(h => h.id === activeTab.value))
@@ -408,13 +426,20 @@ async function importPlatformServers(servers:VmrackServer[],target:string,protoc
 }
 function selectGroup(value: string) { group.value = value; selected.value = ''; navigate('hosts') }
 let editedHostSnapshot:string|undefined
-function openHost(h?: Host) {
+function openHost(protocol: HostProtocol, h?: Host) {
  if(hostSaving.value)return
+ hostDialogMode.value=h?'edit':protocol
  editedHostSnapshot=JSON.stringify(h)
  editingId.value=h?.id || ''
  serialPath.value=h?.protocol==='serial'?h.address:''
  serialSettings.value={...(h?.serial || defaultSerialSettings)}
- Object.assign(draft, {id:crypto.randomUUID(),name:'',address:'',protocol:'ssh',domain:'',port:22,username:'root',group:group.value,favorite:false,auth:'key',note:''},h,{tags:[...h?.tags || []]})
+ delete draft.serial
+ Object.assign(draft, {
+   id:crypto.randomUUID(),name:'',address:'',protocol,domain:'',group:group.value,favorite:false,note:'',
+   port:protocol==='ssh'?22:protocol==='rdp'?3389:0,
+   username:protocol==='ssh'?'root':protocol==='rdp'?'administrator':'',
+   auth:'password'
+ },h,{tags:[...h?.tags || []]})
  if(h?.protocol==='serial')draft.address=''
  tagText.value=draft.tags.join(', ')
  editing.value=true
@@ -548,11 +573,14 @@ function groupContents(name:string){
 function askRemoveGroup(name: string) {
   if (!loaded.value || loadFailed.value || !byGroup.value.has(name)) return
   groupDeleteSnapshot=groupContents(name)
+  removeGroupHosts.value = false
   removingGroup.value = name
 }
 async function removeGroup() {
   const name = removingGroup.value
   if (!name || groupRemovalBusy.value || securityState.locked && !securityPreview) return
+  const deleteHosts = removeGroupHosts.value
+  const hostCount = groupCounts.value.get(name) ?? 0
   groupRemovalBusy.value = true
   try {
     await persistHostWorkspace(() => {
@@ -563,12 +591,15 @@ async function removeGroup() {
       return {
         ...current,
         groups: current.groups.filter(value => !removed.has(groupId(value))),
-        hosts: current.hosts.map(host => removed.has(host.group) ? { ...host, group: '' } : host),
+        hosts: deleteHosts
+          ? current.hosts.filter(host => !removed.has(host.group))
+          : current.hosts.map(host => removed.has(host.group) ? { ...host, group: '' } : host),
       }
     })
     if (group.value && !byGroup.value.has(group.value)) selectGroup('')
+    if (selected.value && !libraryHost(selected.value)) selected.value = ''
     removingGroup.value = ''
-    notify('分组已删除')
+    notify(deleteHosts ? `已删除分组和 ${hostCount} 台主机配置` : '分组已删除')
   } catch(error) {
     notify(error instanceof Error?error.message:'删除分组失败，请重试', 'error')
   } finally {
@@ -577,7 +608,7 @@ async function removeGroup() {
 }
 function openGroup(parent = '') { groupParent.value = parent; renamingGroup.value = ''; groupName.value = ''; groupDialog.value = true }
 function libraryHost(id:string){return workspace.value.hosts.find(host=>host.id===id)}
-function editLibraryHost(id:string){const host=libraryHost(id);if(host){selected.value=id;openHost(host)}}
+function editLibraryHost(id:string){const host=libraryHost(id);if(host){selected.value=id;openHost(host.protocol ?? 'ssh',host)}}
 function restoreHostFocus(event:Event){if(!event.defaultPrevented&&!active.value&&page.value==='hosts'&&hostLibraryView.value?.focusHost(selected.value))event.preventDefault()}
 function connectLibraryHost(id:string){const host=libraryHost(id);if(host)openTerminal(host)}
 async function openLibraryWindow(id:string){const host=libraryHost(id);if(host)await duplicateHostWindow(host)}
@@ -711,12 +742,12 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
         <div class="host-group-row">
           <button class="group-select" :class="{ selected: group === '' && page === 'hosts' && !activeTab }" @click="selectGroup('')"><Folder /><span class="group-text">未分组</span><span class="count">{{ workspace.hosts.filter(h => !h.group).length }}</span></button>
         </div>
-        <div v-for="(row,i) in visibleGroups" :key="row.id" class="host-group-row" :style="{'--group-indent':(row.lineage.length-1)*12+'px'}">
+        <div v-for="row in visibleGroups" :key="row.id" class="host-group-row" :style="{'--group-indent':(row.lineage.length-1)*12+'px'}">
           <button v-if="branches.has(row.id)" class="group-fold" :aria-label="(folded.has(row.id)?'展开':'收起')+row.path" :aria-expanded="!folded.has(row.id)" @click="toggleGroup(row.id)"><ChevronRight :class="{expanded:!folded.has(row.id)}"/></button>
           <DropdownMenu context appearance="hosts"
             :items="[{id:'child',label:'新建子分组',icon:Plus,disabled:loadFailed || row.lineage.length >= MAX_GROUP_DEPTH,reason:'分组最多支持五级'}, {id:'rename',label:'编辑分组',icon:Pencil,disabled:loadFailed}, {id:'remove',label:'删除分组',icon:Trash2,danger:true,separatorBefore:true,disabled:loadFailed}]"
             @select="groupMenuAction(row,$event)" @close-auto-focus="event => { if (groupDialog || removingGroup) event.preventDefault() }">
-            <button class="group-select" :class="{ selected: page==='hosts' && group === row.id && !activeTab }" :title="row.path" aria-haspopup="menu" aria-keyshortcuts="Shift+F10" @click="selectGroup(row.id)"><Folder :class="'folder-'+i"/><span class="group-text">{{ row.name }}</span><span class="count">{{ groupCounts.get(row.id) || 0 }}</span></button>
+            <button class="group-select" :class="{ selected: page==='hosts' && group === row.id && !activeTab }" :title="row.path" aria-haspopup="menu" aria-keyshortcuts="Shift+F10" @click="selectGroup(row.id)"><Folder/><span class="group-text">{{ row.name }}</span><span class="count">{{ groupCounts.get(row.id) || 0 }}</span></button>
           </DropdownMenu>
         </div>
       </nav>
@@ -735,7 +766,10 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
       <div v-show="false" class="sftp-connection-owners"><ConnectionView v-for="entry in sftpConnections" :key="entry.id" :ref="view=>setConnectionView(entry.id,view)" :host="entry.host" sftp-only :active="false" :visible="!securityState.locked&&pendingSftpTabs[entry.owner]===entry.id&&page==='sftp'&&!activeTab" :connection-target="pendingSftpTabs[entry.owner]===entry.id?sftpConnectionTargets[entry.owner]||undefined:undefined" :vault-revision="vaultRevision" :groups="rows" @host="updateConnectionHost(entry.id,$event)" @session="recordSession(entry.id,$event)" @state="recordState(entry.id,$event)" @close="closeConnection(entry.id)"/></div>
       <template v-if="!active && page === 'hosts'">
         <div class="library-controls"><HostSearchConnect ref="hostSearch" v-model="query" :can-connect="Boolean(query.trim())" @connect="connectSearch"/>
-        <div class="library-actions"><Button @click="openHost()"><Plus />新建主机</Button><div class="view-switch" aria-label="显示方式"><button :class="{ active: layout === 'grid' }" aria-label="卡片视图" :aria-pressed="layout === 'grid'" @click="layout = 'grid'"><LayoutGrid /></button><button :class="{ active: layout === 'list' }" aria-label="列表视图" :aria-pressed="layout === 'list'" @click="layout = 'list'"><List /></button></div></div></div>
+        <div class="library-actions host-library-actions">
+          <div class="host-create-actions" role="group" aria-label="新增连接">
+            <Button v-for="item in createHostDialogs" :key="item.value" :disabled="loadFailed" aria-haspopup="dialog" @click="openHost(item.value)"><Plus aria-hidden="true"/>{{ item.title }}</Button>
+          </div><div class="view-switch" aria-label="显示方式"><button :class="{ active: layout === 'grid' }" aria-label="卡片视图" :aria-pressed="layout === 'grid'" @click="layout = 'grid'"><LayoutGrid /></button><button :class="{ active: layout === 'list' }" aria-label="列表视图" :aria-pressed="layout === 'list'" @click="layout = 'list'"><List /></button></div></div></div>
         <div class="hosts-body"><HostLibrary ref="hostLibraryView" :searching="Boolean(query.trim())" @clear-search="hostSearch?.clear()" :hosts="filtered" :groups="rows" :trail="groupTrail" @select-group="selectGroup" :selected="selected" :layout="layout==='list'?'list':'grid'" :connected-host-ids="[...connectedHosts]" :can-open-window="isDesktop" :readonly="loadFailed" @select="selected=$event" @connect="connectLibraryHost" @new-window="openLibraryWindow" @sftp="connectSftpHost" @edit="editLibraryHost" @move="moveLibraryHost" @copy="copyLibraryHost" @duplicate="copyLibraryHost($event)" @copy-link="copyHostLink" @remove="askRemoveHost"/></div>
       </template>
       <VmrackServers ref="vmrackPage" v-else-if="!active && page==='vmrack' && !securityState.locked" :hosts="workspace.hosts" :groups="hostGroupOptions" :commit="importPlatformServers" :readonly="loadFailed"/>
@@ -748,22 +782,38 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
   </div>
   <Tips :status="workspaceTip"/>
   <Dialog v-model:open="tabSearchOpen" title="切换连接" ><div class="tab-jump" @keydown.down.prevent="moveTabChoice(1)" @keydown.up.prevent="moveTabChoice(-1)" @keydown.enter.prevent="tabResults[tabChoice]&&jumpTab(tabResults[tabChoice]!.id)"><div class="tab-jump-search"><Search/><Input v-model="tabQuery" label="搜索连接标签" placeholder="搜索名称、地址或用户名…" maxlength="256"/></div><div class="tab-jump-results"><button v-for="(item,i) in tabResults" :key="item.id" class="tab-jump-row" :class="{highlighted:tabChoice===i}" :aria-label="`切换到 ${item.name}`" @mouseenter="tabChoice=i" @click="jumpTab(item.id)"><FolderSync v-if="item.id==='sftp'"/><Server v-else-if="item.id==='library'"/><span v-else class="status-dot" :class="{online:sessionStates[item.id]==='connected'}"/><span><strong>{{item.name}}</strong><small>{{item.detail}}</small></span><Check v-if="activeTab===item.id||!activeTab&&(item.id==='sftp'?page==='sftp':item.id==='library'&&page!=='sftp')"/></button><p v-if="!tabResults.length" class="terminal-tool-hint">没有匹配的已打开标签</p></div></div></Dialog>
-  <Dialog :open="editing && !preparingHostEdit" @update:open="editing = $event" wide :title="editingId ? '编辑主机' : '新建主机'" :busy="hostSaving" @close-auto-focus="restoreHostFocus"><form id="host-form" class="host-form" @submit.prevent="saveHost"><fieldset :disabled="hostSaving" style="display:contents"><label>主机名称<Input v-model="draft.name" label="主机名称" placeholder="例如：api-server-01" maxlength="256"/></label><div :class="draft.protocol==='serial'?'form-row':'form-row host-endpoint-row'"><template v-if="draft.protocol!=='serial'"><label>主机地址 <span>*</span><Input v-model="draft.address" label="主机地址" placeholder="IP 地址或域名" required maxlength="256"/></label><label>端口 <span>*</span><input v-model="draft.port" class="input" aria-label="端口" type="number" min="1" max="65535" required/></label></template><label>协议<Select :model-value="draft.protocol||'ssh'" :options="protocolOptions" label="连接协议" @update:model-value="setProtocol"/></label></div>
+  <Dialog v-for="dialog in hostDialogs" :key="dialog.value"
+    :open="editing && hostDialogMode === dialog.value && !preparingHostEdit" @update:open="editing = $event"
+    wide :title="dialog.title" :busy="hostSaving" @close-auto-focus="restoreHostFocus">
+    <form :id="'host-form-'+dialog.value" class="host-form" @submit.prevent="saveHost"><fieldset :disabled="hostSaving" style="display:contents"><label>主机名称<Input v-model="draft.name" label="主机名称" :placeholder="draft.protocol==='serial'?'例如：调试串口':draft.protocol==='rdp'?'例如：win-server-01':'例如：api-server-01'" maxlength="256"/></label><div v-if="dialog.value==='edit' || draft.protocol!=='serial'" class="form-row" :class="{'host-endpoint-row':dialog.value==='edit' && draft.protocol!=='serial', 'host-create-endpoint':dialog.value!=='edit'}"><template v-if="draft.protocol!=='serial'"><label>主机地址 <span>*</span><Input v-model="draft.address" label="主机地址" placeholder="IP 地址或域名" required maxlength="256"/></label><label>端口 <span>*</span><input v-model="draft.port" class="input" aria-label="端口" type="number" min="1" max="65535" required/></label></template><label v-if="dialog.value==='edit'">协议<Select :model-value="draft.protocol||'ssh'" :options="[...createHostDialogs]" label="连接协议" @update:model-value="setProtocol"/></label></div>
     <SerialHostFields v-if="draft.protocol==='serial'" v-model:path="serialPath" v-model:settings="serialSettings"/>
-    <template v-else><HostCredentialPicker :items="hostCredentials.items.value.filter(item=>draft.protocol!=='rdp'||item.kind==='password')" :model-value="hostCredentials.choice.value" :loading="hostCredentials.loading.value" :available="hostCredentials.available.value" :error="hostCredentials.error.value" :current-id="hostCredentials.currentId.value" :disabled="hostSaving||draft.id.startsWith('demo-')" @update:model-value="hostCredentials.choose" @retry="hostCredentials.refresh"/>
-    <HostAlternateKeys :primary="hostCredentials.choice.value" :items="hostCredentials.items.value" :model-value="hostCredentials.alternates.value" :disabled="hostSaving" @update:model-value="hostCredentials.chooseAlternates"/>
+    <template v-else>
+    <HostCredentialPicker :items="hostCredentials.items.value.filter(item=>draft.protocol!=='rdp'||item.kind==='password')" :model-value="hostCredentials.choice.value" :loading="hostCredentials.loading.value" :available="hostCredentials.available.value" :error="hostCredentials.error.value" :current-id="hostCredentials.currentId.value" :disabled="hostSaving||draft.id.startsWith('demo-')" @update:model-value="hostCredentials.choose" @retry="hostCredentials.refresh"/>
+    <HostAlternateKeys v-if="draft.protocol!=='rdp'" :primary="hostCredentials.choice.value" :items="hostCredentials.items.value" :model-value="hostCredentials.alternates.value" :disabled="hostSaving" @update:model-value="hostCredentials.chooseAlternates"/>
     <div class="form-row host-manual-credentials">
       <label>用户名 <span>*</span><Input v-model="draft.username" label="用户名" required maxlength="256" :readonly="Boolean(hostCredentials.choice.value)"/></label>
-      <label v-if="hostCredentials.choice.value">认证方式<Input :model-value="savedAuthLabel(hostCredentials.choice.value,draft.auth)" label="认证方式" readonly/></label>
+      <label v-if="draft.protocol!=='rdp'&&hostCredentials.choice.value">认证方式<Input :model-value="savedAuthLabel(hostCredentials.choice.value,draft.auth)" label="认证方式" readonly/></label>
       <label v-else-if="draft.protocol!=='rdp'">认证方式<Select :model-value="draft.auth" :options="hostAuthOptions" label="认证方式" :disabled="hostSaving" @update:model-value="setHostAuth"/></label>
       <label v-if="draft.protocol==='rdp'">域<Input :model-value="draft.domain||''" @update:model-value="draft.domain=$event" label="RDP 域" placeholder="默认域" maxlength="256" autocomplete="off"/></label>
     </div>
-    </template><label>分组<Select v-model="draft.group" :options="hostGroupOptions" label="分组" :disabled="hostSaving"/></label><label>标签<Input v-model="tagText" label="标签" placeholder="用逗号分隔，例如：API, Ubuntu"/></label><label>备注<textarea v-model="draft.note" class="input" rows="3" maxlength="4000" placeholder="记录这台主机的用途…"/></label></fieldset></form><template #footer><Button :disabled="hostSaving" @click="editing = false">取消</Button><Button variant="primary" type="submit" form="host-form" :disabled="hostSaving||hostCredentials.loading.value">{{hostSaving?'保存中…':'保存主机'}}</Button></template></Dialog>
+    </template><label>分组<Select v-model="draft.group" :options="hostGroupOptions" label="分组" :disabled="hostSaving"/></label><label>标签<Input v-model="tagText" label="标签" placeholder="用逗号分隔，例如：API, Ubuntu"/></label><label>备注<textarea v-model="draft.note" class="input" rows="3" maxlength="4000" placeholder="记录这台主机的用途…"/></label></fieldset></form><template #footer><Button :disabled="hostSaving" @click="editing = false">取消</Button><Button variant="primary" type="submit" :form="'host-form-'+dialog.value" :disabled="hostSaving||hostCredentials.loading.value">{{hostSaving?'保存中…':'保存主机'}}</Button></template></Dialog>
   <Dialog v-model:open="groupDialog"  :busy="saving" :title="renamingGroup ? '编辑分组' : '新建分组'"><form id="group-form" class="host-form" @submit.prevent="saveGroup"><label>上级分组<Select v-model="groupParent" :options="parentOptions" label="上级分组"/></label><label>分组名称<Input v-model="groupName" label="分组名称" placeholder="例如：生产环境" required maxlength="256"/></label></form><template #footer><Button :disabled="saving" @click="groupDialog = false">取消</Button><Button variant="primary" :disabled="saving" type="submit" form="group-form">{{ renamingGroup ? '保存' : '创建分组' }}</Button></template></Dialog>
   <Dialog :open="Boolean(removingGroup)" title="删除分组" :busy="groupRemovalBusy" @update:open="open => { if (!open) removingGroup = '' }">
-    <p>确定删除「{{ byGroup.get(removingGroup)?.path }}」{{ branches.has(removingGroup) ? '及其所有子分组' : '' }}吗？其中的主机将移到“未分组”。</p>
-    <template #footer><Button :disabled="groupRemovalBusy" @click="removingGroup = ''">取消</Button><Button variant="destructive" :disabled="groupRemovalBusy" @click="removeGroup">删除分组</Button></template>
+    <p>确定删除「{{ byGroup.get(removingGroup)?.path }}」{{ branches.has(removingGroup) ? '及其所有子分组' : '' }}吗？</p>
+    <template v-if="groupCounts.get(removingGroup)">
+      <label class="group-removal-option">
+        <input v-model="removeGroupHosts" type="checkbox" :disabled="groupRemovalBusy"/>
+        同时删除组内全部 {{ groupCounts.get(removingGroup) }} 台主机配置
+      </label>
+      <p class="form-hint">{{ removeGroupHosts ? '已有连接和凭据会保留。' : '主机将移到“未分组”。' }}</p>
+    </template>
+    <template #footer><Button :disabled="groupRemovalBusy" @click="removingGroup = ''">取消</Button><Button variant="destructive" :disabled="groupRemovalBusy" @click="removeGroup">{{ removeGroupHosts ? '删除分组和主机配置' : '删除分组' }}</Button></template>
   </Dialog>
   <Dialog v-model:open="deleting" :busy="saving" title="删除主机配置" @close-auto-focus="restoreHostFocus"><p>确定删除「{{ removingHost?.name }}」吗？已有终端和凭据会保留。</p><template #footer><Button :disabled="saving" @click="deleting = false">取消</Button><Button variant="destructive" :disabled="saving" @click="removeHost">删除配置</Button></template></Dialog>
 </div>
 </template>
+
+<style scoped>
+.group-removal-option { display: flex; align-items: center; gap: 8px; margin: 14px 0 6px; }
+.group-removal-option input { margin: 0; accent-color: var(--primary); }
+</style>

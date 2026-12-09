@@ -1,1 +1,1 @@
-export const accountToolNames = { init:'初始化账户', cleanup:'清理用户' } as const
+export const accountToolNames = { init:'配置安全登录', cleanup:'清理用户' } as const

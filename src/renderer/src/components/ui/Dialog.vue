@@ -15,7 +15,7 @@ const props = defineProps<{
   open: boolean;
   title: string;
   titleIcon?: Component;
-  appearance?: 'credential';
+  appearance?: 'credential' | 'signing';
   description?: string;
   wide?: boolean;
   busy?: boolean;
@@ -56,7 +56,7 @@ onBeforeUnmount(hideScrollbar);
       ><DialogOverlay class="dialog-overlay" :class="{ 'dialog-contained-overlay': container, 'credential-overlay': appearance === 'credential' }" /><DialogContent
         v-bind="description ? {} : { 'aria-describedby': undefined }"
         class="dialog-content"
-        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential' }"
+        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential', 'signing-dialog': appearance === 'signing' }"
         @open-auto-focus="emit('open-auto-focus', $event)"
         @close-auto-focus="closeAutoFocus"
  @pointer-down-outside="$event.preventDefault()"
@@ -93,6 +93,17 @@ onBeforeUnmount(hideScrollbar);
 .dialog-contained-content .dialog-close{color:var(--dialog-foreground,var(--foreground))}
 .dialog-contained-content .dialog-body{padding:28px;font-size:14px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-wrap}
 @media(max-width:540px){.dialog-contained-content{width:calc(100% - 24px);max-height:calc(100% - 24px);border-radius:14px}.dialog-contained-content .dialog-header,.dialog-contained-content .dialog-body{padding:20px}}
+
+.signing-dialog.dialog-contained-content {
+  width:min(444px, calc(100% - 24px)); border:1px solid var(--border); border-radius:15px;
+  box-shadow:0 16px 40px rgb(0 0 0 / 24%);
+}
+.signing-dialog .dialog-header { align-items:center; padding:22px 24px 0; background:transparent; }
+.signing-dialog .dialog-title { font-size:20px; font-weight:650; }
+.signing-dialog .dialog-title svg { width:36px; height:36px; padding:6px; border-radius:9px; background:var(--primary-soft); }
+.signing-dialog .dialog-body { padding:16px 24px 0; white-space:normal; }
+.signing-dialog .dialog-footer { display:flex; justify-content:flex-end; gap:8px; padding:13px 24px 15px; border-top:1px solid var(--border); }
+.signing-dialog .dialog-footer :deep(.button) { min-height:34px; height:auto; padding-inline:15px; }
 
 .credential-overlay {
   background: light-dark(rgb(96 108 126 / 38%), var(--overlay));

@@ -1,5 +1,11 @@
 # TermDesk 项目约定
 
+## 调试日志
+
+- 用户反馈故障时，先看当前项目的 `logs/termdesk-debug.log`（例如 `tail -n 200 logs/termdesk-debug.log`），必要时接着查看上一份 `logs/termdesk-debug.log.1`。按复现时间、窗口和会话定位，使用相同的 `request` 对照 IPC 开始、完成或失败。先查日志和对应实现，再请用户补充尚缺的复现信息。
+- 用 `npm run dev` 或 `start-termdesk.command` 启动桌面调试版时，运行日志应实时显示在启动命令所在的终端，以 `[TermDesk]` 开头，并同步写入上述文件。日志每份约 2 MiB，保留上一份。没有对应运行记录时，从调试版复现并查看新增日志。
+- 新增日志记录操作名、阶段、耗时、错误分类和必要的代码位置。禁止输出密码、PIN、Token、密钥材料、终端输入输出、剪贴板、文件正文或原始 IPC 参数和返回值。
+
 ## 操作提示
 
 - 所有页面、侧栏和弹窗的临时操作反馈统一调用 `src/renderer/src/tips.ts` 的 `notify`。由全局 `Tips.vue` 在窗口底部居中悬浮显示。提示出现和消失时，按钮、表单和列表的位置应保持稳定。

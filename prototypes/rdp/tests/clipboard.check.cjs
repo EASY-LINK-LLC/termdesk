@@ -105,6 +105,27 @@ test('local file offers use canonical paths and safe names, without deleting sou
   assert.equal(await fs.readFile(path.join(directory, 'data.txt'), 'utf8'), 'source fixture')
 })
 
+test('polling preserves a script offer across focus changes until the local clipboard changes', async t => {
+  const f = await fixture(t), script = path.join(f.root, 'Setup-TermDeskGateway.ps1')
+  await fs.writeFile(script, 'fixture')
+  const transfer = f.controller.toRemote(f.session, [script])
+  const offer = await packet(f, 'clipboard-set')
+  const polling = f.controller.poll()
+  await f.controller.observe(f.session, { type: 'clipboard-published', generation: offer.generation, success: true })
+  await transfer
+  await polling
+  f.controller.activate(null)
+  f.controller.activate(f.session)
+  await f.controller.poll()
+  assert.equal(f.sent.filter(p => p.type === 'clipboard-set').length, 1)
+  f.setText('new local copy')
+  const nextPoll = f.controller.poll()
+  const next = await packet(f, 'clipboard-set', f.sent.length)
+  assert.equal(next.text, 'new local copy')
+  await f.controller.observe(f.session, { type: 'clipboard-published', generation: next.generation, success: true })
+  await nextPoll
+})
+
 test('local drop validation rejects roots, traversal, symlinks, unsupported nodes and excessive size', async t => {
   const f = await fixture(t), directory = path.join(f.root, 'source'), file = path.join(f.root, 'source.txt')
   await fs.mkdir(directory); await fs.writeFile(file, 'source')

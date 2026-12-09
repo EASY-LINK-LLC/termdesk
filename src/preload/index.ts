@@ -23,6 +23,7 @@ const api: DesktopApi = {
   },
   fido:{removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),manage:request=>ipcRenderer.invoke('fido:manage',request)},
   rdp:{
+    portScript:(id,port,delivery)=>ipcRenderer.invoke('rdp:port-script',{id,port,delivery}),
     info:()=>ipcRenderer.invoke('rdp:info'),connect:input=>ipcRenderer.invoke('rdp:connect',input),
     activate:id=>ipcRenderer.invoke('rdp:activate',id),bounds:input=>ipcRenderer.invoke('rdp:bounds',input),close:id=>ipcRenderer.invoke('rdp:close',id),
     command:input=>ipcRenderer.invoke('rdp:command',input),input:value=>ipcRenderer.invoke('rdp:input',value),releaseInput:id=>ipcRenderer.invoke('rdp:release-input',id),

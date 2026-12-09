@@ -40,7 +40,8 @@ class SoftwareCatalog(unittest.TestCase):
         self.assertEqual(choice["packages"], {"docker.io": "28.0", "docker-compose-v2": "2.40"})
         self.assertEqual(choice["action"], "complete")
 
-    def test_inventory_uses_installed_state_and_native_architecture(self):
+    @patch.object(software, "database_inventory", return_value={})
+    def test_inventory_uses_installed_state_and_native_architecture(self, _db):
         patterns = dict.fromkeys(software.PRODUCTS, "never")
         patterns["nginx"] = "nginx(?:-core)?"
         rows = "nginx|1.26|arm64|installed\nnginx|1.25|i386|installed\nnginx-core|1.26|arm64|config-files\n"
@@ -50,7 +51,8 @@ class SoftwareCatalog(unittest.TestCase):
         self.assertEqual(inventory["products"]["nginx"], {"nginx": "1.26"})
         self.assertEqual(inventory["products"]["docker"], {})
 
-    def test_rpm_inventory_preserves_nonzero_epoch(self):
+    @patch.object(software, "database_inventory", return_value={})
+    def test_rpm_inventory_preserves_nonzero_epoch(self, _db):
         patterns = dict.fromkeys(software.PRODUCTS, "never")
         patterns["nginx"] = "nginx"
         with patch.object(software.shutil, "which", side_effect=lambda name: name in ("rpm", "dnf")), \
@@ -59,6 +61,24 @@ class SoftwareCatalog(unittest.TestCase):
         self.assertEqual(inventory["products"]["nginx"], {"nginx": "2:1.26-1"})
 
     def test_only_requested_products(self):
-        self.assertEqual(set(software.PRODUCTS), {"docker", "nginx", "mysql", "postgresql", "redis", "supervisor"})
+        self.assertEqual(set(software.PRODUCTS), {"docker", "nginx", "supervisor", "systemd"})
         with self.assertRaisesRegex(ValueError, "未知软件"):
             software.catalog("caddy")
+
+    def test_inventory_lists_managed_and_external_containers_including_stopped(self):
+        rows = "\n".join(["1|termdesk-mysql|mysql:8.4|running|mysql",
+                          "2|external|docker.io/library/postgres:17|exited|",
+                          "3|unrelated|registry.test:5000/redis:8|running|",
+                          "4|cache|redis:8|running|"])
+        with patch.object(software.shutil, "which", side_effect=lambda name: name=="docker"), patch.object(software, "query", return_value=rows):
+            db = software.database_inventory()["containers"]
+        self.assertTrue(db["mysql"][0]["managed"])
+        self.assertEqual(db["postgresql"][0]["state"], "exited")
+        self.assertFalse(db["postgresql"][0]["managed"])
+        self.assertEqual([c["name"] for c in db["redis"]], ["cache"])
+
+    def test_inventory_does_not_wake_a_stopped_socket_activated_engine(self):
+        with patch.object(software.os.path, "isdir", return_value=True), patch.object(software.shutil, "which", return_value=True), \
+             patch.object(software, "query", side_effect=["active\n", "inactive\n"]) as query:
+            self.assertIn("启动 Docker", software.database_inventory()["error"])
+            self.assertTrue(all(call.args[0][0]=="systemctl" for call in query.call_args_list))

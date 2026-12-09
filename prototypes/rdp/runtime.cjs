@@ -18,6 +18,25 @@ const sessions = new Map()
 const children = new Set()
 let suspended = false, disposed = false, selectedSessionId = null, certificateOwner = null
 let clipboardController, fileDrags, certificateTrust
+// The native window can already be fullscreen before a session is selected.
+let windowFullscreen = window.isFullScreen()
+let fullscreenSession = null
+function publishFullscreen(session) {
+  const enabled = Boolean(windowFullscreen && active(session))
+  if (Boolean(session.fullscreen) === enabled) return
+  session.fullscreen = enabled
+  emit({ id: session.id, type: 'fullscreen', enabled })
+}
+function setWindowFullscreen(enabled) {
+  windowFullscreen = enabled
+  if (!enabled) fullscreenSession = null
+  for (const session of sessions.values()) publishFullscreen(session)
+}
+function restoreSessionWindow() {
+  if (!fullscreenSession) return
+  fullscreenSession = null
+  if (!window.isDestroyed()) window.setFullScreen(false)
+}
 function inputFocused(session) {
   return active(session) && session.state === 'connected' && (process.platform === 'win32' ? session.inputCaptured === true : session.focused && window.isFocused())
 }
@@ -118,6 +137,7 @@ function state(session, value, code) {
   if (session.closing) return
   const safeCode = typeof code === 'string' && Object.hasOwn(messages, code) ? code : nativeReasonCode(code) ?? (['error', 'certificate-required'].includes(value) ? 'native-error' : undefined)
   const message = messages[safeCode] ?? (safeCode?.startsWith('rdp-disconnected-') ? `RDP 连接已断开（系统代码 ${safeCode.slice('rdp-disconnected-'.length)}）。` : safeCode?.startsWith('activex-fatal-') ? `Windows RDP 控件发生错误（系统代码 ${safeCode.slice('activex-fatal-'.length)}）。` : undefined)
+  if (session.id === fullscreenSession && value !== 'connected') restoreSessionWindow()
   session.state = value
   if (value !== 'connecting') clearTimeout(session.connectTimer)
   emit({ id: session.id, type: 'state', state: value, code: safeCode, message })
@@ -136,6 +156,7 @@ function hide(session) {
   refreshInputRouting()
 }
 function stop(session, announce = true) {
+  if (session.id === fullscreenSession) restoreSessionWindow()
   if (session.closing) return
   session.visible = false; session.focused = false; session.inputCaptured = false; session.dropAuthorized = false
   refreshInputRouting()
@@ -154,6 +175,7 @@ function stop(session, announce = true) {
 }
 function fail(session, code) { state(session, 'error', code); stop(session, false) }
 function applyBounds(session) {
+  publishFullscreen(session)
   // Windows child-HWND focus does not pass through Chromium's document.hasFocus().
   // The host separately checks the actual foreground root; this grants input
   // permission without programmatically stealing focus from local toolbar buttons.
@@ -239,6 +261,7 @@ function nativeEvent(session, event) {
   else if (event.type === 'activity' && active(session) && (session.focused || session.inputCaptured) && window.isFocused()) { activity(); emit({ id: session.id, type: 'activity' }) }
 }
 function setSuspended(value) {
+  if (value) restoreSessionWindow()
   suspended = value
   for (const session of sessions.values()) {
     send(session, { type: 'suspend', locked: value })
@@ -293,6 +316,8 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   
   listen(window, 'blur', () => { for (const session of sessions.values()) { session.inputCaptured = false; send(session, { type: process.platform === 'win32' ? 'sync-focus' : 'release-input' }); applyBounds(session) }; refreshInputRouting() })
   listen(window, 'focus', () => { for (const session of sessions.values()) applyBounds(session); refreshInputRouting(); void confirmPendingCertificate().catch(() => {}) })
+  listen(window, 'enter-full-screen', () => setWindowFullscreen(true))
+  listen(window, 'leave-full-screen', () => setWindowFullscreen(false))
   listen(window, 'minimize', () => { for (const session of sessions.values()) hide(session) })
   listen(window, 'restore', () => { for (const session of sessions.values()) applyBounds(session) })
   if (supported) {
@@ -310,7 +335,13 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   listen(screen, 'display-metrics-changed', () => { for (const session of sessions.values()) applyBounds(session) })
 
   register('info', info, true)
-  register('connect', value => {
+  register('connected', id => find(id).state === 'connected')
+  register('connected-port', id => {
+    const session = find(id)
+    if (session.state !== 'connected' || session.closing || !active(session)) throw new Error('请先打开已连接的远程桌面')
+    return session.port
+  })
+  function connect(value) {
     if (!info().available) throw new Error('backend-unavailable')
     if (sessions.size >= 4) throw new Error('session-limit')
     const request = connectRequest(value)
@@ -333,13 +364,16 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     request.password = ''; if (value && typeof value === 'object') value.password = ''
     session.connectTimer = setTimeout(() => fail(session, 'connect-timeout'), 45000)
     return { id }
-  })
+  }
+  register('connect', value => connect(value))
   register('activate', id => {
     if (id !== null) find(id)
+    if (fullscreenSession && id !== fullscreenSession) restoreSessionWindow()
     const previous = sessions.get(selectedSessionId)
     if (previous && previous.id !== id) { previous.certAbort?.abort(); hide(previous) }
     if (id !== null && selectedSessionId !== id) { const target = sessions.get(id); target.visible = false; target.focused = false; target.inputCaptured = false }
     selectedSessionId = id
+    if (previous && previous.id !== id) publishFullscreen(previous)
     if (id !== null) applyBounds(sessions.get(id))
     refreshInputRouting()
     void confirmPendingCertificate().catch(() => {})
@@ -347,6 +381,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   register('bounds', value => {
     const session = find(value?.id), [width, height] = window.getContentSize()
     const bounds = boundsRequest(value, { width, height })
+    if (!bounds.visible && fullscreenSession === session.id && !window.isMinimized()) restoreSessionWindow()
     if (session.visible && !bounds.visible) hide(session)
     Object.assign(session, bounds, { overlays: bounds.overlays }); applyBounds(session)
     refreshInputRouting()
@@ -356,7 +391,11 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   register('command', value => {
     const session = find(value?.id)
     if (!active(session) || !window.isFocused()) return
-    if (value.action === 'fullscreen') window.setFullScreen(!window.isFullScreen())
+    if (value.action === 'fullscreen') {
+      const enter = !window.isFullScreen()
+      if (enter) fullscreenSession = session.id
+      window.setFullScreen(enter)
+    }
     else if (value.action === 'ctrl-alt-del') {
       // This explicit local action is allowed even while its toolbar owns focus.
       send(session, { type: 'bounds', rect: nativeRect(session), ...nativeOverlays(session), visible: true, focused: true })

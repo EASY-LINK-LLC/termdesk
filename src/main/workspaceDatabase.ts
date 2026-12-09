@@ -6,12 +6,14 @@ import { SecurityManager, derive, minutes, password, seal, unseal, validateLegac
 import { SecureNative, validKey, validPair, type Pair, type HardwareKey } from './secureNative'
 import { parseRootPasswords, rootPasswordDocument, sameServer } from './hostRootPasswords'
 import { parseWorkspace } from '../shared/model'
-import type { SecurityState, LockMinutes } from '../shared/security'
+import { WorkspacePasswordError, type SecurityState, type LockMinutes } from '../shared/security'
 
 import { fidoDocument, parseFidoCredentials } from './fidoCredentials'
 
+import { rdpKeysDocument, parseRdpKeyProfiles } from '../shared/rdpKeys'
+
 const legacyFiles=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json'] as const
-const files = [...legacyFiles, fidoDocument, rootPasswordDocument, vmrackDocument] as const
+const files = [...legacyFiles, fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument] as const
 type FileName=typeof files[number]
 type PasswordAuth={mode:'password';salt:string;key:Sealed}
 type HardwareAuth={mode:'yubikey';keys:Pair;key:string}
@@ -37,6 +39,7 @@ function validate(s:Snapshot){
 function checkContent(name:FileName,text:string){
  if(Buffer.byteLength(text)>16_000_000)throw new Error('工作区记录超过容量限制')
  if(name==='credentials-v1.json'||name==='snippets-v1.json')validateLegacy(text,name)
+ else if(name===rdpKeysDocument)parseRdpKeyProfiles(text)
  else if(name===vmrackDocument)readVmrackRecord(text)
  else if(name===rootPasswordDocument)parseRootPasswords(text)
  else if(name===fidoDocument)parseFidoCredentials(text)
@@ -189,7 +192,7 @@ export class WorkspaceDatabase implements DocumentStore {
    password(value)
    if(this.failures)await new Promise(r=>setTimeout(r,Math.min(1000,this.failures*150)))
    const wrap=await derive(value,Buffer.from(s.auth.salt,'base64'))
-   try{key=unseal(s.auth.key,wrap,aad(s.id,'password'))}catch{this.failures++;throw new Error('主密码错误或数据库已损坏')}finally{wrap.fill(0)}
+   try{key=unseal(s.auth.key,wrap,aad(s.id,'password'))}catch{this.failures++;throw new WorkspacePasswordError('主密码错误或数据库已损坏')}finally{wrap.fill(0)}
   }else{
    const result=await this.native.hardware('open',signal,s.auth.keys,Buffer.from(s.auth.key,'base64'),Buffer.from(aad(s.id,'hardware')))
    if(typeof result!=='string')throw new Error('YubiKey 解锁失败')

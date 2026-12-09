@@ -114,7 +114,7 @@ void localFiles(){
  f.bridge.setEnabled(false);
  CLIPRDR_FILE_CONTENTS_REQUEST request{};request.streamId=7;request.listIndex=0;request.dwFlags=FILECONTENTS_RANGE;request.cbRequested=3;
  f.context.ServerFileContentsRequest(&f.context,&request);assert(f.lastFileFlags==CB_RESPONSE_OK&&std::string(f.lastFile.begin(),f.lastFile.end())=="fix");
- request.cbRequested=65537;f.context.ServerFileContentsRequest(&f.context,&request);assert(f.lastFileFlags==CB_RESPONSE_FAIL);
+ request.cbRequested=1024*1024;f.context.ServerFileContentsRequest(&f.context,&request);assert(f.lastFileFlags==CB_RESPONSE_OK&&std::string(f.lastFile.begin(),f.lastFile.end())=="fixture");
  request.cbRequested=8;request.dwFlags=FILECONTENTS_SIZE;f.context.ServerFileContentsRequest(&f.context,&request);assert(f.lastFileFlags==CB_RESPONSE_OK&&f.lastFile.size()==8&&f.lastFile[0]==7);
  request.dwFlags=FILECONTENTS_RANGE;request.cbRequested=2;request.nPositionLow=6;f.context.ServerFileContentsRequest(&f.context,&request);assert(f.lastFileFlags==CB_RESPONSE_OK&&f.lastFile.size()==1&&f.lastFile[0]=='e');
  f.bridge.setLocked(true);f.context.ServerFileContentsRequest(&f.context,&request);assert(f.lastFileFlags==CB_RESPONSE_FAIL);

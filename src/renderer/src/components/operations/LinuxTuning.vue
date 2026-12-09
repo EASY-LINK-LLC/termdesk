@@ -49,7 +49,8 @@ async function refresh(){
     algorithm.value=result.algorithm??''
     persist.value=!!result.savedAlgorithm&&result.savedAlgorithm===algorithm.value
     try {
-      const rows=await read(props.session,'services')
+      const {rows,status}=await read(props.session,'services')
+      if(status!=='ready')throw new Error(status==='missing'?'远端未安装 systemctl':'当前环境未运行 systemd')
       services.value=rows.map(row=>row.name).filter(name=>name.endsWith('.service'))
     } catch(e){services.value=[];serviceError.value='服务列表不可用 · '+errorText(e)}
     if(!services.value.includes(unit.value))unit.value=''

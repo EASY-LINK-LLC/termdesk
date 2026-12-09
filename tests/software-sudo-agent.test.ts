@@ -8,6 +8,8 @@ import { expect, it, vi } from 'vitest'
 import { SoftwareSudoAgent, type ElevationKeys } from '../src/main/softwareSudoAgent'
 import { sudoNamespace } from '../src/main/sudoAgent'
 
+import { WorkspacePasswordError } from '../src/shared/security'
+
 const {AgentProtocol,utils}=ssh2
 const ns=sudoNamespace(Buffer.from('test host'),'operator')
 function field(value:Buffer|string) {
@@ -80,5 +82,24 @@ it('rejects out-of-scope requests, incorrect credentials, and cancellation durin
     release()
     await expect(confirmation).rejects.toThrow('请求已结束')
     await cancelled
+  } finally {f.agent.close()}
+})
+
+it('keeps only the current signing request available after a password error',async()=>{
+  const f=fixture(utils.generateKeyPairSync('ed25519').private)
+  const verify=f.keys.withElevationKey
+  f.keys.withElevationKey=async (session,password,sign,signal)=>{
+    if(password==='incorrect')throw new WorkspacePasswordError('主密码错误或数据库已损坏')
+    return verify(session,password,sign,signal)
+  }
+  try {
+    const signature=f.request(payload(randomBytes(64)))
+    await vi.waitFor(()=>expect(f.requests).toHaveLength(1))
+    const [id]=f.requests
+    expect(await f.agent.answer(id,'incorrect')).toEqual({passwordError:'主密码错误或数据库已损坏'})
+    expect(()=>f.agent.answer('another-request','fixture')).toThrow()
+    await f.agent.answer(id,'fixture')
+    expect((await signature).length).toBeGreaterThan(0)
+    expect(()=>f.agent.answer(id,'fixture')).toThrow()
   } finally {f.agent.close()}
 })

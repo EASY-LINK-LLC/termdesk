@@ -174,6 +174,39 @@ it('preserves a handshake across lock and clears login material when authenticat
  expect(clear).toHaveBeenCalledOnce()
 })
 
+it.each(['success','failure','pending input'] as const)('automatically applies the existing account configuration after su: %s',async scenario=>{
+  const linux=await import('../src/main/linuxAccount')
+  const users=vi.spyOn(linux,'listLinuxUsers').mockResolvedValue({isRoot:false,users:[
+    {username:host.username,uid:1001,home:'/home/qa-user',status:'ok'}
+  ]})
+  const root=vi.spyOn(terminalAccount,'terminalIsRoot').mockResolvedValue(true)
+  const stage=vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,_user,_script,_signal,run)=>run('verified-account'))
+  const sessions=new SshSessions(()=>{},async()=>true,async()=>{},()=>({read:()=>'',save:()=>{},clear:()=>{}}))
+  const id=sessions.create(host)
+  try {
+    sessions.connect(id,{})
+    await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
+    const channel=mocks.clients[0].channel
+    channel.emit('data',Buffer.from('[root@rocky-lab devops]# '))
+    await sessions.terminalAccountRoot(id)
+    if(scenario==='pending input')sessions.write(id,'unfinished')
+    const request=sessions.configureLoginAccount(id,host.username,['ssh-ed25519 AQID'],false)
+    if(scenario==='pending input'){
+      await expect(request).rejects.toThrow('当前终端输入')
+      expect(channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['unfinished'])
+      return
+    }
+    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledOnce())
+    const command:string=channel.write.mock.calls[0][0]
+    expect(command).toMatch(/verified-account.*\r$/)
+    const marker=command.match(/TD_[0-9a-f]+/)![0]
+    const code=scenario==='success'?0:31
+    channel.emit('data',Buffer.from(['',marker,marker+'|'+marker+':'+code,'root# '].join('\r\n')))
+    if(code)await expect(request).rejects.toThrow('退出码 31')
+    else await expect(request).resolves.toBeUndefined()
+  } finally {sessions.closeAll();stage.mockRestore();root.mockRestore();users.mockRestore()}
+})
+
 it('rechecks the foreground shell and runs confirmed cleanup in that terminal after su',async()=>{
  const events:SshEvent[]=[]
  const sessions=new SshSessions(event=>events.push(event),async()=>true,async()=>{},
@@ -427,6 +460,34 @@ it('allows software inventory without root and checks the foreground UID again b
     await expect(sessions.operation(id,'softwareRemove',selection)).resolves.toEqual({submitted:true})
     expect(channel.write).toHaveBeenCalledWith(expect.stringMatching(/^\/usr\/bin\/apt-get /),expect.any(Function))
   } finally { sessions.closeAll();query.mockRestore() }
+})
+
+it.each([0,100])('runs a direct-root Supervisor install outside the PTY and reports exit %i', async code=>{
+  const ops=await import('../src/main/operations')
+  const {PassThrough}=await import('node:stream')
+  const choice={name:'supervisor',version:'4.2.5-1ubuntu0.1',action:'install' as const,preferred:true,packages:{supervisor:'4.2.5-1ubuntu0.1'}}
+  const query=vi.spyOn(ops,'runOperation').mockResolvedValue({manager:'apt',installed:{},choices:[choice],reason:''})
+  vi.mocked(terminalAccount.foregroundShellUid).mockResolvedValue('0')
+  const events:SshEvent[]=[]
+  const sessions=new SshSessions(event=>events.push(event),async()=>true)
+  const id=sessions.create({...host,username:'root'})
+  try {
+    sessions.connect(id,{})
+    await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
+    const client=mocks.clients[0], stream=new PassThrough()
+    const end=vi.spyOn(stream,'end').mockImplementation(()=>stream)
+    Object.assign(stream,{stderr:new PassThrough()})
+    client.exec=vi.fn((_cmd,ready)=>ready(null,stream))
+    const done=sessions.operation(id,'softwareInstall',{product:'supervisor',manager:'apt',choice})
+    await vi.waitFor(()=>expect(end).toHaveBeenCalledOnce())
+    expect(end.mock.calls[0][0]).toContain('install_official(**json.loads(')
+    stream.write('Processing supervisor')
+    expect(events).toContainEqual({id,type:'software-install-output',text:'Processing supervisor'})
+    stream.emit('close',code)
+    if(code)await expect(done).rejects.toThrow('100')
+    else await expect(done).resolves.toEqual({installed:true})
+    expect(client.channel.write).not.toHaveBeenCalled()
+  } finally {sessions.closeAll();query.mockRestore()}
 })
 
 it('binds tuning to the SSH login and requires a foreground root shell for changes', async () => {

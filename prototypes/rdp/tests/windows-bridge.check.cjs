@@ -28,6 +28,8 @@ async function bridge() {
       this.webContents.setIgnoreMenuShortcuts = value => menuRouting.push(value)
     }
     isDestroyed() { return false }
+    isFullScreen() { return this.fullscreen === true }
+    setFullScreen(value) { this.fullscreen = value; this.emit(value ? 'enter-full-screen' : 'leave-full-screen') }
     isMinimized() { return minimized }
     isFocused() { return focused }
     getBounds() { return { x: 0, y: 0, width: 1000, height: 700 } }
@@ -324,4 +326,42 @@ test('floating controls clip local input regions at display DPI without changing
   assert.equal(layout().overlays, undefined)
   assert.equal(layout().visible, true)
   assert.equal(layout().rect.width, 1000)
+})
+
+test('Windows full screen belongs to the visible RDP session and restores on close', async () => {
+  const mock = await bridge(), {id, child} = await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  await mock.call('bounds',{id,rect:{x:0,y:48,width:800,height:600},visible:true,focused:true})
+  await mock.call('command',{id,action:'fullscreen'})
+  assert.equal(mock.window.isFullScreen(),true)
+  assert.deepEqual(mock.events.at(-1),{id,type:'fullscreen',enabled:true})
+  mock.window.setFullScreen(false)
+  assert.deepEqual(mock.events.at(-1),{id,type:'fullscreen',enabled:false})
+  await mock.call('command',{id,action:'fullscreen'})
+  await mock.call('close',id)
+  assert.equal(mock.window.isFullScreen(),false)
+})
+
+test('a session opened in an already fullscreen window inherits the layout', async () => {
+  const mock = await bridge()
+  mock.window.setFullScreen(true)
+  const {id, child} = await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  await mock.call('bounds',{id,rect:{x:0,y:0,width:800,height:600},visible:true,focused:true})
+  assert.ok(mock.events.some(event=>event.id===id && event.type==='fullscreen' && event.enabled))
+  await mock.call('close',id)
+  assert.equal(mock.window.isFullScreen(),true)
+})
+
+test('RDP port settings use the live native endpoint and cannot target a hidden session', async () => {
+  const mock=await bridge(), {id,child}=await mock.connect()
+  assert.throws(()=>mock.runtime.invoke('connected-port',id))
+  mock.native(child,{type:'state',state:'connected'})
+  assert.equal(mock.runtime.invoke('connected-port',id),request.port)
+  assert.throws(()=>mock.runtime.invoke('connect-gateway',{}),/invalid-rdp-method/)
+  await mock.call('command',{id,action:'ctrl-alt-del'})
+  assert.ok(child.writes.some(packet=>packet.type==='key'&&packet.action==='ctrl-alt-del'))
+  await mock.call('bounds',{id,visible:false,focused:false,rect:{x:0,y:0,width:1,height:1}})
+  assert.throws(()=>mock.runtime.invoke('connected-port',id))
+  await mock.call('close',id)
 })

@@ -24,7 +24,7 @@ try {
       window.rdpPrototype = {
         info: async () => ({ platform, backend: 'fixture', rendering, available: true }),
         connect: async value => { test.requests.push(value); setTimeout(() => emit({ id: 'fixture-session', type: 'state', state: 'connected' }), 0); return { id: 'fixture-session' } },
-        activate: async () => {}, bounds: async value => { test.bounds.push(value) }, close: async () => {}, command: async () => {}, suspend: async () => {}, onEvent: listener => { test.listeners.push(listener); return () => {} }, present: async () => {},
+        activate: async () => {}, bounds: async value => { test.bounds.push(value) }, close: async () => {}, command: async ({id,action}) => { if(action==='fullscreen'){test.fullscreen=!test.fullscreen;emit({id,type:'fullscreen',enabled:test.fullscreen})} }, suspend: async () => {}, onEvent: listener => { test.listeners.push(listener); return () => {} }, present: async () => {},
         input: async value => { test.inputs.push(value); test.order.push(`input:${value.scanCode}:${value.down}`) }, releaseInput: async id => { test.releases.push(id) },
         clipboard: async value => { test.clipboardCalls.push(value); test.order.push(`clipboard:${value.action}`); if (value.action === 'copy-intent') { await new Promise((resolve, reject) => { test.completeCopyIntent = fail => fail ? reject(new Error('fixture-copy-intent-failed')) : resolve() }); return }; emit({ id: value.id, type: 'clipboard-status', state: 'busy' }); await new Promise(resolve => { test.completeClipboard = () => { emit({ id: value.id, type: 'clipboard-status', state: 'ready' }); resolve() } }) },
         dropFiles: async (id, files) => { test.dropCalls.push({ id, files: files.map(file => ({ name: file.name, size: file.size })) }) },
@@ -94,30 +94,46 @@ try {
       assert.equal(await page.evaluate(() => window.__rdpCheck.inputs.length), sent)
     }
     const clipboardBase = await page.evaluate(() => window.__rdpCheck.clipboardCalls.length)
-    await page.locator('#rdp-toolbar-toggle').click()
-    await page.getByRole('button', { name: '粘贴到远端', exact: true }).click()
-    await page.waitForFunction(base => window.__rdpCheck.clipboardCalls.length === base + 1, clipboardBase)
-    assert.equal(await page.getByRole('button', { name: '粘贴到远端', exact: true }).isDisabled(), true)
-    assert.equal(await page.getByRole('button', { name: '复制到本机', exact: true }).isDisabled(), true)
-    await page.evaluate(() => window.__rdpCheck.completeClipboard())
-    await page.waitForFunction(() => !document.querySelector('.rdp-session-toolbar .button:disabled'))
-    assert.deepEqual(await page.evaluate(base => window.__rdpCheck.clipboardCalls[base], clipboardBase), { id: 'fixture-session', action: 'to-remote' })
+    assert.equal(await page.locator('#rdp-toolbar-toggle').getAttribute('aria-expanded'), 'true')
+    assert.equal(await page.getByRole('button', { name: '粘贴到远端', exact: true }).count(), 0)
+    assert.equal(await page.getByRole('button', { name: '复制到本机', exact: true }).count(), 0)
+    assert.equal(await page.locator('.rdp-file-dropzone').count(), 0)
+    {
+      await page.getByRole('button', {name:'全屏',exact:true}).click()
+      await page.getByRole('button', {name:'退出全屏',exact:true}).waitFor()
+      assert.equal(await page.locator('.rdp-titlebar').isVisible(),false)
+      const fullBounds=await viewport.boundingBox()
+      assert.deepEqual(fullBounds,{x:0,y:0,width,height:900})
+      await page.getByRole('button',{name:'取消固定工具栏'}).click()
+      const toolbar = page.getByRole('navigation', {name:'远程桌面工具栏'})
+      for (const x of [2, width - 3]) {
+        await page.mouse.move(x, 200)
+        await toolbar.waitFor({state:'hidden'})
+        if (rendering === 'native') await page.waitForFunction(expectedWidth =>
+          window.__rdpCheck.bounds.at(-1)?.overlays?.some(rect => rect.x === 0 && rect.y === 0 && rect.width === expectedWidth && rect.height === 12), width)
+        await page.mouse.move(x, 9)
+        await toolbar.waitFor()
+        await page.mouse.move(width / 2, 9, {steps:10})
+        assert.equal(await toolbar.evaluate(el => el.matches(':hover')), true)
+      }
+      await page.getByRole('button',{name:'固定工具栏'}).click()
+      assert.deepEqual(await viewport.boundingBox(),fullBounds)
+      await page.getByRole('button',{name:'退出全屏',exact:true}).click()
+      await page.locator('.rdp-titlebar').waitFor()
+    }
     const transfer = await page.evaluateHandle(() => { const data = new DataTransfer(); data.items.add(new File(['fixture-only'], 'fixture-drop.txt', { type: 'text/plain' })); return data })
-    await page.locator('.rdp-file-dropzone').dispatchEvent('drop', { dataTransfer: transfer })
+    await viewport.dispatchEvent('drop', { dataTransfer: transfer })
     await page.waitForFunction(() => window.__rdpCheck.dropCalls.length === 1)
     assert.deepEqual(await page.evaluate(() => window.__rdpCheck.dropCalls[0]), { id: 'fixture-session', files: [{ name: 'fixture-drop.txt', size: 12 }] })
     await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'clipboard-files', generation: 1, files: [{ index: 0, name: 'remote-fixture.txt', size: 42, directory: false, localPath: 'C:\\fixture-only\\private' }] }))
     await page.locator('.rdp-clipboard-filebar').waitFor()
     assert.match(await page.locator('.rdp-clipboard-filebar').innerText(), /remote-fixture.txt/)
     assert.equal(await page.evaluate(() => document.body.innerHTML.includes('C:\\fixture-only\\private')), false)
-    assert.equal(await page.evaluate(() => window.__rdpCheck.clipboardCalls.length), clipboardBase + 1)
+    assert.equal(await page.evaluate(() => window.__rdpCheck.clipboardCalls.length), clipboardBase)
     assert.equal(await page.evaluate(() => window.__rdpCheck.dragCalls.length), 0)
     await page.locator('.rdp-file-drag').dispatchEvent('dragstart')
     assert.deepEqual(await page.evaluate(() => window.__rdpCheck.dragCalls), ['fixture-session'])
-    await page.locator('.rdp-clipboard-filebar').getByRole('button', { name: '复制到本机', exact: true }).click()
-    await page.waitForFunction(base => window.__rdpCheck.clipboardCalls.length === base + 2, clipboardBase)
-    assert.deepEqual(await page.evaluate(base => window.__rdpCheck.clipboardCalls[base + 1], clipboardBase), { id: 'fixture-session', action: 'to-local' })
-    await page.evaluate(() => window.__rdpCheck.completeClipboard())
+    assert.equal(await page.getByRole('button', {name:'复制到本机',exact:true}).count(),0)
     await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'clipboard-files', generation: 2, files: [] }))
     await page.locator('.rdp-clipboard-filebar').waitFor({ state: 'hidden' })
     assert.equal(await page.locator('.operation-tip.success').count(), 0)

@@ -27,6 +27,7 @@ import ConnectionSetup from './ConnectionSetup.vue'
 import ResizableSidebar from './ResizableSidebar.vue'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
+import SshSigningDialog from './SshSigningDialog.vue'
 import LinuxUserCleanup from './LinuxUserCleanup.vue'
 import LinuxAccountPanel from './LinuxAccountPanel.vue'
 import SnippetsPanel from './SnippetsPanel.vue'
@@ -44,25 +45,18 @@ let autoAttempted=false
 let connectRevision=0,savedLoadRevision=0
 const portLoginTarget=ref('')
 const needsFidoPin=ref(false), elevation=ref<ElevationStage>('closed'), canvas=ref<HTMLElement>(), pinField=ref<HTMLInputElement>(), sudoPin=ref('')
-const elevationRequest=ref<string|null>(null), elevationPassword=ref(''), confirmingRequest=ref<string|null>(null)
-const elevationPasswordField=ref<HTMLInputElement>()
+const elevationRequest=ref<string|null>(null), confirmingRequest=ref<string|null>(null)
 const visibleElevation=computed(()=>props.active && paneVisible.value && !securityState.locked ? elevationRequest.value : null)
 watch([visibleElevation,()=>securityState.mode],([request,mode])=>{
  if(request && mode==='yubikey')void answerElevation()
 })
-function focusElevationPassword(event:Event) {
- event.preventDefault()
- elevationPasswordField.value?.focus()
-}
-async function answerElevation(cancel=false) {
+async function answerElevation(cancel=false,password='') {
  const request=elevationRequest.value, id=sessionId.value
  if(!request || !api || confirmingRequest.value===request)return
- const password=securityState.mode==='password'?elevationPassword.value:''
- elevationPassword.value=''
  confirmingRequest.value=request
  try {
    if(cancel) await api.cancelElevation(id,request)
-   else await api.confirmElevation(id,request,password)
+   else return (await api.confirmElevation(id,request,password))?.passwordError
  } catch(error) {
    if(!cancel && request===elevationRequest.value)await api.cancelElevation(id,request).catch(()=>{})
    if(!disposed && id===sessionId.value && !securityState.locked && !isPresentedKeyError(error))notify(error instanceof Error?error.message:'提权验证失败','error')
@@ -198,7 +192,6 @@ function clearLogin(request?: Credentials) {
 watch(()=>securityState.locked,locked=>{
  if(!locked)return
  sudoPin.value=''
- elevationPassword.value=''
  elevationRequest.value=null
  clearLogin(pendingLogin)
  if(preparingLogin){preparingLogin=false;connectRevision++;submitting.value=false;setState('error','连接尚未提交，请解锁后重试')}
@@ -317,9 +310,8 @@ onMounted(async()=>{
   if(event.id!==sessionId.value||disposed)return
   if(event.type==='account-shell-changed'){accountShellRevision.value++;return}
   if(event.type==='cleanup-command-ready'){focusTerminal();notify('请在当前 root 终端按回车执行已确认的用户清理','info');return}
-  if(event.type==='account-command-ready'){focusTerminal();notify('请在当前 root 终端按回车应用账户配置','info');return}
   if(event.type==='state'){setState(event.state,event.message);if(event.state==='connected')void nextTick(()=>{if(!disposed&&paneVisible.value&&event.id===sessionId.value){fitTerminal();const element=document.activeElement;const ownsFocus=!element||element===document.body||Boolean(terminalElement.value?.contains(element))||Boolean(workspaceElement.value?.querySelector('.connection-setup')?.contains(element));if(props.active&&ownsFocus)term.focus()}})}
-  else if(event.type==='software-elevation'){elevationPassword.value='';elevationRequest.value=event.requestId}
+  else if(event.type==='software-elevation'){elevationRequest.value=event.requestId}
   else if(event.type==='elevation'){sudoPin.value='';portLoginTarget.value=event.login??'';elevation.value=event.stage}
   else if(event.type==='fido-pin'){opened.value=false;needsFidoPin.value=true}
   else if(event.type==='data'){const bytes=Uint8Array.from(atob(event.data),c=>c.charCodeAt(0)),visible=activity.write(bytes);term.write(bytes,()=>{api?.ack(event.id,event.bytes);if(visible&&!disposed&&event.id===sessionId.value)emit('output')})}
@@ -355,20 +347,14 @@ defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
       <section v-if="tool==='firewall' && state==='connected'" :key="'firewall-'+sessionId" class="ops-panel firewall-panel" aria-label="防火墙快捷设置">
         <Firewall :session="sessionId" :host="connectionHost.address" :templates="firewallTemplates??[]"/>
       </section>
-      <SoftwareManager v-else-if="tool==='software'&&state==='connected'" :key="'software-'+sessionId" :visible="paneVisible&&toolsOpen" :session="sessionId" @terminal="focusTerminal()"/>
+      <SoftwareManager @config-file="emit('configFile',$event)" v-else-if="tool==='software'&&state==='connected'" :key="'software-'+sessionId" :visible="paneVisible&&toolsOpen" :session="sessionId" @terminal="focusTerminal()"/>
       <OperationsPanel @file="emit('file',$event)" v-else-if="tool==='ops'&&state==='connected'" :key="sessionId" :session="sessionId" :visible="paneVisible&&toolsOpen" @config-file="emit('configFile',$event)" @account="accountTool=$event" @directory="emit('directory',$event)"/><p v-else-if="tool==='ops' || tool==='firewall' || tool==='software'" class="terminal-tool-hint">请先连接 SSH 终端</p><SnippetsPanel v-else-if="tool==='snippets'" key="snippets" :connected="state==='connected'" :selected-id="selectedSnippetId" @paste="pasteCommand"/><section v-else-if="tool==='search'" key="search" class="terminal-tool-panel"><form class="terminal-search" @submit.prevent="find()"><Search/><input ref="searchField" v-model="query" aria-label="搜索终端输出" :placeholder="`搜索终端 · ${shortcutLabel('F')}`" maxlength="256" @keydown.escape="toolsOpen=false;term.focus()" @keydown.enter.shift.prevent="find(true)"/><Button type="button" variant="ghost" size="icon-sm" aria-label="上一个匹配" :disabled="!query" @click="find(true)"><ChevronUp/></Button><Button type="submit" variant="ghost" size="icon-sm" aria-label="下一个匹配" :disabled="!query"><ChevronDown/></Button></form><div class="terminal-search-options"><Button variant="ghost" size="sm" :aria-pressed="caseSensitive" :class="{selected:caseSensitive}" @click="caseSensitive=!caseSensitive"><CaseSensitive/>区分大小写</Button><span role="status">{{query?(searchResult.resultCount?`${searchResult.resultIndex+1} / ${searchResult.resultCount}`:'无匹配'):''}}</span></div></section>
     <section v-else-if="tool==='history'" key="history" class="terminal-tool-panel history-panel"><div class="terminal-search"><Search/><input v-model="historyFilter" aria-label="筛选命令历史" placeholder="搜索命令历史…" maxlength="256"/><Button variant="ghost" size="icon-sm" aria-label="刷新命令历史" title="读取远程已保存历史" :disabled="state!=='connected'||historyLoading" @click="refreshHistory"><RotateCw :class="{spinning:historyLoading}"/></Button></div><div class="terminal-history-list"><div v-for="(command,i) in visibleHistory" :key="i" class="command-row history-row" :class="{selected:expandedHistory===command,expanded:expandedHistory===command}"><button class="command-row-main history-command" :title="command" aria-description="单击展开完整命令，双击填入终端，不执行" :aria-expanded="expandedHistory===command" @click="expandedHistory=expandedHistory===command?'':command" @dblclick="pasteCommand(command)">{{command}}</button><div class="command-row-actions"><Button variant="ghost" size="sm" :aria-label="`保存命令片段 ${command}`" :title="snippetsSupported?'保存到 Snippets':snippetsUnavailableReason" :disabled="historySaveBusy||!snippetsSupported" @click.stop="$event.detail<2&&saveHistorySnippet(command)" @dblclick.stop>Save</Button><Button variant="ghost" size="sm" :aria-label="`填入历史命令 ${command}，不执行`" title="填入终端，不执行" :disabled="state!=='connected'" @click.stop="$event.detail<2&&pasteCommand(command)" @dblclick.stop>Paste</Button></div></div><p v-if="!visibleHistory.length&&(historyLoading||historyLoaded)" class="terminal-tool-hint">{{historyLoading?'正在读取…':historyFilter?'没有匹配的命令':'没有已保存的 Bash / Zsh 历史'}}</p></div></section>
    </Transition></ResizableSidebar></Transition>
   </div>
  </div>
- <Dialog :open="!!visibleElevation && securityState.mode==='password'" :container="canvas" :title-icon="ShieldCheck" title="验证工作区主密码"
-   :description="connectionHost.username+'@'+connectionHost.address+':'+connectionHost.port+' 请求使用本次登录私钥签名。'"
-   :busy="confirmingRequest!==null" @open-auto-focus="focusElevationPassword" @update:open="!$event && answerElevation(true)" @close-auto-focus="restoreTerminalFocus">
-  <form class="form-stack" @submit.prevent="answerElevation()">
-    <label>工作区主密码<input ref="elevationPasswordField" class="input" v-model="elevationPassword" type="password" autocomplete="off" maxlength="8192" required/></label>
-    <Button variant="primary" type="submit" :disabled="confirmingRequest!==null">验证并签名</Button>
-  </form>
- </Dialog>
+ <SshSigningDialog :request-id="securityState.mode==='password'?visibleElevation:null" :container="canvas" :host="connectionHost"
+   :busy="confirmingRequest!==null" :confirm-password="password=>answerElevation(false,password)" @cancel="answerElevation(true)" @close-auto-focus="restoreTerminalFocus"/>
  <Dialog :open="elevation!=='closed' && active" :container="canvas" :title-icon="elevation==='insert'?Usb:Fingerprint"
    :title="elevation==='insert'?'等待插入 YubiKey':elevation==='pin'?'输入 FIDO2 PIN':'等待触摸 YubiKey'"
    :description="portLoginTarget ? portLoginTarget+' · 新端口登录验证' : connectionHost.username+'@'+connectionHost.address+' · 提权验证'" @update:open="!$event && answerSudoPin(true)" @close-auto-focus="restoreTerminalFocus">

@@ -2,6 +2,7 @@ import { randomUUID, sign } from 'node:crypto'
 import ssh2, { type GetStreamCallback, type IdentityCallback, type ParsedKey, type SignCallback, type SigningRequestOptions } from 'ssh2'
 import { sudoChallenge } from './sudoAgent'
 import type { WorkspaceDatabase } from './workspaceDatabase'
+import { WorkspacePasswordError } from '../shared/security'
 
 const { AgentProtocol, BaseAgent, utils } = ssh2
 
@@ -30,7 +31,7 @@ function signChallenge(pem:Buffer,type:string,data:Buffer,hash?:string) {
 export class SoftwareSudoAgent extends BaseAgent {
   private paused=false
   private closed=false
-  private pending?: {id:string; confirm:(password:string)=>Promise<void>; finish:()=>void}
+  private pending?: {id:string; confirm:(password:string)=>Promise<void | {passwordError:string}>; finish:()=>void}
   private constructor(private session:string,private publicKey:ParsedKey,private keys:ElevationKeys,
     private namespace:()=>string|undefined,private notify:(requestId:string|null)=>void) { super() }
 
@@ -95,7 +96,12 @@ export class SoftwareSudoAgent extends BaseAgent {
             if(this.pending?.id!==id || this.namespace()!==ns)throw new Error('本次提权请求已结束')
             finish(signChallenge(pem,key.type,challenge,flags.hash))
           },operation.signal)
-        } catch (error) {cancel();throw error}
+        } catch (error) {
+          if(error instanceof WorkspacePasswordError && this.pending?.id===id && !operation.signal.aborted)
+            return {passwordError:error.message}
+          cancel()
+          throw error
+        } finally {busy=false}
       }}
       stream.once('close',cancel)
       stream.once('finish',cancel)

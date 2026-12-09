@@ -3,6 +3,7 @@ import type { RdpPrototypeApi } from '../../prototypes/rdp/renderer/model'
 export type RdpListing = import('./files').Listing & {rootLabel:string;shareId:string}
 export interface RdpConnect { host:Host; password?:string; useSaved?:boolean; remember?:boolean; width:number; height:number }
 export interface RdpApi extends Omit<RdpPrototypeApi,'connect'|'suspend'> {
+ portScript(id:string, port:number, delivery:'send'|'save'):Promise<boolean>
  connect(input:RdpConnect):Promise<{id:string}>
  sendLocalFiles(input:{id:string;root:string;path:string;names:string[]}):Promise<void>
  receiveFiles(input:{id:string;root:string;path:string}):Promise<void>

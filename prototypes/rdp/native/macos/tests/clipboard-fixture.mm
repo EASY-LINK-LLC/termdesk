@@ -62,7 +62,7 @@ UINT requestRange() {
   CLIPRDR_FILE_CONTENTS_REQUEST request={};request.common.msgType=CB_FILECONTENTS_REQUEST;
   request.streamId=++streamId;request.listIndex=0;request.dwFlags=FILECONTENTS_RANGE;
   request.nPositionLow=(UINT32)receivedFile.size();request.nPositionHigh=0;
-  request.cbRequested=(UINT32)std::min<UINT64>(65536,expectedLocalSize-receivedFile.size());
+  request.cbRequested=(UINT32)std::min<UINT64>(1024*1024,expectedLocalSize-receivedFile.size());
   return clip->ServerFileContentsRequest(clip,&request);
 }
 UINT clientFormats(CliprdrServerContext* c,const CLIPRDR_FORMAT_LIST* list) {
@@ -100,7 +100,7 @@ UINT clientDataResponse(CliprdrServerContext*,const CLIPRDR_FORMAT_DATA_RESPONSE
   FILEDESCRIPTORW* descriptors=nullptr;UINT32 count=0;
   if(cliprdr_parse_file_list(response->requestedFormatData,response->common.dataLen,&descriptors,&count)!=CHANNEL_RC_OK||count!=1){free(descriptors);return ERROR_INVALID_DATA;}
   const auto& f=descriptors[0];expectedLocalSize=((UINT64)f.nFileSizeHigh<<32)|f.nFileSizeLow;
-  if(expectedLocalSize>1024*1024){free(descriptors);return ERROR_INVALID_DATA;}
+  if(expectedLocalSize>16*1024*1024){free(descriptors);return ERROR_INVALID_DATA;}
   size_t nameLength=0;while(nameLength<260&&f.cFileName[nameLength])nameLength++;
   NSString* name=[[NSString alloc]initWithCharacters:(const unichar*)f.cFileName length:nameLength];
   event(@{@"type":@"local-file-descriptor",@"name":name?:@"",@"size":@(expectedLocalSize)});
@@ -123,7 +123,7 @@ UINT clientFileRequest(CliprdrServerContext* c,const CLIPRDR_FILE_CONTENTS_REQUE
 }
 UINT clientFileResponse(CliprdrServerContext*,const CLIPRDR_FILE_CONTENTS_RESPONSE* response) {
   std::lock_guard<std::recursive_mutex> lock(clipMutex);
-  if(!(response->common.msgFlags&CB_RESPONSE_OK)||response->streamId!=streamId||response->cbRequested==0||response->cbRequested>65536||receivedFile.size()+response->cbRequested>expectedLocalSize)return ERROR_INVALID_DATA;
+  if(!(response->common.msgFlags&CB_RESPONSE_OK)||response->streamId!=streamId||response->cbRequested==0||response->cbRequested>1024*1024||receivedFile.size()+response->cbRequested>expectedLocalSize)return ERROR_INVALID_DATA;
   event(@{@"type":@"local-file-chunk",@"count":@(response->cbRequested)});
   receivedFile.insert(receivedFile.end(),response->requestedData,response->requestedData+response->cbRequested);
   if(receivedFile.size()<expectedLocalSize)return requestRange();

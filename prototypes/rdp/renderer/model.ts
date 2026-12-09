@@ -6,7 +6,7 @@ export interface ConnectRequest { host: string; port: number; username: string; 
 export type PrototypeState = 'connecting' | 'connected' | 'closed' | 'error' | 'certificate-required'
 export interface ClipboardFile { index: number; name: string; size: number; directory: boolean }
 export type ClipboardState = 'busy' | 'ready' | 'error'
-export type SessionEvent = { id: string; type: 'state'; state: PrototypeState; code?: string; message?: string } | { id: string; type: 'metrics'; metrics: Record<string, number | string | boolean | null> } | { id: string; type: 'activity' | 'input-released' } | { id: string; type: 'clipboard-files'; generation: number; files: ClipboardFile[] } | { id: string; type: 'clipboard-status'; state: ClipboardState; message?: string } | { id: string; type: 'frame'; frame: RdpFrame }
+export type SessionEvent = { id: string; type: 'fullscreen'; enabled: boolean } | { id: string; type: 'state'; state: PrototypeState; code?: string; message?: string } | { id: string; type: 'metrics'; metrics: Record<string, number | string | boolean | null> } | { id: string; type: 'activity' | 'input-released' } | { id: string; type: 'clipboard-files'; generation: number; files: ClipboardFile[] } | { id: string; type: 'clipboard-status'; state: ClipboardState; message?: string } | { id: string; type: 'frame'; frame: RdpFrame }
 export type PrototypeEvent = SessionEvent | { type: 'lock'; locked: boolean }
 export interface ViewPresentation { id: string; rect: ViewRect; overlays?: ViewRect[]; visible: boolean; focused: boolean }
 export type PrototypeInput = { id: string; kind: 'key'; scanCode: number; down: boolean; extended: boolean } | { id: string; kind: 'pointer'; x: number; y: number; flags: number } | { id: string; kind: 'text'; text: string }
@@ -29,7 +29,7 @@ export interface RdpPrototypeApi {
 export interface PrototypeTab {
   key: string; id: string; host: string; port: number; username: string; domain: string
   state: PrototypeState; code: string; message: string; metrics: Record<string, number | string | boolean | null>
-  toolbarVisible: boolean; diagnosticsVisible: boolean; activity: boolean; pending: boolean
+  fullscreen: boolean; toolbarVisible: boolean; diagnosticsVisible: boolean; activity: boolean; pending: boolean
   clipboardFiles: ClipboardFile[]; clipboardGeneration: number; clipboardState: ClipboardState; clipboardMessage: string
 }
 export interface PrototypeWorkspace { tabs: PrototypeTab[]; activeKey: string; formOpen: boolean; locked: boolean; info: PrototypeInfo | null; notice: string }
@@ -60,9 +60,13 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
   function applyEvent(tab: PrototypeTab, event: SessionEvent) {
     if (event.type === 'state') {
       if (!states.includes(event.state) || (tab.state === 'error' || tab.state === 'certificate-required') && event.state === 'closed') return
+      if (tab.state === 'connecting' && event.state === 'connected') tab.toolbarVisible = true
       tab.state = event.state; tab.code = (event.code || '').slice(0, 128); tab.message = (event.message || '').slice(0, 1024)
       if (event.state === 'closed' || event.state === 'error' || event.state === 'certificate-required') { tab.clipboardFiles = []; tab.clipboardState = 'ready'; tab.clipboardMessage = ''; deactivate(tab) }
       activateSelected()
+      change()
+    } else if (event.type === 'fullscreen') {
+      tab.fullscreen = event.enabled
       change()
     } else if (event.type === 'metrics') {
       for (const [key, value] of Object.entries(event.metrics).slice(0, 48)) if (key.length <= 80 && (value === null || typeof value === 'number' && Number.isFinite(value) || typeof value === 'string' || typeof value === 'boolean')) tab.metrics[key] = typeof value === 'string' ? value.slice(0, 512) : value
@@ -106,7 +110,7 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
     if (disposed || state.locked || !api || !state.info?.available) throw new Error(state.info?.reason || 'RDP 后端不可用。')
     if (state.tabs.length >= 4) throw new Error('最多打开 4 个 RDP 标签。')
     deactivate(active())
-    const tab: PrototypeTab = { key: options.key?.() || crypto.randomUUID(), id: '', host: input.host.trim(), port: input.port, username: input.username.trim(), domain: input.domain.trim(), state: 'connecting', code: '', message: '', metrics: {}, toolbarVisible: false, diagnosticsVisible: false, activity: false, pending: true, clipboardFiles: [], clipboardGeneration: -1, clipboardState: 'ready', clipboardMessage: '' }
+    const tab: PrototypeTab = { key: options.key?.() || crypto.randomUUID(), id: '', host: input.host.trim(), port: input.port, username: input.username.trim(), domain: input.domain.trim(), state: 'connecting', code: '', message: '', metrics: {}, fullscreen: false, toolbarVisible: false, diagnosticsVisible: false, activity: false, pending: true, clipboardFiles: [], clipboardGeneration: -1, clipboardState: 'ready', clipboardMessage: '' }
     state.tabs.push(tab); state.activeKey = tab.key; state.formOpen = false; state.notice = ''; creating++; pendingLogins.add(input); activateSelected(); change()
     try {
       const size = state.info.platform === 'darwin' && options.measureViewport ? await options.measureViewport(tab.key) : undefined
@@ -121,7 +125,15 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
       else { const events = early.get(result.id) || []; for (const event of events) if (event.type === 'frame') earlyBytes -= event.frame.data.byteLength; early.delete(result.id); for (const event of events) applyEvent(tab, event) }
       activateSelected()
       change()
-    } catch { if (!disposed && state.tabs.includes(tab)) { tab.pending = false; tab.state = 'error'; tab.code = 'CONNECT_FAILED'; tab.message = '连接创建失败，请检查后端状态。'; change() } }
+    } catch (error) {
+      if (!disposed && state.tabs.includes(tab)) {
+        tab.pending = false
+        tab.state = 'error'
+        tab.code = 'CONNECT_FAILED'
+        tab.message = '连接创建失败，请检查后端状态。'
+        change()
+      }
+    }
     finally { input.password=''; pendingLogins.delete(input); creating--; if (!creating) { early.clear(); earlyErrors.clear(); earlyBytes = 0 } }
   }
   function selectTab(key: string) { const tab = state.tabs.find(tab => tab.key === key); if (!tab || disposed || state.locked) return; if (active() !== tab) deactivate(active()); state.activeKey = key; state.formOpen = false; tab.activity = false; activateSelected(); change() }

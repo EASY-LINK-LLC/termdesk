@@ -161,7 +161,8 @@ export async function withVerifiedTerminalScript<T>(client: Client, user: string
       '/bin/sh "$work"'
     ].join('; ')
     const loginArg = "'" + user.replaceAll("'", "'\\''") + "'"
-    return await run(`/bin/sh -c '${apply}' sh ${loginArg}`)
+    const quotedApply = "'" + apply.replaceAll("'", "'\\''") + "'"
+    return await run(`/bin/sh -c ${quotedApply} sh ${loginArg}`)
   } finally {
     await execute(client, 'rm -f -- '+file, Buffer.alloc(0)).catch(() => {})
   }

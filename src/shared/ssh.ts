@@ -6,13 +6,13 @@ export const yubikeyTouchPrompt = '等待触摸 YubiKey'
 export type SessionState = 'idle' | 'connecting' | 'verifying' | 'authenticating' | 'connected' | 'closed' | 'error'
 export type SessionMode = 'terminal' | 'sftp'
 export type ElevationStage = 'insert' | 'touch' | 'pin' | 'closed'
-export type SshEvent = {id:string;type:'software-elevation';requestId:string|null} | {id:string; type:'account-command-ready'|'cleanup-command-ready'|'account-shell-changed'} | {id:string; type:'elevation'; stage:ElevationStage;login?:string} | { id:string; type:'fido-pin' } | { id: string; type: 'state'; state: SessionState; message: string } | { id: string; type: 'data'; data: string; bytes: number } | { id: string; type: 'system'; system: HostSystemId }
+export type SshEvent = {id:string;type:'software-install-output';text:string} | {id:string;type:'software-elevation';requestId:string|null} | {id:string; type:'cleanup-command-ready'|'account-shell-changed'} | {id:string; type:'elevation'; stage:ElevationStage;login?:string} | { id:string; type:'fido-pin' } | { id: string; type: 'state'; state: SessionState; message: string } | { id: string; type: 'data'; data: string; bytes: number } | { id: string; type: 'system'; system: HostSystemId }
 export interface Credentials { password?: string; passphrase?: string; keyToken?: string; remember?:boolean; useSaved?:boolean; credentialId?:string }
 export interface SshApi {
   create(host: Host, mode?: SessionMode): Promise<string>
   connect(id: string, credentials: Credentials): Promise<void>
   submitPin(id:string,pin:string):Promise<void>
-  confirmElevation(id:string,requestId:string,password:string):Promise<void>
+  confirmElevation(id:string,requestId:string,password:string):Promise<void | {passwordError:string}>
   cancelElevation(id:string,requestId:string):Promise<void>
   chooseKey(): Promise<{ token: string; name: string } | null>
   isRootSession(id:string):Promise<boolean>

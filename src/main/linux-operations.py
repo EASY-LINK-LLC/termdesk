@@ -431,7 +431,12 @@ def supervisor_services():
     if not config:
         raise ValueError("未找到 Supervisor 系统配置文件")
     # A stopped or failed process makes supervisorctl status exit with code 3.
-    output = run(["supervisorctl", "-c", config, "status"], accepted=(0, 3))
+    try:
+        output = run(["supervisorctl", "-c", config, "status"], accepted=(0, 3))
+    except CommandError as exc:
+        if "refused connection" in str(exc).lower() or "no such file" in str(exc).lower():
+            raise ValueError("无法连接 supervisord，请检查服务是否已启动及其 socket 配置") from exc
+        raise
     rows = []
     for line in output.splitlines():
         if not line.strip():
@@ -451,7 +456,68 @@ def supervisor_services():
     return rows
 
 
+SERVICE_NAMES = {"docker": ("docker",), "supervisor": ("supervisor", "supervisord")}
+
+
+def service_status(product):
+    names = SERVICE_NAMES.get(product)
+    if not names:
+        raise ValueError("未知系统服务")
+    if os.path.isdir("/run/systemd/system"):
+        for name in names:
+            unit = name + ".service"
+            output = run(["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit], accepted=(0, 4))
+            fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+            if fields.get("LoadState") == "not-found":
+                continue
+            if fields.get("LoadState") != "loaded":
+                raise ValueError("无法管理 " + unit + "（" + fields.get("LoadState", "状态未知") + "）")
+            active = fields.get("ActiveState")
+            state = "running" if active == "active" else "stopped" if active in ("inactive", "failed") else "unknown"
+            return dict(state=state, manager=unit)
+        raise ValueError("systemd 中未找到 " + product + " 的服务单元")
+    for name in names:
+        script = "/etc/init.d/" + name
+        if os.access(script, os.X_OK):
+            try:
+                run([script, "status"])
+            except CommandError as error:
+                # LSB status 1/2 denote stale pid/lock files, 3 means stopped.
+                if error.code not in (1, 2, 3):
+                    raise
+                return dict(state="stopped", manager=script)
+            return dict(state="running", manager=script)
+    raise ValueError("当前主机未运行 systemd，也没有 " + product + " 的系统启动脚本")
+
+
+def manage_service(kind, data):
+    product = data.get("product")
+    if kind == "serviceOverview":
+        return service_status(product)
+    action = data.get("action")
+    if action not in ("start", "stop", "restart"):
+        raise ValueError("未知服务操作")
+    if os.geteuid() != 0:
+        raise ValueError("请在当前终端切换到 root 后刷新")
+    info = service_status(product)
+    if info["state"] != ("stopped" if action == "start" else "running"):
+        raise ValueError("服务状态已变化，请刷新后重试")
+    manager = info["manager"]
+    if manager.startswith("/etc/init.d/"):
+        run([manager, action], timeout=100)
+    else:
+        units = [manager]
+        if product == "docker" and action == "stop":
+            socket_state = run(["systemctl", "show", "-p", "ActiveState", "--value", "docker.socket"], accepted=(0, 4))
+            if socket_state.strip() == "active":
+                units.append("docker.socket")
+        run(["systemctl", action, *units], timeout=100)
+    return True
+
+
 def handle(kind, data):
+    if kind in ("serviceOverview", "serviceAction"):
+        return manage_service(kind, data)
     if kind == "apply" and data.get("enable") is True:
         if os.geteuid() != 0: raise ValueError("启用防火墙需要 root 权限")
         with socket.socket(socket.AF_UNIX) as guard:
@@ -497,12 +563,16 @@ def handle_request(kind, data, guard=None):
                         yield dict(path=child.path, size=info.st_blocks * 512, kind="file")
         return heapq.nlargest(1000, entries(), key=lambda row: row["size"])
     if kind == "services":
+        if not shutil.which("systemctl"):
+            return dict(status="missing", rows=[])
+        if not os.path.isdir("/run/systemd/system"):
+            return dict(status="inactive", rows=[])
         result = run(["systemctl","list-units","--all","--plain","--no-legend","--no-pager","--type=service,timer"])
         rows = []
         for line in result.splitlines():
             cols=line.split()
             if len(cols)>=4: rows.append(dict(name=cols[0],state=cols[2]))
-        return sorted(rows,key=lambda r:(r["state"]!="failed",r["name"]))
+        return dict(status="ready", rows=sorted(rows,key=lambda r:(r["state"]!="failed",r["name"])))
     if kind == "supervisorServices":
         return supervisor_services()
     if kind == "unitConfig":

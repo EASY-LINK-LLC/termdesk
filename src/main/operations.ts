@@ -12,9 +12,18 @@ export const operationCommand = pythonCommand(program)
 const nginxCommand = pythonCommand(nginxProgram)
 const tuningCommand = pythonCommand(tuningProgram+'\n'+program)
 const softwareCommand = pythonCommand(officialSources+'\n'+softwareProgram)
-const supported = new Set(['nginxOverview','nginxAction','tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','network','mounts','directories','services','supervisorServices','unitConfig','journal','containers','logs','firewall','apply','setZoneTarget'])
+const supported = new Set(['serviceOverview','serviceAction','nginxOverview','nginxAction','tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','network','mounts','directories','services','supervisorServices','unitConfig','journal','containers','logs','firewall','apply','setZoneTarget'])
+export function isOpsKind(value:unknown):value is OpsKind {
+  return typeof value==='string' && (supported.has(value) || value==='softwareInstall' || value==='softwareRemove' || value==='dockerDatabase')
+}
 export function requestBody(kind: OpsKind, input: unknown) {
   if (!supported.has(kind)) throw new Error('未知运维工具')
+  if (kind === 'serviceOverview' || kind === 'serviceAction') {
+    const {product,action}=(input??{}) as Partial<OpsInput['serviceAction']>
+    if(product!=='docker' && product!=='supervisor')throw new Error('未知系统服务')
+    if(kind==='serviceAction' && action!=='start' && action!=='stop' && action!=='restart')throw new Error('未知服务操作')
+    return JSON.stringify({kind,input:kind==='serviceOverview'?{product}:{product,action}})
+  }
   if (kind === 'nginxOverview') return JSON.stringify({kind,input:{}})
   if (kind === 'nginxAction') {
     const action = (input as Partial<OpsInput['nginxAction']> | null)?.action
@@ -43,8 +52,8 @@ export function requestBody(kind: OpsKind, input: unknown) {
   if (body.length>8192) throw new Error('运维请求过长')
   return body
 }
-export function managedTerminalScript(kind:'applyTuning'|'tuningLimits'|'nginxOverview'|'nginxAction',input:unknown) {
-  const command = kind === 'nginxOverview' || kind === 'nginxAction' ? nginxCommand : tuningCommand
+export function managedTerminalScript(kind:'containers'|'logs'|'supervisorServices'|'serviceAction'|'softwareInventory'|'applyTuning'|'tuningLimits'|'nginxOverview'|'nginxAction',input:unknown) {
+  const command = kind === 'serviceAction' || kind==='containers' || kind==='logs' || kind==='supervisorServices' ? operationCommand : kind === 'softwareInventory' ? softwareCommand : kind === 'nginxOverview' || kind === 'nginxAction' ? nginxCommand : tuningCommand
   return command + " <<'TD_OPERATION_INPUT'\n" + requestBody(kind,input) + '\nTD_OPERATION_INPUT\n'
 }
 export function directoryScanScript(input:unknown) {
@@ -88,7 +97,7 @@ export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unkno
     }
     const cancel=()=>stop('操作已取消')
     const disconnect=()=>finish(new Error('SSH 连接已断开，请重新检查远端状态'))
-    const timer=setTimeout(()=>stop('读取超时，请检查远端状态'),kind==='softwareVersions'?480000:kind==='applyTuning'||kind==='nginxAction'||kind==='directories'?120000:(kind==='apply'||kind==='setZoneTarget')?180000:45000)
+    const timer=setTimeout(()=>stop('读取超时，请检查远端状态'),kind==='softwareVersions'?480000:kind==='serviceAction'||kind==='applyTuning'||kind==='nginxAction'||kind==='directories'?120000:(kind==='apply'||kind==='setZoneTarget')?180000:45000)
     signal.addEventListener('abort',cancel,{once:true})
     client.once('close',disconnect)
     if(signal.aborted){cancel();return}
