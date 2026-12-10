@@ -46,3 +46,7 @@ export interface LinuxAccountResult {
 export function validLinuxUsername(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z_][a-z0-9_-]{0,31}$/.test(value)
 }
+
+export interface AuthorizedAccountKey { fingerprint:string; algorithm:string; restricted:boolean }
+export interface AccountKeySnapshot { revision:string; keys:AuthorizedAccountKey[] }
+export interface AccountKeyChange { revision:string; adminEnabled:boolean; remove:string[]; fingerprints:string[] }

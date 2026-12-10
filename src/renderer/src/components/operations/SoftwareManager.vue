@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { Container, Globe, Database, Table2, Layers, Workflow, RotateCw, ChevronRight } from '@lucide/vue'
 import { dockerEngineVersion, softwareNames, type SoftwareId } from '../../../../shared/software'
-import type { OpsResponse } from '../../../../shared/operations'
+import type { ManagedService, OpsResponse } from '../../../../shared/operations'
 import RootSessionNotice from '../RootSessionNotice.vue'
 import { read, errorText } from './client'
 import Button from '../ui/Button.vue'
@@ -10,10 +10,10 @@ import DockerDatabase from './DockerDatabase.vue'
 import {isDockerDatabase} from '../../../../shared/dockerDatabase'
 import Software from './Software.vue'
 
-const props=defineProps<{session:string;visible:boolean}>()
-defineEmits<{terminal:[];configFile:[path:string]}>()
+const props=defineProps<{session:string;visible:boolean;initialProduct?:ManagedService}>()
+const emit=defineEmits<{back:[];terminal:[];configFile:[path:string]}>()
 const icons={docker:Container,nginx:Globe,mysql:Database,postgresql:Table2,redis:Layers,supervisor:Workflow}
-const product=ref<SoftwareId>(),inventory=ref<OpsResponse['softwareInventory']>(),error=ref(''),busy=ref(false)
+const product=ref<SoftwareId | undefined>(props.initialProduct),inventory=ref<OpsResponse['softwareInventory']>(),error=ref(''),busy=ref(false)
 let refreshPending=false
 async function refresh(){
   if(busy.value){refreshPending=true;return}
@@ -21,6 +21,11 @@ async function refresh(){
   try{inventory.value=await read(props.session,'softwareInventory')}
   catch(e){inventory.value=undefined;error.value=errorText(e)}
   finally{busy.value=false;if(refreshPending){refreshPending=false;void refresh()}}
+}
+function back(){
+  if(props.initialProduct){emit('back');return}
+  product.value=undefined
+  void refresh()
 }
 function status(id:SoftwareId) {
   if(!inventory.value)return busy.value?'读取中…':'状态未知'
@@ -39,8 +44,8 @@ onMounted(refresh)
 
 <template>
   <section class="ops-panel software-manager" :class="{'ops-subpage':product}" aria-label="软件管理">
-    <DockerDatabase v-if="product && isDockerDatabase(product)" :key="session+product" :visible="visible" :session="session" :product="product" :inventory="inventory" :inventory-error="error" @back="product=undefined;refresh()" @refresh="refresh" @terminal="$emit('terminal')"/>
-    <Software @config-file="$emit('configFile',$event)" v-else-if="product" :key="product" :product="product" :session="session" :inventory="inventory" :inventory-error="error" :visible="visible" @back="product=undefined;refresh()" @refresh="refresh" @terminal="$emit('terminal')"/>
+    <DockerDatabase v-if="product && isDockerDatabase(product)" :key="session+product" :visible="visible" :session="session" :product="product" :inventory="inventory" :inventory-error="error" @back="back" @refresh="refresh" @terminal="$emit('terminal')"/>
+    <Software @config-file="$emit('configFile',$event)" v-else-if="product" :back-label="initialProduct?'返回运维工具':'返回软件列表'" :key="product" :product="product" :session="session" :inventory="inventory" :inventory-error="error" :visible="visible" @back="back" @refresh="refresh" @terminal="$emit('terminal')"/>
     <template v-else>
       <header><h2>常用软件</h2><Button variant="ghost" size="icon-sm" aria-label="刷新安装状态" title="刷新安装状态" :disabled="busy" @click="refresh"><RotateCw/></Button></header>
       <RootSessionNotice v-if="inventory?.terminalRoot===false" class="root-notice"/>

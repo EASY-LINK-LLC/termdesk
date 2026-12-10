@@ -15,7 +15,8 @@ import RuleFields from './RuleFields.vue'
 import {read,errorText,readFirewallStatus} from './client'
 const props=defineProps<{visible:boolean;session:string;host:string;templates:FirewallTemplate[]}>()
 const info=ref<OpsResponse['firewall']>(),error=ref(''),drafts=ref<FirewallRule[]>([])
-const templateOpen=ref(false),templateError=ref('')
+const templateOpen=ref(false)
+const templateForm=ref<HTMLDivElement>()
 const chosen=ref(''),editor=ref(false),review=ref(false),form=ref(newRule()),formError=ref(''),busy=ref(false),loading=ref(false)
 const needsRoot=computed(()=>info.value?.terminalOnly && info.value.active==null)
 const ruleFormId=useId()
@@ -57,17 +58,16 @@ const selectedTemplate=computed(()=>props.templates.find(t=>t.id===chosen.value)
 watch(selectedTemplate,t=>{
   portText.value=String(t?.rules[0]?.port ?? '')
   protocol.value=t?.rules[0]?.protocol ?? 'tcp'
-  templateError.value=''
 })
 const templatePreview=computed(()=>{
   const t=selectedTemplate.value
   if (!t) return {rules:[],error:''}
-  try {
-    if(info.value?.manager==='firewalld' && t.rules.some(r=>r.direction!=='out') && !zones.value.some(z=>z.name===scope.value))
-      throw new Error('请选择入站区域')
-    const port=t.type ? listPort(portText.value) : null
-    return {rules:t.rules.map(r=>scopedRule(t.type?{...r,port,protocol:protocol.value,...(t.type==='blocklist'?{blocklist:true as const}:{})}:r)),error:''}
-  } catch(e){return {rules:[],error:errorText(e)}}
+  if(info.value?.manager==='firewalld' && t.rules.some(r=>r.direction!=='out') && !zones.value.some(z=>z.name===scope.value))
+    return {rules:[],error:'请选择入站区域'}
+  let port: number | null = null
+  try { if(t.type) port = listPort(portText.value) }
+  catch { return {rules:[],error:''} } // The port field displays its own validation message.
+  return {rules:t.rules.map(r=>scopedRule(t.type?{...r,port,protocol:protocol.value,...(t.type==='blocklist'?{blocklist:true as const}:{})}:r)),error:''}
 })
 function reviewRow(rule:FirewallRule) {
   const row=templateRow(rule)
@@ -118,18 +118,20 @@ function stage(items:FirewallRule[]){
 function openTemplates(){
  resetScope()
  chosen.value=''
- templateError.value=''
  templateOpen.value=true
 }
 function fromTemplate(){
  const t=selectedTemplate.value
- if(!t)return
+ if(!t || !canReview.value || !templatePreview.value.rules.length)return
  try {
-   if(templatePreview.value.error) throw new Error(templatePreview.value.error)
+   const previous=drafts.value.length
    stage(templatePreview.value.rules)
    if(info.value?.manager==='firewalld' && scope.value) panelZone.value=scope.value
    templateOpen.value=false
- } catch(e){templateError.value=errorText(e)}
+   const added=drafts.value.length-previous
+   if(added) notify('已加入 '+added+' 条待应用规则')
+   else notify('这些规则已在待应用列表中','info')
+ } catch(e){notify(errorText(e),'error')}
 }
 function add(){
  try{stage([scopedRule(form.value)]);editor.value=false}
@@ -192,22 +194,38 @@ watch(()=>props.visible,visible=>{
    <p class="op-note">将保存永久策略并重载 firewalld。重载会替换所有区域的运行时配置，仅在运行时添加的规则可能丢失。请确认永久规则允许当前 SSH 端口 {{info?.port}} / TCP。</p>
    <template #footer><Button :disabled="busy" @click="targetReview=false">取消</Button><Button variant="primary" :disabled="busy" @click="applyTarget">{{busy?'正在应用…':'保存并重载'}}</Button></template>
  </Dialog>
- <Dialog v-model:open="templateOpen" title="使用防火墙模板" :description="[host,managerLabel].join(' · ')">
-   <div v-if="templates.length" class="form-stack">
-     <Select v-model="chosen" :options="templates.map(t=>({value:t.id,label:t.name+' · '+templateTypeLabel(t.type)}))" placeholder="选择主机库模板" label="防火墙模板" @update:model-value="templateError=''"/>
-     <ListPortFields v-if="selectedTemplate?.type" v-model:port="portText" v-model:protocol="protocol"/>
-     <label v-if="selectedTemplate && info && (info.manager==='ufw' || selectedTemplate.rules.some(r=>r.direction!=='out'))">
-       {{info.manager==='ufw'?'生效网卡':'入站区域 · 绑定网卡'}}
-       <Select v-model="scope" :options="scopeOptions" label="模板生效范围"/>
-     </label>
-     <p v-if="templatePreview.error" class="op-error" role="alert">{{templatePreview.error}}</p>
-     <FirewallTable v-if="selectedTemplate && templatePreview.rules.length" :rows="templatePreview.rules.map(reviewRow)" :label="selectedTemplate.name + '的模板规则'"/>
-     <p v-if="templateError" class="op-error" role="alert">{{templateError}}</p>
+ <Dialog v-model:open="templateOpen" wide title="使用防火墙模板" :title-icon="ShieldCheck" :description="[host,managerLabel].join(' · ')"
+   @open-auto-focus="event => { const target=templateForm?.querySelector('button'); if(target){ event.preventDefault(); target.focus() } }">
+   <div ref="templateForm" class="ft-use">
+     <template v-if="templates.length">
+       <label class="ft-name">主机库模板
+         <Select v-model="chosen" :options="templates.map(t=>({value:t.id,label:t.name+' · '+templateTypeLabel(t.type)}))" label="防火墙模板">
+           <template #value><span class="termdesk-select-value">{{selectedTemplate ? selectedTemplate.name+' · '+templateTypeLabel(selectedTemplate.type) : '请选择模板'}}</span></template>
+         </Select>
+       </label>
+       <template v-if="selectedTemplate">
+         <ListPortFields v-if="selectedTemplate.type" v-model:port="portText" v-model:protocol="protocol"/>
+         <div v-if="info && (info.manager==='ufw' || selectedTemplate.rules.some(r=>r.direction!=='out'))" class="ft-field">
+           <label class="ft-name">{{info.manager==='ufw'?'生效网卡':'入站区域 · 绑定网卡'}}
+             <Select v-model="scope" :options="scopeOptions" label="模板生效范围" :aria-invalid="!!templatePreview.error"
+               :aria-describedby="templatePreview.error ? ruleFormId+'-zone-error' : undefined"/>
+           </label>
+           <p v-if="templatePreview.error" :id="ruleFormId+'-zone-error'" class="ft-error" role="alert">{{templatePreview.error}}</p>
+         </div>
+         <section class="ft-preview" aria-label="规则预览">
+           <h3>规则预览 <small v-if="templatePreview.rules.length">{{templatePreview.rules.length}} 条</small></h3>
+           <FirewallTable v-if="templatePreview.rules.length" :rows="templatePreview.rules.map(reviewRow)" :label="selectedTemplate.name + '的模板规则'"/>
+           <p v-else class="ft-hint">请先检查上方设置。</p>
+           <p class="ft-hint">加入后可在待应用列表中审查，再应用到主机。</p>
+         </section>
+       </template>
+       <p v-else class="ft-hint">选择模板后可预览将加入待应用列表的规则。</p>
+     </template>
+     <div v-else class="ft-empty"><ShieldCheck aria-hidden="true"/><h2>暂无防火墙模板</h2><p>可在主机库的「防火墙模板」中新建。</p></div>
    </div>
-   <p v-else class="op-note">暂无模板，可在主机库的「防火墙模板」中新建。</p>
    <template #footer>
-     <Button @click="templateOpen=false">取消</Button>
-     <Button variant="primary" :disabled="!canReview || !templatePreview.rules.length" @click="fromTemplate">确认加入待应用</Button>
+     <Button size="sm" @click="templateOpen=false">{{templates.length?'取消':'关闭'}}</Button>
+     <Button v-if="templates.length" size="sm" variant="primary" :disabled="!canReview || !templatePreview.rules.length" @click="fromTemplate">加入待应用列表</Button>
    </template>
  </Dialog>
  <Dialog v-model:open="editor" title="添加防火墙规则" :title-icon="ShieldCheck" :description="[host,managerLabel,'IPv4'].join(' · ')">

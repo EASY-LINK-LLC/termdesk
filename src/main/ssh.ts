@@ -16,7 +16,7 @@ import { readFile, writeFile, rename, mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { Host } from '../shared/model'
 import { terminalRootRequired, yubikeyInsertPrompt, yubikeyTouchPrompt, type Credentials, type ElevationStage, type SshEvent, type SessionMode, type SessionState } from '../shared/ssh'
-import { runTerminalAccountScript, foregroundShellUid, existingAccountScript, loginAccountAdminEnabled, terminalIsRoot, withVerifiedTerminalScript } from './terminalAccount'
+import { runTerminalAccountScript, foregroundShellUid, existingAccountScript, listAuthorizedAccountKeys, loginAccountAdminEnabled, terminalIsRoot, withVerifiedTerminalScript } from './terminalAccount'
 import { authenticateSshPort, probeSshPort } from './sshPortMigration'
 import { isRootSession, listLinuxUsers, removeLinuxUser, checkCleanupResult, terminalCleanupScript, LinuxAccountOperations, type RootDraft } from './linuxAccount'
 import type { InitializedLogin, LinuxAccountInput, LinuxUser } from '../shared/linuxAccount'
@@ -250,7 +250,11 @@ export class SshSessions {
     session.shellRootVerified=verified
     return verified
   }
-  async configureLoginAccount(id:string, username:string, keys:string[], admin:boolean) {
+  async listAuthorizedAccountKeys(id:string) {
+    const session=this.get(id), {client}=await this.accountSession(id)
+    return listAuthorizedAccountKeys(client,session.host.username)
+  }
+  async configureLoginAccount(id:string, username:string, keys:string[], admin:boolean, change?:import('../shared/linuxAccount').AccountKeyChange) {
     const session=this.get(id)
     const {client}=await this.accountSession(id)
     if(!session.channel || !session.hostKey || username!==session.host.username || username==='root' || session.terminalAccount)
@@ -264,7 +268,7 @@ export class SshSessions {
       const user=users.find(item=>item.username===username && item.status==='ok')
       if(!user)throw new Error('请选择当前登录的本地普通账户')
       controller.signal.throwIfAborted()
-      const script=existingAccountScript(username,String(user.uid),keys,admin,sudoNamespace(session.hostKey,username))
+      const script=existingAccountScript(username,String(user.uid),keys,admin,sudoNamespace(session.hostKey,username),change)
       const {code,output}=await withVerifiedTerminalScript(client,username,script,controller.signal,async command=>{
         if (!await terminalIsRoot(client)) throw new Error('请回到当前主机的 root 提示符后重试')
         this.checkTerminalRevision(session,revision)
@@ -273,7 +277,13 @@ export class SshSessions {
         return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,'account')
       })
       if (code===20) throw new Error('当前终端已退出 root，请重新提权并刷新')
+      if (code===36) throw new Error('公钥或权限配置已变化，请刷新并核对服务器状态')
+      if (code===37) throw new Error('请至少保留一把原有的普通登录公钥')
+      if (code===38) throw new Error('请先为另一把密钥配置并验证提权权限，再移除最后一把提权密钥')
       if (code===35) throw new Error('DSA 密钥不支持此账户的提权策略')
+      if (change && code===31) throw new Error('未能核对账户身份或提权配置，请刷新后重试')
+      if (change && code===32) throw new Error('服务器正在处理其他账户操作，请稍后重试')
+      if (code!==0 && change) throw new Error('账户变更未全部确认，请刷新并核对 SSH 公钥和提权授权')
       if (code!==0) throw new Error('账户配置未完成：'+(output.slice(-300) || '退出码 '+code))
     } finally {session.firewallCapture=undefined;session.terminalAccount=undefined}
   }

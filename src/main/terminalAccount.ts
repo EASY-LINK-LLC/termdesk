@@ -1,3 +1,5 @@
+import accountKeysProgram from './account-keys.py?raw'
+import type { AccountKeySnapshot, AccountKeyChange } from '../shared/linuxAccount'
 import { createHash, randomUUID } from 'node:crypto'
 import type { Client, ClientChannel } from 'ssh2'
 import { validLinuxUsername } from '../shared/linuxAccount'
@@ -99,9 +101,30 @@ printf '%s' "$inherit"`
   return output === 'yes'
 }
 
-export function existingAccountScript(user: string, uid: string, keys: string[], admin: boolean, namespace: string) {
+const validFingerprint=(fp:unknown):fp is string=>typeof fp==='string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(fp)
+export async function listAuthorizedAccountKeys(client:Client,user:string):Promise<AccountKeySnapshot> {
+  if (!validLinuxUsername(user) || user==='root') throw new Error('请选择当前 SSH 登录的普通账户')
+  const {code,output}=await execute(client,'exec python3 -I - list '+user,Buffer.from(accountKeysProgram),160*1024)
+  if(code!==0)throw new Error('无法读取账户的 authorized_keys，请检查文件权限及服务器上的 Python 3 和 ssh-keygen')
+  const data=JSON.parse(output) as AccountKeySnapshot
+  if(!data || !/^[a-f0-9]{64}$/.test(data.revision) || !Array.isArray(data.keys) || data.keys.length>512 ||
+    !data.keys.every(k=>k && validFingerprint(k.fingerprint) && typeof k.algorithm==='string' && /^[a-zA-Z0-9_-]{1,64}$/.test(k.algorithm) && typeof k.restricted==='boolean')) throw new Error('服务器返回的公钥列表无效')
+  return data
+}
+
+function accountKeySteps(user:string, keys:string[], change:AccountKeyChange) {
+  if (!change || !/^[a-f0-9]{64}$/.test(change.revision) || typeof change.adminEnabled!=='boolean' || !Array.isArray(change.remove) ||
+      change.remove.length>512 || !change.remove.every(validFingerprint) || !Array.isArray(change.fingerprints) ||
+      keys.length!==change.fingerprints.length || !keys.every((key,i)=>change.fingerprints[i]==='SHA256:'+createHash('sha256').update(Buffer.from(key.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'')))
+    throw new Error('公钥选择已变化，请刷新重新核对')
+  const payload=Buffer.from(JSON.stringify({revision:change.revision,add:keys,remove:change.remove})).toString('base64')
+  return (mode:'check'|'apply'|'signers')=>(mode==='signers'?'':'runuser -u '+user+' -- ')+'python3 -I - '+mode+' '+user+" <<'TERMDESK_ACCOUNT_KEYS'\nREVIEWED_CHANGE = '"+payload+"'\n"+accountKeysProgram+'\nTERMDESK_ACCOUNT_KEYS'
+}
+
+export function existingAccountScript(user: string, uid: string, keys: string[], admin: boolean, namespace: string, change?:AccountKeyChange) {
   if (!validLinuxUsername(user) || !/^[1-9]\d*$/.test(uid) || !/^termdesk-sudo-[a-f0-9]{64}$/.test(namespace)
-      || !keys.length || !keys.every(validAccountPublicKey)) throw new Error('账户或公钥信息无效')
+      || (!keys.length && (!change?.remove.length || admin)) || !keys.every(validAccountPublicKey)) throw new Error('账户或公钥信息无效')
+  const steps=change && accountKeySteps(user,keys,change)
   const legacyDsa=keys.some(key=>key.startsWith('ssh-dss '))
   if(admin && legacyDsa)throw new Error('DSA 密钥不支持提权，请选择 Ed25519、RSA 或 ECDSA 密钥')
   const keyInput = (values:string[]) => "<<'TERMDESK_PUBLIC_KEYS'\n" + values.join('\n') + '\nTERMDESK_PUBLIC_KEYS'
@@ -129,16 +152,19 @@ uid=${uid}
 namespace=${namespace}
 ${accountAdminRecords}
 if [ "$inherit" = yes ] && ! ${sudoRuleMatches}; then inherit=no; fi
+${steps ? '[ "$inherit" = '+(change!.adminEnabled?'yes':'no')+' ] || exit 36\n'+steps('check') : ''}
 ${legacyDsa ? '[ "$inherit" = no ] || exit 35' : ''}
 ${admin ? 'if [ "$inherit" = no ]; then\n'+configureAdmin+'\nfi' : ''}
-${installKeyCommand(user,uid,keys.length)} ${keyInput(keys)}
-if [ "$inherit" = yes ]; then
+${steps ? '' : installKeyCommand(user,uid,keys.length)+' '+keyInput(keys)}
+if [ "$inherit" = yes ] && [ ${keys.length} -gt 0 ]; then
   ${keys.some(key=>!key.startsWith('sk-')) ? '(\n'+suSetup(user,namespace,true)+'\n)' : ''}
   (
 ${inheritAdminKeys}
   ) ${keyInput(keys)}
 ${admin ? 'else\n(\n'+sudoSetup(user,uid,namespace)+'\n) < "$signers"' : ''}
 fi
+${steps && change!.remove.length ? 'if [ -e "$base" ]; then\n  [ "$(cat "$base/uid")" = "$uid" ] && [ "$(cat "$base/namespace")" = "$namespace" ] && [ -f "$base/signers" ] || exit 31\n'+steps('signers')+'\nfi' : ''}
+${steps ? steps('apply') : ''}
 `
 }
 

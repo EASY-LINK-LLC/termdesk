@@ -81,7 +81,7 @@ onMounted(()=>refresh())
     <ToolHeader :title="accountToolNames.cleanup" refresh-label="刷新用户列表" :busy="busy" :refreshing="refreshing" @back="$emit('back')" @refresh="refresh(true)"/>
     <p>{{ address }}:{{ port }}</p>
     <RootSessionNotice v-if="isRoot===false && !shellRoot"/>
-    <label>服务器用户<Select v-model="choice" :options="options" :disabled="busy" :placeholder="busy?'正在处理…':'选择要清理的用户'" label="服务器用户"/></label>
+    <label>服务器用户<Select v-model="choice" :options="options" :disabled="busy || !options.length" :placeholder="busy?'正在处理…':snapshotValid && !options.length?'没有可清理的用户':'选择要清理的用户'" label="服务器用户"/></label>
     <p v-if="selected">主目录 · {{ selected.home }}</p>
     <Button variant="destructive" :disabled="!canRemove" :aria-disabled="refreshing || !canRemove" @click="confirmRemoval">删除用户和主目录…</Button>
     <p v-if="readError" role="alert">{{ readError }}</p>

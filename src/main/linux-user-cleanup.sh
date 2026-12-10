@@ -10,7 +10,7 @@ users() {
   accounts=$(getent passwd) || return 1
   printf '%s\n' "$accounts" | awk -F: '
     FILENAME=="/etc/login.defs" {
-      n=split($0,fields,/[[:space:]]+/)
+      split($0,fields," ")
       if(fields[1]=="UID_MIN") low=fields[2]
       if(fields[1]=="UID_MAX") high=fields[2]
       next
@@ -20,8 +20,8 @@ users() {
     END {
       for(i=1;i<=NR;i++) if(i in name){
         status="ok"
-        if(!localuser[i]) status="external"
-        else if(uid[i]+0<(low?low:1000) || uid[i]+0>(high?high:60000) || uid[i]==0 || uid[i]==65534) status="system"
+        if(uid[i]+0<(low?low:1000) || uid[i]+0>(high?high:60000) || uid[i]==0 || uid[i]==65534) status="system"
+        else if(!localuser[i]) status="external"
         else if(count[uid[i]]!=1) status="shared"
         else if(name[i]!~/^[A-Za-z_][A-Za-z0-9_.-]*[$]?$/ || home[i]!~/^\/[[:alnum:]_.\/-]+$/) status="path"
         if(name[i]~/[[:cntrl:]]/ || home[i]~/[[:cntrl:]]/) exit 1

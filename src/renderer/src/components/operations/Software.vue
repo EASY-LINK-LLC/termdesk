@@ -14,7 +14,7 @@ import Dialog from '../ui/Dialog.vue'
 import Select from '../ui/Select.vue'
 import Button from '../ui/Button.vue'
 
-const props=defineProps<{session:string;product:SoftwareId;visible:boolean;inventory?:OpsResponse['softwareInventory'];inventoryError:string}>()
+const props=defineProps<{session:string;product:SoftwareId;visible:boolean;backLabel:string;inventory?:OpsResponse['softwareInventory'];inventoryError:string}>()
 const emit=defineEmits<{back:[];terminal:[];refresh:[];configFile:[path:string]}>()
 const configOpen=ref(false),removeOpen=ref(false),removal=ref<string[]>([])
 const installed=computed(()=>props.inventory?.products[props.product]??{})
@@ -95,7 +95,7 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
 
 <template>
   <template v-if="showManager && inventory && (product==='supervisor' || product==='docker')">
-    <ServiceManager v-if="visible" :key="session+product" :session="session" :product="product" :version="version!" :root="inventory.terminalRoot" :busy="submitting"
+    <ServiceManager v-if="visible" :key="session+product" :session="session" :product="product" :version="version!" :back-label="backLabel" :root="inventory.terminalRoot" :busy="submitting"
       @back="emit('back')" @refresh="emit('refresh')" @generate="configOpen=true" @versions="versionsOpen=true" @remove="reviewRemoval" @config-file="emit('configFile',$event)"/>
   </template>
   <template v-else-if="showManager && inventory">
@@ -103,11 +103,11 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
     <p v-if="error" class="op-error" role="alert">{{error}}</p>
   </template>
   <template v-else-if="!inventory">
-    <ToolHeader :title="softwareNames[product]" back-label="返回软件列表" refresh-label="刷新安装状态" :refreshing="!inventoryError" @back="emit('back')" @refresh="emit('refresh')"/>
+    <ToolHeader :title="softwareNames[product]" :back-label="backLabel" refresh-label="刷新安装状态" :refreshing="!inventoryError" @back="emit('back')" @refresh="emit('refresh')"/>
     <p :class="inventoryError?'op-error':'op-note'" role="status">{{inventoryError||'正在读取安装状态…'}}</p>
   </template>
   <template v-else>
-  <ToolHeader :title="softwareNames[product]" :back-label="versionsOpen?'返回管理页':'返回软件列表'" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="versionsOpen?versionsOpen=false:emit('back')" @refresh="emit('refresh');refresh()"/>
+  <ToolHeader :title="softwareNames[product]" :back-label="versionsOpen?'返回管理页':backLabel" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="versionsOpen?versionsOpen=false:emit('back')" @refresh="emit('refresh');refresh()"/>
   <div class="software-form">
     <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
     <p v-else-if="inventory?.terminalRoot===null" class="op-note">请回到空闲终端后刷新权限。</p>

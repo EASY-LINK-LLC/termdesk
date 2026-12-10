@@ -60,7 +60,7 @@ export class Vault {
   return this.database ? listFidoCredentials(this.database).filter(entry=>entry.application.startsWith('ssh:')&&entry.publicKey?.startsWith('sk-')) : []
  }
  private hardwareMeta(entry:ResidentCredential,data:Data):CredentialMeta{
-  return this.meta({id:'fido:'+entry.id,name:entry.name,username:entry.username||undefined,kind:'key',algorithm:entry.publicKey?.split(' ')[0],created:0},data)
+  return this.meta({id:'fido:'+entry.id,name:entry.name,username:entry.username||undefined,kind:'key',fingerprint:entry.publicKey ? 'SHA256:'+createHash('sha256').update(Buffer.from(entry.publicKey.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'') : undefined,algorithm:entry.publicKey?.split(' ')[0],created:0},data)
  }
  private hardware(host:Host,id:string,alternates:string[]=[]){
   if(!isSshHost(host)||host.auth!=='key')throw new Error('YubiKey 只能用于 SSH 密钥认证')

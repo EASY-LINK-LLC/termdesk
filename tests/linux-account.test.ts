@@ -5,7 +5,7 @@ import type { Client, ClientChannel } from 'ssh2'
 import { describe, expect, it, vi } from 'vitest'
 import { portCommand } from '../src/main/sshPortMigration'
 import { initialSshPort } from '../src/shared/linuxAccount'
-import { LinuxAccountOperations, validateAccountInput, isRootSession, listLinuxUsers, removeLinuxUser } from '../src/main/linuxAccount'
+import { LinuxAccountOperations, validateAccountInput, isRootSession, listLinuxUsers, removeLinuxUser, terminalCleanupScript } from '../src/main/linuxAccount'
 
 const input = {username:'fixture', rootPassword:'r4nd0m!Q'.repeat(5), sudo:true, credentialId:'fido:'+'a'.repeat(64)}
 const portAccess = {current:22,login:async()=>{},probe:async()=>{}}
@@ -268,14 +268,23 @@ describe('Linux account shortcut', () => {
     await expect(listLinuxUsers(ssh.client)).rejects.toThrow('无法确认 SSH 会话权限')
   })
 
-  it('lists all account types and sends a selected account snapshot via standard input',async()=>{
-    const ssh=remote({code:0,output:'0\nroot:0:/root:system\nold:1001:/home/old:ok'}, {code:31}, {code:0})
-    const {isRoot,users:[root,old]}=await listLinuxUsers(ssh.client)
+  it('omits system accounts and sends only the chosen account snapshot via standard input',async()=>{
+    const ssh=remote({code:0,output:'0\nroot:0:/root:system\ndaemon:1:/usr/sbin:system\nnobody:65534:/nonexistent:system\nold:1001:/home/old:ok'}, {code:31}, {code:0})
+    const {isRoot,users}=await listLinuxUsers(ssh.client)
+    expect(users.map(u=>u.username)).toEqual(['old'])
+    const [old]=users
     expect(isRoot).toBe(true)
-    await expect(removeLinuxUser(ssh.client,root)).rejects.toThrow('普通用户')
+    const daemon={...old,username:'daemon',uid:1,home:'/usr/sbin',status:'system' as const}
+    await expect(removeLinuxUser(ssh.client,daemon)).rejects.toThrow('普通用户')
+    expect(()=>terminalCleanupScript(daemon)).toThrow('普通用户')
     await expect(removeLinuxUser(ssh.client,old)).rejects.toThrow('已变化')
     await removeLinuxUser(ssh.client,old)
     expect(ssh.inputs).toEqual(['','old\n1001\n/home/old\n','old\n1001\n/home/old\n'])
+  })
+
+  it('returns an empty cleanup list when the server has only system accounts',async()=>{
+    const ssh=remote({code:0,output:'0\nroot:0:/root:system\nbin:2:/bin:system'})
+    expect(await listLinuxUsers(ssh.client)).toEqual({isRoot:true,users:[]})
   })
 
   it('rejects invalid inputs before opening a channel', async () => {

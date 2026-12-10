@@ -1,0 +1,5 @@
+ARG BASE=termdesk-ssh-lab-ubuntu-firewall:local
+FROM ${BASE}
+RUN apt-get -o Acquire::Retries=2 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd dbus \
+ && rm -rf /var/lib/apt/lists/*

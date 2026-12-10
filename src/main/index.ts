@@ -829,16 +829,17 @@ app.whenReady().then(async () => {
   })
   guardedHandle('ssh:login-account-admin-enabled',(event,id)=>check(event).sessions.loginAccountAdminEnabled(idOf(id)))
   guardedHandle('ssh:terminal-account-root',(event,id)=>check(event).sessions.terminalAccountRoot(idOf(id)))
-  guardedHandle('ssh:configure-login-account',async(event,id,username,ids,admin)=>{
+  guardedHandle('ssh:list-authorized-account-keys',(event,id)=>check(event).sessions.listAuthorizedAccountKeys(idOf(id)))
+  guardedHandle('ssh:configure-login-account',async(event,id,username,ids,admin,change)=>{
     const context=check(event), sid=idOf(id)
-    if(typeof username!=='string' || typeof admin!=='boolean' || !Array.isArray(ids) || !ids.length || ids.some(id=>typeof id!=='string')) throw new Error('请核对当前账户和所选公钥')
+    if(typeof username!=='string' || typeof admin!=='boolean' || !Array.isArray(ids) || (!ids.length && !change?.remove?.length) || ids.length>512 || ids.some(id=>typeof id!=='string')) throw new Error('请核对当前账户和所选公钥')
     const revision=context.revision, access=securityRevision
     const keys=await vault.accountPublicKeys(username,[...new Set<string>(ids)])
     requireCurrent(context,revision,access)
     const endpoint=sshEndpoint(context.sessions.host(sid))
     if(rootRotations.has(endpoint))throw new Error('请先完成该服务器的账户操作')
     rootRotations.set(endpoint,{session:sid,active:true})
-    try {await context.sessions.configureLoginAccount(sid,username,keys,admin)}
+    try {await context.sessions.configureLoginAccount(sid,username,keys,admin,change)}
     finally {rootRotations.delete(endpoint)}
   })
   guardedHandle('ssh:create-account',async(event,id,input:LinuxAccountInput)=>{

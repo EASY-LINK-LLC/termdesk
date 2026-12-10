@@ -51,6 +51,11 @@ function restoreFocus(event: Event) {
 
 <template>
   <DropdownMenu context :items="items" @open-change="openChanged" @select="select" @close-auto-focus="restoreFocus">
-    <slot/>
+    <!-- Keep the xterm mount element and its Vue ref separate from the menu trigger. -->
+    <div class="terminal-clipboard-target"><slot/></div>
   </DropdownMenu>
 </template>
+
+<style scoped>
+.terminal-clipboard-target { display: flex; flex: 1; min-width: 0; min-height: 0; }
+</style>

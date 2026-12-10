@@ -1,0 +1,49 @@
+name: termdesk-ssh-lab
+
+# The private cgroup namespace is remounted writable before systemd starts.
+x-lab: &lab
+  pull_policy: never
+  cgroup: private
+  cap_add: [NET_ADMIN, SYS_ADMIN]
+  environment:
+    container: docker
+  tmpfs: [/run, /run/lock, /tmp]
+  stop_signal: SIGRTMIN+3
+  secrets: [root_password_hash]
+  volumes:
+    - ./init-systemd.sh:/usr/local/sbin/termdesk-init-systemd:ro
+  entrypoint: [/bin/sh, /usr/local/sbin/termdesk-init-systemd]
+
+secrets:
+  root_password_hash:
+    file: ${TERMDESK_LAB_ROOT_HASH_FILE:-${HOME}/.config/termdesk-ssh-lab/root-password.hash}
+
+services:
+  debian:
+    <<: *lab
+    image: termdesk-ssh-lab-debian-systemd:v1
+    hostname: debian-lab
+    ports:
+      - "127.0.0.1:22221:22221"
+      - "127.0.0.1:32221:32221"
+  ubuntu:
+    <<: *lab
+    image: termdesk-ssh-lab-ubuntu-systemd:v1
+    hostname: ubuntu-lab
+    ports:
+      - "127.0.0.1:22222:22222"
+      - "127.0.0.1:32222:32222"
+  rocky:
+    <<: *lab
+    image: termdesk-ssh-lab-rocky-firewall:local
+    hostname: rocky-lab
+    ports:
+      - "127.0.0.1:22223:22223"
+      - "127.0.0.1:32223:32223"
+  centos:
+    <<: *lab
+    image: termdesk-ssh-lab-centos-firewall:local
+    hostname: centos-lab
+    ports:
+      - "127.0.0.1:22224:22224"
+      - "127.0.0.1:32224:32224"

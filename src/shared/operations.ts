@@ -17,6 +17,10 @@ export type ListType = 'allowlist' | 'blocklist'
 export interface FirewallTemplate { type?: ListType; id: string; name: string; rules: FirewallRule[] }
 
 export function parseRule(value: unknown): FirewallRule {
+  return parseFirewallRule(value, false)
+}
+
+function parseFirewallRule(value: unknown, normalizeList24: boolean): FirewallRule {
   const rule = value as FirewallRule
   if (!rule || (rule.direction !== undefined && !['in','out'].includes(rule.direction)) || !['allow','deny'].includes(rule.action) || !['tcp','udp','all'].includes(rule.protocol)
     || (rule.port !== null && (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535))
@@ -31,8 +35,12 @@ export function parseRule(value: unknown): FirewallRule {
     || (match[2] !== undefined && (String(Number(match[2]))!==match[2] || Number(match[2])>32))) throw new Error((rule.direction==='out'?'目标':'来源')+'须为 IPv4 地址或 CIDR 网段')
   const prefix = Number(match[2] ?? 32)
   const address = match[1].split('.').reduce((n,part)=>n*256+Number(part),0)
-  if (address % 2**(32-prefix)) throw new Error('CIDR 请填写网段起始地址')
-  return {...(rule.blocklist ? {blocklist:true as const} : {}), ...(rule.zone ? {zone:rule.zone} : {}), ...(rule.iface ? {iface:rule.iface} : {}), direction:rule.direction ?? 'in',action:rule.action,protocol:rule.protocol,port:rule.port,source:rule.source,note:rule.note.trim()}
+  let source = rule.source
+  if (address % 2**(32-prefix)) {
+    if (!normalizeList24 || prefix !== 24) throw new Error('CIDR 请填写网段起始地址')
+    source = match[1].slice(0, match[1].lastIndexOf('.') + 1) + '0/24'
+  }
+  return {...(rule.blocklist ? {blocklist:true as const} : {}), ...(rule.zone ? {zone:rule.zone} : {}), ...(rule.iface ? {iface:rule.iface} : {}), direction:rule.direction ?? 'in',action:rule.action,protocol:rule.protocol,port:rule.port,source,note:rule.note.trim()}
 }
 export function parseTemplates(value: unknown): FirewallTemplate[] {
   if (!Array.isArray(value) || value.length>200) throw new Error('防火墙模板列表无效')
@@ -64,8 +72,8 @@ export function listRules(text: string, type: ListType, port: number | null, pro
     const source = line.trim()
     if (!source) continue
     try {
-      const rule = parseRule({direction:'in',action:type==='allowlist'?'allow':'deny',port,protocol,source,note:''})
-      rules.set(source.replace(/\/32$/, ''), rule)
+      const rule = parseFirewallRule({direction:'in',action:type==='allowlist'?'allow':'deny',port,protocol,source,note:''}, true)
+      rules.set(rule.source.replace(/\/32$/, ''), rule)
     } catch (error) { throw new Error('第 '+(index+1)+' 行：'+(error as Error).message) }
   }
   if (!rules.size || rules.size>64) throw new Error('请填写 1–64 个不同的 IPv4 地址或 CIDR')

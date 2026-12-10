@@ -49,13 +49,24 @@ it('round-trips address lists, diagnoses invalid lines and separates scopes',()=
   const t={id:'deny',name:'黑名单',type:'blocklist',rules}
   expect(parseTemplates([t])).toEqual([t])
   expect(rules.map(r=>[r.action,r.port])).toEqual([['deny',null],['deny',null]])
-  expect(()=>listRules('192.0.2.1\n192.0.2.1/24','allowlist',443,'tcp')).toThrow('第 2 行')
+  expect(()=>listRules('192.0.2.1\n192.0.2.256/24','allowlist',443,'tcp')).toThrow('第 2 行')
   expect(()=>listPort('0')).toThrow()
   expect(()=>parseTemplates([{...t,type:'allowlist'}])).toThrow()
   expect(blocksCurrentSsh(rules[1],22,'198.51.100.15')).toBe(true)
   expect(blocksCurrentSsh(rules[1],22,'192.0.2.1')).toBe(false)
   expect(ruleLabel({...rules[0],zone:'public'})).not.toBe(ruleLabel({...rules[0],zone:'work'}))
   expect(()=>parseRule({...rules[0],iface:'eth+'})).toThrow()
+})
+
+it.each(['allowlist','blocklist'] as const)('normalizes /24 entries before counting unique %s rules',type=>{
+  const input=Array.from({length:256},(_,n)=>'192.168.0.'+n+'/24')
+  input.push('199.222.22.1/24','88.22.11.255/24','192.168.0.1')
+  const rules=listRules(input.join('\n'),type,443,'tcp')
+  expect(rules.map(r=>r.source)).toEqual(['192.168.0.0/24','199.222.22.0/24','88.22.11.0/24','192.168.0.1'])
+  expect(parseTemplates([{id:'vpn',name:'VPN',type,rules}])[0].rules).toEqual(rules)
+  for (const invalid of ['192.168.0.01/24','192.168.0.256/24','256.168.0.1/24','192.168.0.1/33','192.168.0.1/16']) {
+    expect(()=>listRules(invalid,type,443,'tcp')).toThrow('第 1 行')
+  }
 })
 
 it('keeps ALL/22 distinct from ALL ports and protects the current SSH connection', () => {

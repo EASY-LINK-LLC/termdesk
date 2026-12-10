@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import AccountAuthorizedKeys from './AccountAuthorizedKeys.vue'
 import ToolHeader from './operations/ToolHeader.vue'
 import { accountToolNames } from './operations/accountToolNames'
 import { ArrowRight, Copy, Eye, EyeOff } from '@lucide/vue'
@@ -19,9 +20,10 @@ const username = ref('devops'), rootPassword = ref(''), revealed = ref(false), s
 const isRoot = ref<boolean>()
 const shellRoot = ref(false)
 const existingMode = computed(() => isRoot.value === false && !result.value)
-const enableExistingAdmin = ref(false)
+
 const adminState = ref<'loading'|'enabled'|'disabled'|'unknown'>('loading')
-const configured = ref(false)
+const keyRefresh = ref(0)
+let silentRefresh = -1
 const permissionError = ref('')
 const permissionRefresh = ref(0)
 const checkingPermission = ref(false)
@@ -56,7 +58,12 @@ async function readAdminState(sessionId: string) {
 }
 
 function refreshPermission() {
-  if (!busy.value && !checkingPermission.value) permissionRefresh.value++
+  if (!busy.value && !checkingPermission.value) { permissionRefresh.value++; keyRefresh.value++ }
+}
+
+function recheckAfterApply() {
+  shellRoot.value = false
+  silentRefresh = ++permissionRefresh.value
 }
 
 watch([() => props.visible, () => props.sessionId, permissionRefresh, () => securityState.locked], async ([visible, sessionId, refresh, locked], previous, onCleanup) => {
@@ -66,9 +73,7 @@ watch([() => props.visible, () => props.sessionId, permissionRefresh, () => secu
     isRoot.value = undefined
     shellRoot.value = false
     adminState.value = 'loading'
-    enableExistingAdmin.value = false
     permissionError.value = ''
-    configured.value = false
   }
   checkingPermission.value = visible && !locked
   if (!visible || locked) return
@@ -84,9 +89,8 @@ watch([() => props.visible, () => props.sessionId, permissionRefresh, () => secu
     isRoot.value = allowed
     shellRoot.value = elevated && props.shellRevision === revision
     adminState.value = admin
-    if (admin !== 'disabled') enableExistingAdmin.value = false
     permissionError.value = ''
-    if (refresh && previous[2] !== refresh) {
+    if (refresh && previous[2] !== refresh && refresh !== silentRefresh) {
       const verified = allowed || shellRoot.value
       if (admin === 'unknown') {
         const terminal = verified ? '当前终端已取得 root 权限' : '当前终端尚未取得 root 权限'
@@ -123,23 +127,6 @@ watch(() => [props.visible, props.vaultRevision, securityState.locked], async (_
 }, {immediate:true})
 watch(() => securityState.locked, locked => { if (locked) { rootPassword.value = ''; revealed.value = false; shellRoot.value = false } }, {flush:'sync'})
 watch(() => props.shellRevision, () => { shellRoot.value = false })
-
-const canConfigure = computed(() => shellRoot.value && adminState.value !== 'loading' && !busy.value && !permissionError.value && !loading.value && credentialIds.value.length > 0)
-async function configureExisting() {
-  if (checkingPermission.value || !canConfigure.value) return
-  busy.value = true
-  configured.value = false
-  try {
-    const ids = [...credentialIds.value]
-    const includeAdmin = adminState.value === 'disabled' && enableExistingAdmin.value
-    await window.termdesk!.ssh.configureLoginAccount(props.sessionId,props.host.username,ids,includeAdmin)
-    configured.value = true
-    notify(props.host.username+' 已配置 '+ids.length+' 把 SSH 公钥'+(includeAdmin || adminState.value==='enabled'?'及 sudo、su 权限。':'。'))
-    enableExistingAdmin.value = false
-    adminState.value = await readAdminState(props.sessionId)
-  } catch (e) { notify(message(e),'error') }
-  finally { busy.value = false; shellRoot.value = false }
-}
 
 async function submit() {
   if (busy.value || checkingPermission.value || permissionError.value || isRoot.value !== true || (!result.value && !canInitialize.value)) return
@@ -191,12 +178,12 @@ function back() {
   <section class="terminal-tool-panel account-panel" :aria-label="accountToolNames.init">
     <ToolHeader :title="accountToolNames.init" refresh-label="刷新权限" :busy="busy" :refreshing="checkingPermission" @back="back" @refresh="refreshPermission"/>
     <p class="endpoint">{{ host.username }}@{{ host.address }}:{{ host.port }}</p>
-    <div v-if="isRoot === false && !shellRoot && !configured" ref="permissionNotice">
+    <div v-if="isRoot === false && !shellRoot" ref="permissionNotice">
       <RootSessionNotice/>
     </div>
     <p v-if="permissionError" role="alert">{{ permissionError }}</p>
 
-    <form @submit.prevent="existingMode ? configureExisting() : !result && submit()">
+    <form @submit.prevent="!existingMode && !result && submit()">
       <template v-if="!result">
         <section>
           <h3>SSH 登录</h3>
@@ -214,7 +201,7 @@ function back() {
             <p v-if="!existingMode && !portValid" class="field-error" role="alert">请输入 20000–59999 的整数。</p>
             <label class="row"><span>用户名</span><span v-if="existingMode">{{ host.username }}</span><Input v-else v-model="username" label="用户名" required maxlength="32" autocomplete="off" :disabled="busy"/></label>
             <p v-if="!existingMode && username && !validLinuxUsername(username)" class="field-error" role="alert">用户名须以小写字母或下划线开头，可含数字和短横线。</p>
-            <div class="row">
+            <div v-if="!existingMode" class="row">
               <span>SSH 公钥</span>
               <Select wide-menu v-model:selected-values="credentialIds" label="SSH 公钥（可多选）" :options="keyOptions" :disabled="busy || loading || !keyOptions.length">
                 <template #value><span>{{ loading ? '加载中…' : credentialIds.length ? '已选 '+credentialIds.length+' 把' : keyOptions.length ? '选择公钥' : '无匹配的公钥' }}</span></template>
@@ -223,15 +210,10 @@ function back() {
           </div>
           <p v-if="keyError" role="alert">{{ keyError }}</p>
         </section>
-        <section>
-          <h3>{{ existingMode ? host.username + ' 的管理员权限' : '管理员权限' }}</h3>
-          <div v-if="isRoot === undefined || (existingMode && adminState !== 'disabled')" class="group row" role="status">
-            <span>sudo 和 su<small>{{ isRoot === undefined || adminState === 'loading' ? '正在读取权限配置…' : adminState === 'enabled' ? '已启用，所选 SSH 密钥自动继承' : '未能读取提权配置，请刷新重试' }}</small></span>
-          </div>
-          <label v-else-if="existingMode" class="group row admin">
-            <span>启用 sudo 和 su<small>所选 SSH 密钥均可用于提权</small></span>
-            <input v-model="enableExistingAdmin" type="checkbox" role="switch" :disabled="busy || !credentialIds.length"/>
-          </label>
+        <AccountAuthorizedKeys v-if="existingMode" :session="sessionId" :username="host.username" :endpoint="host.username+'@'+host.address+':'+host.port" :visible="visible&&!securityState.locked" :refresh="keyRefresh" :permitted="shellRoot&&!permissionError" :checking="checkingPermission" :admin="adminState" :keys="availableKeys" :keys-loading="loading" @busy="busy=$event" @settled="recheckAfterApply"/>
+        <section v-else>
+          <h3>管理员权限</h3>
+          <div v-if="isRoot===undefined" class="group row" role="status">正在读取权限配置…</div>
           <label v-else class="group row admin">
             <span>允许 sudo 和 su<small>所选 SSH 密钥均可用于提权</small></span>
             <input v-model="sudo" type="checkbox" role="switch" :disabled="busy || !credentialIds.length"/>
@@ -247,8 +229,7 @@ function back() {
         </div>
         <p class="hint">{{ result && (!result.pendingStep || result.pendingStep === 'finish') ? 'root 密码已更新并加密保存。可在主机管理中右键导出。' : '此次配置会更新服务器的 root 密码。新密码仅加密保存到这台主机的记录中。' }}</p>
       </section>
-      <div v-if="!result" class="actions">
-        <Button v-if="existingMode" type="submit" variant="primary" :disabled="!canConfigure" :aria-disabled="checkingPermission || !canConfigure">{{ busy ? '正在配置…' : '应用账户配置' }}</Button>
+      <div v-if="!result && !existingMode" class="actions">
         <Button v-if="!existingMode" type="submit" variant="primary" :disabled="!canInitialize" :aria-disabled="checkingPermission || !canInitialize">{{ busy ? '正在配置…' : accountToolNames.init }}</Button>
         <Button v-if="isRoot" variant="ghost" :disabled="busy || !!permissionError || !validLinuxUsername(username)" @click="enableSu">为已有账户启用 su</Button>
       </div>

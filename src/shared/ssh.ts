@@ -18,7 +18,8 @@ export interface SshApi {
   isRootSession(id:string):Promise<boolean>
   loginAccountAdminEnabled(id:string):Promise<boolean>
   terminalAccountRoot(id:string):Promise<boolean>
-  configureLoginAccount(id:string, username:string, credentialIds:string[], admin:boolean):Promise<void>
+  listAuthorizedAccountKeys(id:string):Promise<import('./linuxAccount').AccountKeySnapshot>
+  configureLoginAccount(id:string, username:string, credentialIds:string[], admin:boolean, change?:import('./linuxAccount').AccountKeyChange):Promise<void>
   listLinuxUsers(id:string):Promise<LinuxUserList>
   removeLinuxUser(id:string,user:LinuxUser):Promise<boolean>
   createAccount(id: string, input: LinuxAccountInput): Promise<LinuxAccountResult>

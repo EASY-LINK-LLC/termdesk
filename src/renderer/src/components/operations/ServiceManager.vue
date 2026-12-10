@@ -11,7 +11,7 @@ import { read, errorText } from './client'
 import Logs from './Logs.vue'
 import ToolHeader from './ToolHeader.vue'
 
-const props=defineProps<{session:string;product:ManagedService;version:string;root:boolean|null;busy:boolean}>()
+const props=defineProps<{session:string;product:ManagedService;version:string;backLabel:string;root:boolean|null;busy:boolean}>()
 const emit=defineEmits<{back:[];refresh:[];generate:[];versions:[];remove:[];configFile:[path:string]}>()
 const name=computed(()=>softwareNames[props.product])
 const info=ref<OpsResponse['serviceOverview']>(), failure=ref('')
@@ -51,7 +51,7 @@ onBeforeUnmount(()=>{disposed=true})
 </script>
 
 <template>
-  <ToolHeader :title="'软件管理 › '+name" back-label="返回软件列表" refresh-label="刷新服务状态" :refreshing="loading" :busy="busy" @back="emit('back')" @refresh="emit('refresh');refresh()"/>
+  <ToolHeader :title="'软件管理 › '+name" :back-label="backLabel" refresh-label="刷新服务状态" :refreshing="loading" :busy="busy" @back="emit('back')" @refresh="emit('refresh');refresh()"/>
   <div class="service-identity">
     <span class="service-icon"><component :is="product==='docker'?Container:Workflow"/></span>
     <div><h2>{{name}}</h2><small>{{version}}<template v-if="info"> · {{info.manager}}</template></small></div>

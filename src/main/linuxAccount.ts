@@ -153,7 +153,8 @@ export async function listLinuxUsers(client:Client):Promise<LinuxUserList> {
     if(extra.length||!username||!/^\d+$/.test(uid)||!['ok','system','external','shared','path'].includes(status))throw new Error('服务器返回的用户记录无效')
     return {username,uid:Number(uid),home,status:status as LinuxUser['status']}
   })
-  return {isRoot, users}
+  // Keep the full remote inventory for shared-home checks, but never offer system accounts.
+  return {isRoot, users:users.filter(user=>user.status!=='system')}
 }
 
 function cleanupInput(user:LinuxUser) {

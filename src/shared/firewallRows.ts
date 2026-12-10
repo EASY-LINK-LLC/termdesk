@@ -15,7 +15,7 @@ const policies = { ALLOW: '允许', DENY: '拒绝', REJECT: '拒绝（回应）'
 function portRange(ports: string) {
   return ports.split(',').map(range => {
     const [first, last = first] = range.split(':')
-    return first + '/' + last
+    return first === last ? first : first + '/' + last
   }).join(', ')
 }
 

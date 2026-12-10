@@ -56,7 +56,7 @@
   .ft-list .ft-open { padding-right: 44px; }
 }
 .ft-section-head, .ft-rule-head, .ft-disclosure { display: flex; align-items: center; }
-.dialog-content:has(.ft-editor,.ft-delete) .button {
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .button {
   min-height: 30px;
   height: 30px;
   padding: 0 11px;
@@ -65,16 +65,16 @@
   font-weight: 500;
   gap: 5px;
 }
-.dialog-content:has(.ft-editor,.ft-delete) .button svg { width: 15px; height: 15px; }
-.dialog-content:has(.ft-editor) .button.primary {
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .button svg { width: 15px; height: 15px; }
+.dialog-content:has(.ft-editor,.ft-use) .button.primary {
   color: #fff;
   background: color-mix(in srgb,var(--primary) 77%,#002952);
   border-color: transparent;
 }
-.dialog-content:has(.ft-editor) .button.primary:hover:enabled {
+.dialog-content:has(.ft-editor,.ft-use) .button.primary:hover:enabled {
   background: color-mix(in srgb,var(--primary) 82%,#002952);
 }
-.ft-library button:active:enabled, .dialog-content:has(.ft-editor,.ft-delete) button:active:enabled { filter: brightness(.92); }
+.ft-library button:active:enabled, .dialog-content:has(.ft-editor,.ft-delete,.ft-use) button:active:enabled { filter: brightness(.92); }
 .ft-delete p, .ft-delete > span { font-size: 13px; }
 .ft-delete ul { margin: 0; padding: 0; list-style: none; }
 .ft-rules { border: 1px solid var(--border); border-radius: 12px; }
@@ -82,18 +82,18 @@
 .ft-delete > strong { font-size: 14px; font-weight: 600; }
 .ft-library .ft-trash, .dialog-content .ft-trash { color: var(--muted-foreground); width: 30px; padding: 0; }
 .ft-library .ft-trash:hover, .dialog-content .ft-trash:hover { color: var(--destructive); background: var(--control-hover); }
-.dialog-content:has(.ft-editor,.ft-delete) { border-radius: 16px; max-height: min(86dvh,820px); }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) { border-radius: 16px; max-height: min(86dvh,820px); }
 .dialog-content.wide:has(.ft-editor) { width: min(552px,calc(100vw - 32px)); }
 .dialog-content:has(.ft-delete) { width: min(420px,calc(100vw - 32px)); }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-header { flex: none; padding: 20px 22px 12px; border: 0; }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-title { font-size: 18px; gap: 10px; }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-title svg { width: 30px; height: 30px; padding: 5px; border-radius: 8px; background: var(--primary-soft); color: var(--primary); }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-header { flex: none; padding: 20px 22px 12px; border: 0; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-title { font-size: 18px; gap: 10px; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-title svg { width: 30px; height: 30px; padding: 5px; border-radius: 8px; background: var(--primary-soft); color: var(--primary); }
 .dialog-content:has(.ft-delete) .dialog-title svg { color: var(--destructive); background: color-mix(in srgb,var(--destructive) 12%,transparent); }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-close { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-close svg { width: 15px; height: 15px; }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-body { min-height: 0; overflow-y: auto; padding: 6px 22px 20px; }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-footer { flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 22px; }
-.dialog-content:has(.ft-editor,.ft-delete) .dialog-footer .button { min-width: 68px; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-close { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-close svg { width: 15px; height: 15px; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-body { min-height: 0; overflow-y: auto; padding: 6px 22px 20px; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-footer { flex: none; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 22px; }
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) .dialog-footer .button { min-width: 68px; }
 .ft-name {
   font-size: 13px;
   font-weight: 500;
@@ -102,7 +102,7 @@
 }
 .ft-name { display: grid; gap: 6px; }
 .ft-editor .input { height: 32px; border-radius: 7px; font-size: 13px; font-weight: 400; }
-.ft-section-head { justify-content: space-between; margin: 18px 0 7px; }
+.ft-section-head { justify-content: space-between; gap: 8px; }
 .ft-section-head h3 { display: flex; align-items: baseline; gap: 6px; font-size: 13px; font-weight: 600; margin: 0; }
 .ft-section-head h3 span { color: var(--muted-foreground); font-weight: 400; }
 .ft-editor .ft-section-head .button.ft-add { color: light-dark(#1266a8,#81bcf1); }
@@ -118,7 +118,7 @@
 .ft-delete li { padding: 4px 0; font: 12px/1.5 'Source Code Pro', monospace; overflow-wrap: anywhere; }
 .ft-error { flex-basis: 100%; font-size: 13px; color: var(--destructive); overflow-wrap: anywhere; }
 
-.dialog-content:has(.ft-editor,.ft-delete) {
+.dialog-content:has(.ft-editor,.ft-delete,.ft-use) {
   --ft-secondary: color-mix(in srgb,var(--muted-foreground) 78%,var(--foreground));
 }
 .ft-delete p, .ft-delete > span,
@@ -129,3 +129,31 @@
   color: #fff;
 }
 .dialog-content:has(.ft-delete) .dialog-footer .button.destructive:hover:enabled { background: #a82b3d; }
+
+
+.dialog-content.wide:has(.ft-use) { width: min(580px,calc(100vw - 32px)); }
+.dialog-content:has(.ft-use) .dialog-header > div { min-width: 0; overflow-wrap: anywhere; }
+.dialog-content:has(.ft-use) .dialog-description { margin-left: 40px; }
+.ft-editor, .ft-use { display: grid; gap: 16px; }
+.ft-field { min-width: 0; display: grid; gap: 4px; }
+.ft-settings, .ft-preview { display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px; min-width: 0; }
+.ft-types { min-width: 0; border: 0; padding: 0; margin: 0; }
+.ft-types legend, .ft-port-fields label { font-size: 13px; font-weight: 500; }
+.ft-types legend { margin-bottom: 6px; padding: 0; }
+.ft-choices { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); padding: 3px; border-radius: 8px; background: var(--muted); border: 1px solid var(--border); }
+.ft-choices label { position: relative; cursor: pointer; }
+.ft-choices input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.ft-choices span { display: grid; place-items: center; min-height: 30px; padding: 3px; border-radius: 5px; text-align: center; font-size: 13px; color: var(--ft-secondary); }
+.ft-choices input:checked + span { background: var(--card); color: var(--foreground); font-weight: 600; box-shadow: 0 0 0 1px var(--border); }
+.ft-choices input:focus-visible + span { outline: 2px solid var(--primary); outline-offset: -2px; }
+.ft-hint, .ft-preview h3 small { margin: 0; font-size: 12px; line-height: 1.5; font-weight: 400; color: var(--ft-secondary); }
+.ft-editor .ft-addresses { height: auto; min-height: 5em; resize: vertical; padding-block: 8px; font: 13px/1.55 ui-monospace, monospace; }
+.ft-port-fields { align-items: start; }
+.ft-port-fields .input { height: 32px; font-size: 13px; font-weight: 400; }
+.ft-error { margin: 4px 0 0; }
+.ft-rule-error { padding: 0 14px 12px; }
+.ft-preview h3 { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 14px; }
+.ft-use .ft-empty { padding: 20px 0; }
+@media (max-width:420px) {
+  .fw-fields.ft-port-fields { grid-template-columns: 1fr; }
+}
