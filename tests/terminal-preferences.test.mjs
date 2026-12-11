@@ -26,3 +26,24 @@ it.each(['dark','light','night-owl','pro','monokai'])('keeps the current %s pref
 it('uses dark for an unknown palette',async()=>{
  expect((await openSettings('unknown')).terminalPreferences.value.theme).toBe('dark')
 })
+
+it('imports legacy Windows appearance settings once and restores them after clearing the local cache',async()=>{
+ const browserStore=new Map([[key,JSON.stringify({theme:'legacy-light',fontSize:18})]])
+ vi.stubGlobal('localStorage',{
+  getItem:k=>browserStore.get(k)??null,setItem:(k,v)=>browserStore.set(k,v),removeItem:k=>browserStore.delete(k)
+ })
+ let roaming=null
+ const terminalSettings={read:()=>roaming,write:value=>{roaming=value;return true}}
+ vi.stubGlobal('window',{termdesk:{terminalSettings},addEventListener:vi.fn()})
+ vi.resetModules()
+ const page=await import('../src/renderer/src/terminalPreferences')
+ expect(page.terminalPreferences.value).toEqual({theme:'light',fontSize:18})
+ expect(browserStore.has(key)).toBe(false)
+ page.terminalPreferences.value.fontSize=20
+ await (await import('vue')).nextTick()
+ expect(JSON.parse(roaming)).toEqual({theme:'light',fontSize:20})
+ browserStore.clear()
+ vi.resetModules()
+ const reopened=await import('../src/renderer/src/terminalPreferences')
+ expect(reopened.terminalPreferences.value).toEqual({theme:'light',fontSize:20})
+})

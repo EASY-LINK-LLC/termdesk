@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { configureWindowsStorage, clearWindowsTemp, terminalSettingsFile } from './windowsStorage'
 import {confirmMetalPurchase} from './vmrackMetalConfirm'
 import {createRecharge} from './vmrackRecharge'
 import {PurchaseSession,purchaseCatalog,lookupOrder} from './vmrackPurchase'
@@ -9,7 +11,7 @@ import { app, BrowserWindow, ipcMain, dialog, shell, powerMonitor, safeStorage }
 import { execFile } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { mkdir, readFile, writeFile, rename, stat, realpath } from 'node:fs/promises'
 import { mergeWorkspace } from '../shared/workspaceMerge'
 import { createEmptyWorkspace, isSshHost, parseWorkspace, type Host } from '../shared/model'
@@ -196,7 +198,7 @@ function releaseAccountOperations(ids:Set<string>) {
  }
 }
 function loginHardware(context:WindowContext,revision:number,entries:StoredResidentCredential[]):HardwareIdentity {
- const root=fidoRoot(),runtime=join(app.getPath('userData'),'fido2-runtime')
+ const root=fidoRoot(),runtime=fidoRuntime()
  const unlocked=async(signal:AbortSignal)=>{
   if(!await waitForUnlock(context,revision,signal))throw new Error('窗口已关闭或操作已取消')
   requireCurrent(context,revision)
@@ -253,7 +255,7 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
   const context=owner();if(!await waitForUnlock(context,revision))return false
   const result=await confirmUnlocked(context,revision,{type:'warning',message,detail,buttons:['取消','确认'],defaultId:0,cancelId:0,noLink:true})
   return await waitForUnlock(context,revision)&&result.response===1
- },undefined,(source,target)=>sshEndpoint(sessions.host(source))===sshEndpoint(sessions.host(target)),id=>sshEndpoint(sessions.host(id)))
+ },windowsStorage?.temp,(source,target)=>sshEndpoint(sessions.host(source))===sshEndpoint(sessions.host(target)),id=>sshEndpoint(sessions.host(id)))
  if(finderDragBridge)finderDrag=new FinderDragController({bridge:finderDragBridge,files,nativeHandle:()=>window.getNativeWindowHandle(),verifySession:id=>{if(!current(owner(),revision))throw new Error('窗口已关闭或页面已重新载入');sessions.host(id)},trace:traceNativeDrag,notify:event=>{traceNativeDrag(event.type,event.token,event.type==='end'?(event.cancelled?'cancelled':'copy'):'');if(current(owner(),revision))window.webContents.send('files:native-drag-event',event)}})
  const rdpPorts=new RdpPortSettings(window)
  const rdp=createRdpService(window,event=>{
@@ -339,6 +341,26 @@ function createWindow(host?:Host):WindowContext {
  return context
 }
 const ownsWorkspace=app.requestSingleInstanceLock()
+// An explicitly overridden userData path (e.g. a test profile) owns its own session.
+const defaultWindowsProfile = process.platform === 'win32' && relative(join(app.getPath('appData'), 'TermDesk'), app.getPath('userData')) === ''
+const windowsStorage = ownsWorkspace && defaultWindowsProfile
+  ? configureWindowsStorage(app, process.env.LOCALAPPDATA || join(app.getPath('home'), 'AppData', 'Local'), process.env.TEMP || app.getPath('temp'))
+  : undefined
+
+function fidoRuntime() {
+  const legacy = join(app.getPath('userData'), 'fido2-runtime')
+  if (!windowsStorage) return legacy
+  const local = join(windowsStorage.cache, 'fido2-runtime')
+  // Existing Python virtual environments may contain absolute paths.
+  return !existsSync(join(local,'Scripts','python.exe')) && existsSync(join(legacy,'Scripts','python.exe')) ? legacy : local
+}
+
+// Only the primary instance owns these files. The normal quit handler has
+// finished closing SFTP files and RDP helpers before it allows this event.
+if (windowsStorage) app.on('quit', () => {
+  try { clearWindowsTemp(windowsStorage.temp) }
+  catch { console.warn('[TermDesk] 临时目录清理未完成') }
+})
 const debugLog=ownsWorkspace && !app.isPackaged && process.env.ELECTRON_RENDERER_URL
  ? createDebugLog(join(app.getAppPath(),'logs')) : undefined
 if(debugLog){
@@ -353,6 +375,14 @@ app.whenReady().then(async () => {
   finderDragBridge=loadFinderDragBridge([resolve(app.getAppPath(),'native/finder-drag.node'),resolve(process.resourcesPath,'native/finder-drag.node')])
   app.setAppUserModelId('com.laya.termdesk')
   const directory=app.getPath('userData')
+  if (process.platform === 'win32') {
+    ipcMain.on('settings:terminal', (event, value?: string) => {
+      try {
+        check(event, true)
+        event.returnValue = terminalSettingsFile(directory, value)
+      } catch { event.returnValue = null }
+    })
+  }
   // Bootstrap contains only validated host metadata; credentials stay in the shared vault.
   guardedHandle('window:bootstrap',event=>check(event,true).bootstrap)
   guardedHandle('window:create',()=>{createWindow()})
@@ -776,7 +806,7 @@ app.whenReady().then(async () => {
    owner.fidoAbort=controller
    const touch=beginKeyPrompt()
    const root=fidoRoot()
-   const snapshot=await manageFido(input,root,join(app.getPath('userData'),'fido2-runtime'),controller.signal,touch)
+   const snapshot=await manageFido(input,root,fidoRuntime(),controller.signal,touch)
    requireCurrent(owner.context,owner.revision,accessRevision)
    if(controller.signal.aborted)throw new Error('已取消 YubiKey 操作')
    try { rememberFidoCredentials(security,snapshot.entries) }

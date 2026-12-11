@@ -25,6 +25,8 @@
 
 ## Windows 卸载与个人信息
 
+Windows 数据库和终端外观设置保存在 %APPDATA%\TermDesk。运行临时文件放在 %TEMP%\TermDesk，主进程正常退出时清理。Code Cache、GPUCache、Network 等会话文件放在 %LOCALAPPDATA%\TermDesk，平时退出保留。正式卸载会清理发起卸载用户的临时目录和本地缓存目录。原位升级保留可复用缓存。
+
 安装程序与卸载程序共用 `build/installer.nsh` 中的 DPI 清单，优先使用 Per-Monitor V2，旧系统回退到系统 DPI 感知。已有安装需用包含此清单的安装包覆盖安装，才能更新卸载程序。Windows 实机验收时检查 125%、150%、200% 缩放下的安装与卸载文字、按钮及清理选项，以及不同缩放比例的双屏切换。
 
 `build/installer.nsh` 通过 NSIS 的原生卸载组件页提供“清理个人信息”可选项，默认未勾选。保留时不修改用户数据目录，主密码配置、系统加密状态和凭据一起保留；勾选后删除该用户整个 `%APPDATA%/TermDesk`，包括主密码、`Local State`、凭据、主机/分组、服务器信任、系统识别记录、命令片段和界面设置，重新安装后从新库初始化。清理无法恢复原凭据，不改变 Windows 系统账号或其他用户的数据。

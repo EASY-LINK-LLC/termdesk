@@ -70,7 +70,7 @@ python3 -m venv "$runtime"
 Windows PowerShell：
 
 ```powershell
-$runtime = Join-Path $env:APPDATA 'TermDesk\fido2-runtime'
+$runtime = Join-Path $env:LOCALAPPDATA 'TermDesk\fido2-runtime'
 py -3 -m venv $runtime
 & "$runtime\Scripts\python.exe" -m pip install 'fido2[pcsc]==2.2.1'
 ```

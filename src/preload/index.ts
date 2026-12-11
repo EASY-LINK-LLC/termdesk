@@ -5,6 +5,10 @@ import type { SshEvent } from '../shared/ssh'
 import type { RdpListing } from '../shared/rdp'
 let fileListSequence=0
 const api: DesktopApi = {
+  terminalSettings: process.platform==='win32' ? {
+    read:()=>ipcRenderer.sendSync('settings:terminal'),
+    write:value=>ipcRenderer.sendSync('settings:terminal',value)!==null
+  } : undefined,
   vmrack:{
     recharge:(revision,account,network,amount)=>ipcRenderer.invoke('vmrack:recharge',revision,account,network,amount),
     rechargeHistory:(revision,account)=>ipcRenderer.invoke('vmrack:recharge-history',revision,account),

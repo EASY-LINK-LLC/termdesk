@@ -12,22 +12,33 @@ export const terminalThemes:TerminalTheme[]=[
  {id:'monokai',name:'Monokai',addressColor:'#d2549a',uiColor:'#86899a',colors:{black:'#1a1a1a',red:'#dd0056',green:'#92d526',yellow:'#fd971f',blue:'#874deb',magenta:'#ea095a',cyan:'#48bfd8',white:'#c4c5b5',brightBlack:'#625e4c',brightRed:'#ff3382',brightGreen:'#a6f12f',brightYellow:'#e0d561',brightBlue:'#9d65ff',brightMagenta:'#ff116d',brightCyan:'#58d1eb',brightWhite:'#f6f6ef',background:'#0c0c0c',foreground:'#d9d9d9',cursor:'#fc971f',selectionBackground:'#d9d9d980'}}
 ]
 const key='termdesk-terminal-preferences-v1'
+const settings=window.termdesk?.terminalSettings
 function load(){
  try{
-  const saved=JSON.parse(localStorage.getItem(key)||'{}')
+  const stored=settings?.read()
+  const previous=stored ?? localStorage.getItem(key)
+  const saved=JSON.parse(previous||'{}')
   // Older versions stored the two base themes as a prefixed dark/light ID.
   const legacy=typeof saved?.theme==='string' && /^[a-z]+-(dark|light)$/.exec(saved.theme)
   const theme=terminalThemes.find(t=>t.id===saved?.theme)?.id || (legacy ? legacy[1] : 'dark')
   const fontSize=Number.isInteger(saved?.fontSize)&&saved.fontSize>=10&&saved.fontSize<=24?saved.fontSize:14
-  if(legacy){
+  if(settings && !stored && previous){
+   if(settings.write(JSON.stringify({theme,fontSize})))localStorage.removeItem(key)
+  }else if(!settings && legacy){
    try{localStorage.setItem(key,JSON.stringify({...saved,theme}))}catch{/* A read-only store still permits loading preferences. */}
   }
   return {theme,fontSize}
  }catch{return {theme:'dark',fontSize:14}}
 }
 export const terminalPreferences=ref(load())
-watch(terminalPreferences,value=>{try{localStorage.setItem(key,JSON.stringify(value))}catch{/* Preferences remain usable when storage is unavailable. */}},{deep:true})
-window.addEventListener('storage',event=>{if(event.key===key){const value=load();if(value.theme!==terminalPreferences.value.theme||value.fontSize!==terminalPreferences.value.fontSize)terminalPreferences.value=value}})
+watch(terminalPreferences,value=>{
+ try{
+  if(settings){
+   if(settings.write(JSON.stringify(value)))localStorage.setItem(key+'-revision',crypto.randomUUID())
+  }else localStorage.setItem(key,JSON.stringify(value))
+ }catch{/* Preferences remain usable when storage is unavailable. */}
+},{deep:true})
+window.addEventListener('storage',event=>{if(event.key===(settings?key+'-revision':key)){const value=load();if(value.theme!==terminalPreferences.value.theme||value.fontSize!==terminalPreferences.value.fontSize)terminalPreferences.value=value}})
 
 export function terminalRenderTheme(theme:TerminalTheme):ITheme{
  const ui=theme.uiColor

@@ -25,6 +25,21 @@ ManifestDPIAwareness "PerMonitorV2,System"
     Call un.TermDeskRestoreCleanupSelection
   !macroend
 
+  ; Required section, including silent uninstall.
+  !macro customUnInstall
+    ${IfNot} ${isUpdated}
+      ${If} ${UAC_IsInnerInstance}
+        ClearErrors
+        !insertmacro UAC_AsUser_Call Function un.TermDeskClearCaches 0
+        ${If} ${Errors}
+          DetailPrint "未能清理发起卸载用户的缓存目录"
+        ${EndIf}
+      ${Else}
+        Call un.TermDeskClearCaches
+      ${EndIf}
+    ${EndIf}
+  !macroend
+
   !macro customUnInstallSection
     ; /o keeps this section unchecked on every new interactive uninstall.
     ; It executes after the default application uninstall section.
@@ -81,6 +96,46 @@ ManifestDPIAwareness "PerMonitorV2,System"
     Function un.TermDeskReadDataOwner
       UserInfo::GetName
       Pop $0
+    FunctionEnd
+
+    Function un.TermDeskClearCaches
+      Push $0
+      Push $1
+      Push $2
+      SetShellVarContext current
+      ReadEnvStr $0 TEMP
+      ${If} $0 == ""
+        StrCpy $0 "$TEMP"
+      ${EndIf}
+      Call un.TermDeskRemoveCacheRoot
+      StrCpy $0 "$LOCALAPPDATA"
+      Call un.TermDeskRemoveCacheRoot
+      ${If} $installMode == "all"
+        SetShellVarContext all
+      ${EndIf}
+      Pop $2
+      Pop $1
+      Pop $0
+    FunctionEnd
+
+    Function un.TermDeskRemoveCacheRoot
+      ${If} $0 == ""
+        Return
+      ${EndIf}
+      GetFullPathName $1 "$0\TermDesk"
+      GetFullPathName $2 "$APPDATA\TermDesk"
+      ; Redirected profile directories can overlap on managed Windows systems.
+      System::Call 'shlwapi::PathIsPrefixW(w r1, w r2) i.r0'
+      ${If} $0 != 0
+        Return
+      ${EndIf}
+      System::Call 'shlwapi::PathIsPrefixW(w r2, w r1) i.r0'
+      ${If} $0 == 0
+        ClearErrors
+        RMDir /r "$1"
+        IfFileExists "$1\." 0 +2
+        DetailPrint "未能完全清理缓存目录 $1"
+      ${EndIf}
     FunctionEnd
 
     Function un.TermDeskClearPersonalData

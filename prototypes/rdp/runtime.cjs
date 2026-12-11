@@ -11,7 +11,7 @@ const { createFileDragController, saveClipboardFiles } = require('./file-drag.cj
 const { createCertificateTrustStore } = require('./certificate-trust.cjs')
 
 
-function createRdpRuntime({ window, helperFile, dataPath, trustFile, pasteboardFile, dragBridgeFile, notify, activity = () => {}, selectOnConnect = true, trustStore }) {
+function createRdpRuntime({ window, helperFile, helperTemp, dataPath, trustFile, pasteboardFile, dragBridgeFile, notify, activity = () => {}, selectOnConnect = true, trustStore }) {
 const supported = ['win32', 'darwin'].includes(process.platform)
 let obstructed = false
 const sessions = new Map()
@@ -345,7 +345,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     if (!info().available) throw new Error('backend-unavailable')
     if (sessions.size >= 4) throw new Error('session-limit')
     const request = connectRequest(value)
-    const child = spawn(helperFile, [], { cwd: join(helperFile, '..'), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, WLOG_LEVEL: 'ERROR' } })
+    const child = spawn(helperFile, [], { cwd: join(helperFile, '..'), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...(helperTemp ? { TEMP: helperTemp, TMP: helperTemp } : {}), WLOG_LEVEL: 'ERROR' } })
     children.add(child)
     const id = randomUUID(), rect = { x: 0, y: 48, width: 1, height: 1 }
     const session = { id, child, rect, host: request.host, port: request.port, endpoint: `${request.host}:${request.port}`, desktop: { width: request.width, height: request.height }, visible: false, focused: false, closing: false, pendingFrame: null, state: 'connecting', eventsThisSecond: 0, eventSecond: 0 }
