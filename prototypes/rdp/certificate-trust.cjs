@@ -138,4 +138,4 @@ function createCertificateTrustStore(filename, database) {
     }
   }
 }
-module.exports = { createCertificateTrustStore }
+module.exports = { createCertificateTrustStore, parseStore }

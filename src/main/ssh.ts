@@ -34,8 +34,13 @@ export class HostTrust {
       try { const value: unknown = JSON.parse(this.database?(this.database.read('known-hosts-v1.json')??'{}'):await readFile(this.file,'utf8')); if (!value || Array.isArray(value) || typeof value !== 'object' || !Object.values(value).every(v => typeof v === 'string')) throw Error(); known = value as Record<string,string> } catch(error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('信任记录读取失败，已阻止连接') }
       if (Object.hasOwn(known,address) && known[address] === fingerprint) { accepted = true; return }
       if (!await this.confirm(address, fingerprint, known[address])) return
+      if(this.database){
+        const latest:Record<string,string>=JSON.parse(this.database.read('known-hosts-v1.json')??'{}')
+        if(latest[address]!==known[address] && latest[address]!==fingerprint)return
+        this.database.write('known-hosts-v1.json',JSON.stringify({...latest,[address]:fingerprint}))
+        accepted=true;return
+      }
       known[address] = fingerprint
-      if(this.database){this.database.write('known-hosts-v1.json',JSON.stringify(known));accepted=true;return}
       await mkdir(dirname(this.file),{recursive:true})
       await writeFile(this.file+'.tmp',JSON.stringify(known,null,2),{mode:0o600})
       await rename(this.file+'.tmp',this.file)

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CircleAlert, Eye, EyeOff, LockKeyhole, ShieldCheck, X } from '@lucide/vue'
 import { isPresentedKeyError, LOCK_MINUTES, type LockMinutes } from '../../../shared/security'
-import { securityState, securityReady, securityPreview, startSecurity, refreshSecurity, setupSecurity, unlockSecurity, migrateSecurity } from '../security'
+import { securityState, securityReady, securityPreview, startSecurity, refreshSecurity, setupSecurity, unlockSecurity } from '../security'
 import { applySkin, terminalPreferences } from '../terminalPreferences'
 import { platform, windowsTitleBarOverlay } from '../platform'
 import { clearTips } from '../tips'
@@ -70,7 +70,7 @@ async function submit() {
   if (!hardware.value && (Array.from(password.value).length < 8 || Array.from(password.value).length > 1024)) { errorTip('主密码长度须为 8–1024 个字符。'); return }
   if (setup.value && password.value !== confirmation.value) { errorTip('两次输入的主密码不一致。'); return }
   busy.value = true
-  try { if (setup.value) await setupSecurity(password.value, lockMinutes.value); else if (securityState.migrationRequired) await migrateSecurity(password.value); else await unlockSecurity(password.value) }
+  try { if (setup.value) await setupSecurity(password.value, lockMinutes.value); else await unlockSecurity(password.value) }
   catch (error) { if (!isPresentedKeyError(error)) errorTip(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : '解锁失败，请重试。') }
   finally { clearSecrets(); busy.value = false; if (blocked.value && !hardware.value) void nextTick(focusFirst) }
 }
@@ -124,9 +124,8 @@ onBeforeUnmount(() => {
             <h1 id="security-heading" role="status">正在检查安全锁</h1>
           </template>
           <template v-else>
-            <h1 id="security-heading">{{ setup ? (editingDatabase?'设置工作区':'设置主密码') : securityState.migrationRequired ? '迁移旧工作区' : '解锁 TermDesk' }}</h1>
+            <h1 id="security-heading">{{ setup ? (editingDatabase?'设置工作区':'设置主密码') : '解锁 TermDesk' }}</h1>
             <p v-if="securityState.error" class="security-description">{{ securityState.error }}</p>
-            <p v-if="securityState.migrationRequired" class="security-description">请输入原主密码。点击后将使用当前 Windows 账号的系统密钥迁移旧数据。</p>
             <form v-if="!setup || !editingDatabase" class="security-form host-form" :inert="hardware && busy" novalidate @submit.prevent="submit">
               <label v-if="!hardware">{{ setup ? '主密码' : '输入主密码' }}<span class="security-secret-field"><Input v-model="password" label="主密码" :type="revealPassword ? 'text' : 'password'" :autocomplete="setup ? 'new-password' : 'current-password'" minlength="8" maxlength="2048" :disabled="busy" spellcheck="false" /><PasswordVisibilityButton class="security-secret-toggle" :aria-label="revealPassword ? '隐藏主密码' : '显示主密码'" :aria-pressed="revealPassword" :disabled="busy" @click="revealPassword = !revealPassword"><EyeOff v-if="revealPassword" aria-hidden="true"/><Eye v-else aria-hidden="true"/></PasswordVisibilityButton></span></label>
               <template v-if="setup">
@@ -134,7 +133,7 @@ onBeforeUnmount(() => {
                 <fieldset><legend>无操作自动锁定</legend><div class="security-time-options"><Button v-for="value in LOCK_MINUTES" :key="value" :class="{ selected: lockMinutes === value }" :aria-pressed="lockMinutes === value" :disabled="busy" @click="lockMinutes = value">{{ value }} 分钟</Button></div></fieldset>
                 <p class="security-notice">请妥善保管主密码。忘记后无法找回，请确认能够妥善保存。</p>
               </template>
-              <Button variant="primary" type="submit" :disabled="busy && !hardware">{{ busy && !hardware ? '处理中…' : setup ? '设置并进入' : securityState.migrationRequired ? '迁移并解锁' : hardware ? '使用 YubiKey 解锁' : '解锁' }}</Button>
+              <Button variant="primary" type="submit" :disabled="busy && !hardware">{{ busy && !hardware ? '处理中…' : setup ? '设置并进入' : hardware ? '使用 YubiKey 解锁' : '解锁' }}</Button>
             </form>
             <DatabaseActions v-if="setup" class="setup-database" initial :minutes="lockMinutes" @editing="editingDatabase=$event" @error="errorTip"/>
           </template>

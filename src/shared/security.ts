@@ -2,7 +2,7 @@ export class WorkspacePasswordError extends Error {}
 
 export const LOCK_MINUTES = [1, 5, 10, 30] as const
 export type LockMinutes = typeof LOCK_MINUTES[number]
-export const taskLabels={pair:'配对 YubiKey',password:'修改解锁方式',import:'导入数据库',export:'导出数据库'} as const
+export const taskLabels={pair:'配对 YubiKey',password:'修改解锁方式',import:'导入数据库',export:'备份数据库'} as const
 export type SecurityTask=keyof typeof taskLabels
 export interface SecurityState { otherTask?:SecurityTask; configured: boolean; locked: boolean; lockMinutes: LockMinutes; mode?: 'password'|'yubikey'; migrationRequired?: boolean; error?: string }
 export type YubiKeyRole = 'primary' | 'backup' | 'paired' | 'backup-file' | 'fido'
@@ -23,7 +23,6 @@ export interface SecurityApi {
   status(): Promise<SecurityState>
   setup(password: string, lockMinutes: LockMinutes): Promise<SecurityState>
   unlock(password: string): Promise<SecurityState>
-  migrate(password: string): Promise<SecurityState>
   pair(role:'primary'|'backup',token:string):Promise<number>
   useHardware(current:string,minutes:LockMinutes,token:string):Promise<SecurityState>
   cancelOperation(id:string):Promise<void>

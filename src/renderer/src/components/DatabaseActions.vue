@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, onBeforeUnmount, watch } from 'vue'
-import { DatabaseArrowDown, Eye, EyeOff, File as FileIcon, TriangleExclamationPoint } from '@lucide/vue'
+import { DatabaseArrowDown, Eye, EyeOff, File as FileIcon } from '@lucide/vue'
 import Button from './ui/Button.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Input from './ui/Input.vue'
@@ -68,7 +68,7 @@ async function exportDatabase(){
   if(!await reservation.begin('export'))return
   const token=reservation.token
   try{
-   if(await api().exportDatabase(token) && reservation.token===token)notify('数据库已导出')
+   if(await api().exportDatabase(token) && reservation.token===token)notify('数据库已备份')
   }finally{
    if(reservation.token===token)reservation.end()
   }
@@ -78,7 +78,6 @@ async function start(value:'pair'|'import', event: MouseEvent){
  opener = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
  try{if(!await reservation.begin(value))return}catch(e){reportError(e,'无法开始操作');return}
  task.value=value;emit('editing',true)
- if(props.initial && value==='import')void choose()
 }
 async function choose(){
  source.value=undefined;clearPassword()
@@ -99,7 +98,10 @@ async function finish(){
   let done=true
   if(task.value==='pair')await api().useHardware(password.value,props.minutes??5,reservation.token)
   else if(task.value==='import')done=await api().importBackup(password.value,reservation.token)
-  if(current===sequence&&done)reset()
+  if(current===sequence&&done){
+   if(task.value==='import'&&!props.initial)notify('数据库合并完成')
+   reset()
+  }
  },task.value==='import' && source.value?.mode==='yubikey')
  if(current===sequence)clearPassword()
 }
@@ -111,7 +113,7 @@ onBeforeUnmount(()=>{sequence++;reservation.end()})
   <div v-if="!initial || !task" class="db-buttons">
    <slot/>
    <Button v-if="initial || securityState.mode!=='yubikey'" :disabled="!!securityState.otherTask" @click="start('pair',$event)">{{initial?'使用 YubiKey':'切换到 YubiKey'}}</Button>
-   <Button v-if="!initial" :disabled="busy || !!securityState.otherTask" @click="exportDatabase">导出数据库</Button>
+   <Button v-if="!initial" :disabled="busy || !!securityState.otherTask" @click="exportDatabase">{{ taskLabels.export }}</Button>
    <Button :disabled="!!securityState.otherTask" @click="start('import',$event)">导入数据库</Button>
    <Button v-if="!initial" :disabled="showBusy" @click="run(() => api().openDatabaseDirectory())">打开数据库目录</Button>
   </div>
@@ -138,7 +140,7 @@ onBeforeUnmount(()=>{sequence++;reservation.end()})
       </div>
       <Button :disabled="showBusy" @click="choose">{{ source ? '重新选择…' : '选择文件…' }}</Button>
      </div>
-     <p class="import-warning"><TriangleExclamationPoint aria-hidden="true" />导入将替换当前工作区，关闭所有连接并重启 TermDesk。</p>
+     <p v-if="!initial">备份中的新记录将加入当前工作区，重复记录保留当前版本。</p>
     </template>
     <label v-if="needsPassword && (task!=='pair' || backup)">{{task==='import'?'备份的主密码':'当前主密码'}}
      <span class="security-secret-field">
@@ -150,7 +152,7 @@ onBeforeUnmount(()=>{sequence++;reservation.end()})
     </label>
     <div class="db-buttons db-footer">
      <Button @click="cancel">取消</Button>
-     <Button type="submit" variant="primary" :disabled="showBusy || !canSubmit">{{showBusy?'处理中…':task==='pair'?'启用 YubiKey':'验证并导入'}}</Button>
+     <Button type="submit" variant="primary" :disabled="showBusy || !canSubmit">{{showBusy?'处理中…':task==='pair'?'启用 YubiKey':initial?'导入并进入':'验证并合并'}}</Button>
     </div>
    </form>
   </component>
@@ -167,8 +169,6 @@ onBeforeUnmount(()=>{sequence++;reservation.end()})
 .import-form .button{height:30px;border-radius:7px;padding-inline:13px}
 .import-file .button{height:26px;background:var(--control-background)}
 .import-file .button:hover:enabled{background:var(--control-hover)}
-.import-form .import-warning{display:flex;align-items:baseline;gap:9px;color:var(--dialog-foreground);font-size:12px}
-.import-warning svg{align-self:flex-start;width:16px;height:16px;margin-top:1px;color:var(--warning)}
 .import-form .db-footer{padding-top:3px;gap:10px}
 .import-form .primary:disabled{background:var(--control-background);color:var(--muted-foreground);border-color:var(--border);opacity:1;filter:none}
 </style>

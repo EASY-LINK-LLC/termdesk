@@ -46,7 +46,6 @@ try{
  const base={group:'',tags:[],favorite:false,note:'',auth:'password',username:'fixture',address:'127.0.0.1'}
  const rdp={...base,id:'fixture-rdp',name:'RDP fixture',port:proxy.address().port,protocol:'rdp',domain:'fixture'}
  const sshHost={...base,id:'fixture-ssh',name:'SSH fixture',port:ssh.address().port}
- await writeFile(join(dir,'workspace-v1.json'),JSON.stringify({version:1,hosts:[sshHost,rdp],groups:[],theme:'dark',demo:false}))
  const launcher=join(dir,'launch.cjs')
  // Test-only OS protector avoids touching the real keychain. Master encryption remains production code.
  // Electron's module must be resolved by its built-in name inside the child process.
@@ -57,6 +56,10 @@ try{
  const page=await application.firstWindow({timeout:12000});page.on('pageerror',e=>errors.push(e.message))
  await page.waitForSelector('.security-form')
  await page.evaluate(password=>window.termdesk.security.setup(password,5),master)
+ await page.evaluate(async hosts=>{
+  const base={version:1,hosts:[],groups:[],theme:'dark',demo:false}
+  await window.termdesk.save({...base,hosts},base)
+ },[sshHost,rdp])
  await page.locator('.host-library-card').first().waitFor()
  assert.equal(await application.evaluate(({app})=>app.getPath('userData')),dir)
  await application.evaluate(({dialog},expected)=>{dialog.showMessageBox=async(_window,options)=>{const actual=String(options.detail||'').match(/SHA256:\s*([a-f0-9:]+)/i)?.[1].replace(/:/g,'').toLowerCase();if(actual!==expected.fingerprint&&!(options.title==='确认服务器身份'&&String(options.detail).includes(expected.sshFingerprint)))throw new Error('Unexpected certificate or dialog');return{response:1,checkboxChecked:false}}},{fingerprint,sshFingerprint})

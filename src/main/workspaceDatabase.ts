@@ -1,8 +1,9 @@
+import { mergeBackupDocument } from './mergeBackup'
 import { vmrackDocument, readVmrackRecord } from './vmrack'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, mkdirSync } from 'node:fs'
+import { lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { SecurityManager, derive, minutes, password, seal, unseal, validateLegacy, type Sealed } from './security'
+import { derive, minutes, password, seal, unseal, validateLegacy, type Sealed } from './security'
 import { SecureNative, validKey, validPair, type Pair, type HardwareKey } from './secureNative'
 import { parseRootPasswords, rootPasswordDocument, sameServer } from './hostRootPasswords'
 import { parseWorkspace } from '../shared/model'
@@ -12,9 +13,8 @@ import { fidoDocument, parseFidoCredentials } from './fidoCredentials'
 
 import { rdpKeysDocument, parseRdpKeyProfiles } from '../shared/rdpKeys'
 
-const legacyFiles=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json'] as const
-const files = [...legacyFiles, fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument] as const
-type FileName=typeof files[number]
+const files=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json', fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument] as const
+export type FileName=typeof files[number]
 type PasswordAuth={mode:'password';salt:string;key:Sealed}
 type HardwareAuth={mode:'yubikey';keys:Pair;key:string}
 type Auth=PasswordAuth|HardwareAuth
@@ -64,18 +64,17 @@ export class WorkspaceDatabase implements DocumentStore {
  private controller=new AbortController()
  private importing=false
  private failures=0
- constructor(private directory:string,private native:SecureNative,private legacy:SecurityManager,private changed:(value:SecurityState)=>void){
+ constructor(private directory:string,private native:SecureNative,private changed:(value:SecurityState)=>void){
   this.file=join(directory,'termdesk.db')
  }
  async initialize(){
   mkdirSync(this.directory,{recursive:true,mode:0o700})
-  try{if(existsSync(this.file))this.snapshot=validate(JSON.parse(this.native.read(this.file)))
-   else await this.legacy.initialize()
+  try{if(lstatSync(this.file,{throwIfNoEntry:false}))this.snapshot=validate(JSON.parse(this.native.read(this.file)))
   }catch{this.failure='无法读取 TermDesk 数据库，请恢复完整备份后重试。'}
  }
  status():SecurityState{
   if(this.failure)return {configured:true,locked:true,lockMinutes:5,error:this.failure}
-  if(!this.snapshot)return this.legacy.status()
+  if(!this.snapshot)return {configured:false,locked:true,lockMinutes:5}
   return {configured:true,locked:!this.dataKey,lockMinutes:this.snapshot.lockMinutes,mode:this.snapshot.auth.mode}
  }
  private serialize<T>(operation:(revision:number)=>Promise<T>){
@@ -90,7 +89,7 @@ export class WorkspaceDatabase implements DocumentStore {
  checkIdle(){if(this.dataKey&&this.snapshot&&Date.now()-this.activityTime>=this.snapshot.lockMinutes*60000)this.lock()}
  activity(){this.checkIdle();if(this.dataKey)this.activityTime=Date.now()}
  cancel(){this.controller.abort();this.controller=new AbortController();this.revision++}
- lock(){this.cancel();this.dataKey?.fill(0);this.dataKey=undefined;this.legacy.lock();return this.publish()}
+ lock(){this.cancel();this.dataKey?.fill(0);this.dataKey=undefined;return this.publish()}
  private enter(key:Buffer){this.dataKey?.fill(0);this.dataKey=Buffer.from(key);this.activityTime=Date.now();this.failures=0;return this.publish()}
  private save(s:Snapshot,key:Buffer){
   const next={...s,mac:sign(s,key).toString('base64')}
@@ -107,11 +106,14 @@ export class WorkspaceDatabase implements DocumentStore {
  }
  writeDocuments(changes:ReadonlyArray<readonly [FileName,string]>){
   if(this.importing)throw new Error('正在导入数据库，请稍后再保存')
+  this.commitDocuments(changes)
+ }
+ private commitDocuments(changes:ReadonlyArray<readonly [FileName,string]>){
   this.assertUnlocked()
   const snapshot=this.snapshot!,documents={...snapshot.documents}
   const updates = new Map(changes)
   const workspace = updates.get('workspace-v1.json')
-  if (workspace && documents[rootPasswordDocument] && !updates.has(rootPasswordDocument)) {
+  if (!this.importing && workspace && documents[rootPasswordDocument] && !updates.has(rootPasswordDocument)) {
    const hosts = new Map(parseWorkspace(JSON.parse(workspace)).hosts.map(host => [host.id, host]))
    const previous = parseRootPasswords(this.read(rootPasswordDocument))
    const retained = previous.filter(record => {
@@ -225,45 +227,24 @@ export class WorkspaceDatabase implements DocumentStore {
    } finally { key.fill(0) }
   })
  }
- private create(value:string,timeout:unknown,keys:Pair|undefined,legacyAccess?:'unlock'|'migrate'){
+ private create(value:string,timeout:unknown,keys?:Pair){
   return this.serialize(async rev=>{
    if(this.snapshot)throw new Error('工作区已经初始化')
-   const old=this.legacy.status()
-   if(old.error || old.configured!==Boolean(legacyAccess))throw new Error(old.error||'请先验证原工作区')
    const key=randomBytes(32),id=randomUUID()
    try{
-    if(legacyAccess==='unlock')await this.legacy.unlock(value)
-    if(legacyAccess==='migrate')await this.legacy.migrateAndUnlock(value)
-    this.current(rev)
     const auth=keys?await this.hardwareAuth(keys,key,id):await this.passwordAuth(value,key,id)
-    const documents:Documents={}
-    for(const name of legacyFiles){
-     this.current(rev)
-     const path=join(this.directory,name)
-     if(!existsSync(path))continue
-     const st=lstatSync(path);if(!st.isFile()||st.size>32_000_000)throw new Error('旧工作区文件无效')
-     let text=readFileSync(path,'utf8')
-     if(name==='credentials-v1.json'||name==='snippets-v1.json'){
-      const blob=JSON.parse(text)
-      text=(await this.legacy.protector.decrypt(Buffer.from(blob.encrypted,'base64'))).result
-     }
-     checkContent(name,text)
-     const plain=Buffer.from(text)
-     try{documents[name]=seal(plain,key,aad(id,name))}finally{plain.fill(0)}
-    }
     this.current(rev)
-    this.save({version:1,id,auth,lockMinutes:legacyAccess?this.legacy.status().lockMinutes:minutes(timeout),documents,mac:''},key)
+    this.save({version:1,id,auth,lockMinutes:minutes(timeout),documents:{},mac:''},key)
     return this.enter(key)
-   }finally{key.fill(0);this.legacy.lock()}
+   }finally{key.fill(0)}
   })
  }
- setup(value:string,timeout:unknown){return this.create(value,timeout,undefined)}
+ setup(value:string,timeout:unknown){return this.create(value,timeout)}
  setupHardware(keys:Pair,timeout:unknown){return this.create('',timeout,keys)}
- migrateAndUnlock(value:string){return this.create(value,5,undefined,'migrate')}
  unlock(value:string){
-  if(!this.snapshot)return this.create(value,5,undefined,'unlock')
   return this.serialize(async rev=>{
-   const s=this.snapshot!,key=await this.authorize(s,value,rev)
+   if(!this.snapshot)throw new Error('工作区尚未初始化')
+   const s=this.snapshot,key=await this.authorize(s,value,rev)
    try{return this.enter(key)}finally{key.fill(0)}
   })
  }
@@ -301,9 +282,11 @@ export class WorkspaceDatabase implements DocumentStore {
  })}
  importBackup(s:Snapshot,value:string){
   if(this.importing)throw new Error('正在导入数据库')
+  const merging=this.status().configured
   this.importing=true
   return this.serialize(async rev=>{
-  if(this.status().configured)this.assertUnlocked()
+  if(this.status().configured!==merging)throw new Error('工作区状态已变化，请重新导入')
+  if(merging)this.assertUnlocked()
   const auth=this.snapshot?.auth
   if(auth?.mode==='yubikey'&&s.auth.mode==='yubikey'){
    const keys=s.auth.keys
@@ -311,11 +294,29 @@ export class WorkspaceDatabase implements DocumentStore {
   }
   const key=await this.authorize(s,value,rev)
   try{
-   for(const name of files){const blob=s.documents[name];if(!blob)continue
-    const plain=unseal(blob,key,aad(s.id,name));try{checkContent(name,plain.toString())}finally{plain.fill(0)}
+   const changes:Array<[FileName,string]>=[]
+   for(const name of files){
+    const blob=s.documents[name]
+    if(!blob)continue
+    const plain=unseal(blob,key,aad(s.id,name))
+    try{
+     const incoming=plain.toString('utf8')
+     checkContent(name,incoming)
+     if(merging){
+      const local=this.read(name)
+      const merged=mergeBackupDocument(name,local,incoming)
+      if(merged!==local)changes.push([name,merged])
+     }
+    }finally{plain.fill(0)}
    }
-   this.current(rev);if(this.status().configured)this.assertUnlocked()
-   this.save(s,key);this.sessionSecrets.clear();return this.lock()
+   this.current(rev)
+   if(merging){
+    this.assertUnlocked()
+    if(changes.length)this.commitDocuments(changes)
+    return this.status()
+   }
+   this.save(s,key)
+   return this.enter(key)
   }finally{key.fill(0)}
  }).finally(()=>{this.importing=false})}
 }

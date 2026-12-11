@@ -37,10 +37,10 @@ Windows 数据库和终端外观设置保存在 %APPDATA%\TermDesk。运行临�
 
 ## 平台边界
 
-- 新安装未找到 workspace 配置时从空主机库和空分组开始，不内置演示主机。旧配置照常读取，含旧演示记录也不自动删除或迁移；旧数据在验证原凭据后进入 SQLCipher 工作区。历史演示样本仅保存在 tests/fixtures/，不进入发布包。
+- 未找到 `termdesk.db` 时进入首次设置，可创建空主机库和空分组或导入数据库备份。历史演示样本仅保存在 tests/fixtures/，不进入发布包。
 - macOS 使用内嵌标题栏、交通灯留白、Cmd 提示与 Finder 文件承诺拖出；Windows 将原生窗口按钮合入 48px 应用顶栏，移除额外系统标题栏和默认菜单，使用 Ctrl 提示，保留文件对话框、资源管理器拖入、应用内两栏传输和默认应用打开。原生按钮位置、缩放、全屏和锁屏拖动须在 Windows 真机检查；窗口配置变更需重新构建 Windows 包后生效。选择指定打开应用目前仅 macOS 可见。
 - 本机路径按当前系统处理，远程路径始终使用 POSIX。Windows 下载拒绝保留名、非法字符、尾部空格/点及同一目录的大小写冲突；详情见 [文件管理](FILES.md)。
-- 默认 userData：Mac 为 `~/Library/Application Support/TermDesk`，Windows 为 `%APPDATA%/TermDesk`。跨设备恢复可导出并导入加密数据库，用备份原主密码或配对钥匙验证。旧版 Windows 系统密钥迁移须在原账号操作。发布包不含用户工作区。
+- 默认 userData：Mac 为 `~/Library/Application Support/TermDesk`，Windows 为 `%APPDATA%/TermDesk`。跨设备恢复可导出并导入加密数据库，用备份原主密码或配对钥匙验证。发布包不含用户工作区。
 
 ## 免校验打包约定
 

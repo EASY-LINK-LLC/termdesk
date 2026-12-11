@@ -21,6 +21,7 @@ import HostSystemIcon from './components/HostSystemIcon.vue'
 import FirewallTemplates from './components/operations/Templates.vue'
 import type {FirewallTemplate} from '../../shared/operations'
 import './components/operations/operations.css'
+import {refreshSnippets} from './snippets'
 import VmrackServers from './components/VmrackServers.vue'
 import {platformHost,indexPlatformHosts,type VmrackServer} from '../../shared/vmrack'
 import HostLibrary from './components/HostLibrary.vue'
@@ -265,7 +266,10 @@ onMounted(async () => {
   try {
     const desktop=window.termdesk
     if(desktop){
-      stopWorkspace=desktop.onWorkspaceChange(applyWorkspace)
+      stopWorkspace=desktop.onWorkspaceChange(snapshot=>{
+        applyWorkspace(snapshot)
+        if(snapshot.imported)void refreshSnippets()
+      })
       stopVault=desktop.onVaultChange(()=>{if(!securityState.locked)vaultRevision.value++})
       initialHost=(await desktop.window?.bootstrap())?.host
       applyWorkspace(await desktop.snapshot())

@@ -261,32 +261,20 @@ describe('explicit Windows workspace migration', () => {
   return {decrypt,reopen,snapshot}
  }
 
- it('opens a system-protected JSON workspace in SQLCipher only after explicit migration', async () => {
-  const { decrypt, reopen, snapshot } = await fixture()
+ it('starts a new database without accessing old system-protected files', async () => {
+  const { snapshot } = await fixture()
   const before = await snapshot()
   const helper = process.platform === 'win32' ? 'termdesk-security.exe' : 'termdesk-security'
   const native = new SecureNative(join(process.cwd(), 'native/resources', process.platform + '-' + process.arch, helper))
-  const openDatabase = () => new WorkspaceDatabase(folder, native, reopen(), () => {})
-  const database = openDatabase()
+  const database = new WorkspaceDatabase(folder, native, () => {})
   await database.initialize()
-  expect(database.status().migrationRequired).toBe(true)
-  await expect(database.unlock(master)).rejects.toThrow('迁移并解锁')
-  expect(decrypt).not.toHaveBeenCalled()
-  await expect(database.migrateAndUnlock(replacement)).rejects.toThrow('主密码错误')
-  expect(await snapshot()).toEqual(before)
+  expect(database.status()).toEqual({configured:false,locked:true,lockMinutes:5})
   await expect(stat(database.file)).rejects.toMatchObject({code: 'ENOENT'})
-  await database.migrateAndUnlock(master)
-  expect(database.read('credentials-v1.json')).toEqual(legacyCredentials())
-  expect(database.read('snippets-v1.json')).toEqual(legacySnippets())
-  database.lock()
-  decrypt.mockClear()
   base.enabled = false
-  const restarted = openDatabase()
-  await restarted.initialize()
-  await restarted.unlock(master)
-  expect(restarted.status()).toMatchObject({mode: 'password', locked: false, lockMinutes: 10})
-  expect(restarted.read('credentials-v1.json')).toEqual(legacyCredentials())
-  expect(decrypt).not.toHaveBeenCalled()
+  await database.setup(replacement,5)
+  expect(database.read('credentials-v1.json')).toBeUndefined()
+  expect(database.read('snippets-v1.json')).toBeUndefined()
+  expect(await snapshot()).toEqual(before)
  })
 
  it('uses Windows only on explicit migration, verifies the old password first and preserves both store formats',async()=>{

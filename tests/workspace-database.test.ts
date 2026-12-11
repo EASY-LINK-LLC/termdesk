@@ -34,12 +34,20 @@ let dir:string,native:TestNative
 function workspace(directory=dir){
  mkdirSync(directory,{recursive:true})
  const legacy=new SecurityManager(join(directory,'security-v1.json'),['credentials-v1.json','snippets-v1.json'].map(n=>join(directory,n)))
- const db=new WorkspaceDatabase(directory,native,legacy,()=>{})
+ const db=new WorkspaceDatabase(directory,native,()=>{})
  return {db,legacy,vault:new Vault(join(directory,'credentials-v1.json'),legacy.protector,db),snippets:new Snippets(join(directory,'snippets-v1.json'),legacy.protector,db)}
 }
 beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'td-db-test-'));native=new TestNative(nativeFile)})
 afterEach(()=>rmSync(dir,{force:true,recursive:true}))
 describe('SQLCipher portable workspace',()=>{
+ it('preserves an unreadable database instead of allowing first-time setup',async()=>{
+  const {db}=workspace()
+  writeFileSync(db.file,'invalid database')
+  await db.initialize()
+  expect(db.status()).toMatchObject({configured:true,locked:true,error:expect.any(String)})
+  await expect(db.setup(pass,5)).rejects.toThrow('无法读取')
+  expect(readFileSync(db.file,'utf8')).toBe('invalid database')
+ })
  it('authenticates each credential export and preserves the stored private key format',async()=>{
   const {db,vault}=workspace();await db.initialize();await db.setup(pass,5)
   const item=await vault.save({kind:'password',username:'test',name:'test',password:'fixture-secret'})
@@ -184,7 +192,6 @@ describe('SQLCipher portable workspace',()=>{
   const restored=workspace(join(dir,'restored')).db
   await restored.initialize()
   await restored.importBackup(restored.inspectBackup(backup),next)
-  await restored.unlock(next)
   expect(listFidoCredentials(restored)).toEqual(expected)
  })
  it('binds only SSH resident credentials, persists the remote account and removes bindings with the local key',async()=>{
@@ -244,20 +251,61 @@ describe('SQLCipher portable workspace',()=>{
   await expect(attempt).rejects.toThrow('主密码错误')
   db.write('workspace-v1.json',data);expect(db.read('workspace-v1.json')).toBe(data)
  })
- it('upgrades a master-password JSON vault and preserves SSH key bindings, hosts and snippets across a backup restore',async()=>{
+ it('merges into the open workspace atomically and keeps its lock settings and active secrets',async()=>{
+  const current=workspace(),source=workspace(join(dir,'incoming'))
+  await current.db.initialize();await current.db.setup(pass,10)
+  await source.db.initialize();await source.db.setup(next,5)
+  const base=createDemo().hosts[0]
+  const localHost={...base,id:'local',group:'group1',auth:'password' as const}
+  const newHost={...localHost,id:'added',address:'fixture.invalid',group:'other'}
+  const localSpace={version:1,theme:'light',demo:false,groups:[{id:'group1',name:'Servers',parent:''}],hosts:[localHost]}
+  const remoteSpace={...localSpace,theme:'dark',groups:[{id:'other',name:'Servers',parent:''}],hosts:[{...localHost,name:'outdated',group:'other'},newHost]}
+  current.db.write('workspace-v1.json',JSON.stringify(localSpace))
+  source.db.write('workspace-v1.json',JSON.stringify(remoteSpace))
+  await current.vault.remember(localHost,{password:'local-fixture'})
+  await source.vault.remember(newHost,{password:'incoming-fixture'})
+  current.db.write('known-hosts-v1.json',JSON.stringify({local:'current'}))
+  source.db.write('known-hosts-v1.json',JSON.stringify({local:'obsolete',added:'another'}))
+  const draft=current.db.rootDraft('session');draft.save('still-open')
+  const backup=source.db.inspectBackup(source.db.file)
+  const before=readFileSync(current.db.file)
+  await expect(current.db.importBackup(backup,pass)).rejects.toThrow('主密码错误')
+  expect(readFileSync(current.db.file)).toEqual(before)
+  // An error in a later document must not commit any earlier records.
+  source.db.write('known-rdp-certificates-v1.json',JSON.stringify({version:1,entries:[{}]}))
+  await expect(current.db.importBackup(source.db.inspectBackup(source.db.file),next)).rejects.toThrow()
+  expect(readFileSync(current.db.file)).toEqual(before)
+  await current.db.importBackup(backup,next)
+  expect(current.db.status()).toMatchObject({locked:false,lockMinutes:10})
+  expect(draft.read()).toBe('still-open')
+  const merged=JSON.parse(current.db.read('workspace-v1.json')!)
+  expect(merged).toMatchObject({theme:'light',groups:localSpace.groups,hosts:[localHost,{...newHost,group:'group1'}]})
+  expect(JSON.parse(current.db.read('known-hosts-v1.json')!)).toEqual({local:'current',added:'another'})
+  expect(await current.vault.resolve(localHost)).toMatchObject({password:'local-fixture'})
+  expect(await current.vault.resolve(newHost)).toMatchObject({password:'incoming-fixture'})
+  const once=readFileSync(current.db.file)
+  await current.db.importBackup(backup,next)
+  expect(readFileSync(current.db.file).equals(once)).toBe(true)
+  current.db.lock()
+  await expect(current.db.unlock(next)).rejects.toThrow('主密码错误')
+  await current.db.unlock(pass)
+  expect(await current.vault.list()).toHaveLength(2)
+ })
+ it('starts empty with old workspace files present and restores only the selected database',async()=>{
   const {db,legacy,vault,snippets}=workspace(),host=createDemo().hosts[0]
-  await legacy.setup(pass,10)
-  const old=new Vault(join(dir,'credentials-v1.json'),legacy.protector)
-  const entry=await old.generate('test key','fixture-phrase',host.username)
-  await old.bind({...host,auth:'key'},entry.id)
-  await new Snippets(join(dir,'snippets-v1.json'),legacy.protector).save({name:'demo',command:'echo fixture'})
+  await legacy.setup(next,10)
+  await new Snippets(join(dir,'snippets-v1.json'),legacy.protector).save({name:'old',command:'echo old'})
   writeFileSync(join(dir,'workspace-v1.json'),JSON.stringify(createDemo()))
-  legacy.lock();await db.initialize()
-  await expect(db.unlock(next)).rejects.toThrow('主密码错误')
-  await db.unlock(pass)
-  expect(db.status()).toMatchObject({mode:'password',locked:false,lockMinutes:10})
-  expect((await vault.list())[0].id).toBe(entry.id)
-  expect((await snippets.list())[0].command).toBe('echo fixture')
+  legacy.lock()
+  await db.initialize()
+  expect(db.status()).toEqual({configured:false,locked:true,lockMinutes:5})
+  await expect(db.unlock(next)).rejects.toThrow('尚未初始化')
+  await db.setup(pass,5)
+  expect(db.read('workspace-v1.json')).toBeUndefined()
+  expect(await snippets.list()).toEqual([])
+  expect(await vault.list()).toEqual([])
+  const entry=await vault.generate('test key','fixture-phrase',host.username)
+  await vault.bind({...host,auth:'key'},entry.id)
   const grouped = createDemo()
   grouped.groups.push({id:'child', name:'服务器', parent:host.group})
   grouped.hosts[0].group = 'child'
@@ -271,12 +319,13 @@ describe('SQLCipher portable workspace',()=>{
   expect(disk.includes('PRIVATE KEY')).toBe(false)
   expect(native.read(backup)).not.toContain(host.name)
   const fresh=workspace(join(dir,'other'))
+  writeFileSync(join(dir,'other','security-v1.json'),'invalid legacy data')
   await fresh.db.initialize()
   const staged=fresh.db.inspectBackup(backup)
   await expect(fresh.db.importBackup(staged,next)).rejects.toThrow('主密码错误')
+  expect(fresh.db.status().configured).toBe(false)
   await fresh.db.importBackup(staged,pass)
-  expect(fresh.db.status().locked).toBe(true)
-  await fresh.db.unlock(pass)
+  expect(fresh.db.status().locked).toBe(false)
   expect((await fresh.vault.forHost({...host,auth:'key'}))?.id).toBe(entry.id)
   expect(await fresh.vault.publicKey(entry.id)).toEqual(await vault.publicKey(entry.id))
   expect(fresh.db.read('workspace-v1.json')).toBe(JSON.stringify(grouped))
@@ -317,7 +366,7 @@ describe('SQLCipher portable workspace',()=>{
   const fresh=workspace(join(dir,'restore'));await fresh.db.initialize()
   native.inserted=pair[1]
   await fresh.db.importBackup(backup,'')
-  expect(fresh.db.status()).toMatchObject({mode:'yubikey',locked:true})
+  expect(fresh.db.status()).toMatchObject({mode:'yubikey',locked:false})
  })
 
  it('rejects modified snapshot metadata and a damaged backup without replacing the current database',async()=>{
@@ -395,6 +444,6 @@ it('protects VMRack credentials and cached account summaries across lock, rekey 
   await db.unlock(next)
   db.write(name,'null')
   await db.importBackup(db.inspectBackup(backup),next)
-  await db.unlock(next)
+  expect(db.status().locked).toBe(false)
   expect(db.read(name)).toEqual(profile)
 })

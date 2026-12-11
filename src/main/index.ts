@@ -73,7 +73,6 @@ function beginKeyPrompt() {
   if(securityOwner===request&&!request.cancelled)sendKeyPrompt(request,{id,stage:'touch'})
  }
 }
-let restarting=false
 let hostSystems:HostSystems
 let platformAccess=new AbortController()
 let securityRevision=0
@@ -88,7 +87,7 @@ function current(context:WindowContext,revision:number){return alive(context)&&c
 function requireCurrent(context:WindowContext,revision:number,accessRevision=securityRevision){if(!current(context,revision))throw new Error('窗口已关闭或页面已重新载入');security.assertUnlocked();if(accessRevision!==securityRevision)throw new Error('应用已锁定，请解锁后重新操作')}
 function check(event:Electron.IpcMainInvokeEvent|Electron.IpcMainEvent,allowLocked=false):WindowContext {
  const context=contexts.get(event.sender.id)
- if(restarting||!context||!alive(context)||event.sender!==context.window.webContents||event.senderFrame!==context.window.webContents.mainFrame)throw new Error('不允许的调用来源')
+ if(!context||!alive(context)||event.sender!==context.window.webContents||event.senderFrame!==context.window.webContents.mainFrame)throw new Error('不允许的调用来源')
  if(!allowLocked){if(!security)throw new Error('安全存储尚未就绪');security.assertUnlocked()}
  return context
 }
@@ -129,11 +128,11 @@ async function confirmUnlocked(context:WindowContext,revision:number,options:Ele
  }
  return{response:typeof options==='function'?0:options.cancelId??0,checkboxChecked:false}
 }
-const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:migrate','security:pair','security:hardware','security:cancel','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
+const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:pair','security:hardware','security:cancel','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
 // Accepted background reads/writes finish normally; user-granted capabilities and
 // clipboard/external-open actions must not survive a lock/unlock boundary.
 const epochBoundChannels=new Set(['vmrack:recharge','vmrack:recharge-history','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:order-history','vmrack:catalog','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
-const securityOperations=new Set(['ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:manage','security:setup','security:unlock','security:migrate','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
+const securityOperations=new Set(['ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:manage','security:setup','security:unlock','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
 const taskChannels=new Map<string,SecurityTask>([['database:select','import'],['database:import','import'],['database:export','export'],['security:pair','pair'],['security:hardware','pair'],['security:password','password']])
 const vaultMutations=new Set(['fido:manage','vault:save','vault:update','vault:generate','vault:unbind','vault:rename','vault:remove','vault:bind'])
 function notifyVaultChanged(owner:WindowContext){
@@ -563,7 +562,7 @@ app.whenReady().then(async () => {
   const legacy=new SecurityManager(join(app.getPath('userData'),'security-v1.json'),[vaultFile,snippetsFile],undefined,Date.now,
     process.platform==='win32' ? encrypted=>safeStorage.decryptStringAsync(encrypted) : undefined)
   const resource=app.isPackaged?join(process.resourcesPath,'security'):join(app.getAppPath(),'native/resources',process.platform+'-'+process.arch)
-  security=new WorkspaceDatabase(directory,new SecureNative(join(resource,process.platform==='win32'?'termdesk-security.exe':'termdesk-security'),beginKeyPrompt),legacy,securityChanged)
+  security=new WorkspaceDatabase(directory,new SecureNative(join(resource,process.platform==='win32'?'termdesk-security.exe':'termdesk-security'),beginKeyPrompt),securityChanged)
   await security.initialize()
   trust=new HostTrust(join(app.getPath('userData'),'known-hosts-v1.json'),async(address,fingerprint,previous)=>{
     const owner=trustOwner.getStore();if(!owner||!current(owner.context,owner.revision))return false
@@ -607,7 +606,6 @@ app.whenReady().then(async () => {
   })
   guardedHandle('security:setup',(event,password,minutes)=>{check(event,true);return security.setup(password,minutes)})
   guardedHandle('security:unlock',(event,password)=>{check(event,true);return security.unlock(password)})
-  guardedHandle('security:migrate',(_event,password)=>security.migrateAndUnlock(password))
   const databaseContext=(event:Electron.IpcMainInvokeEvent)=>{
    const context=check(event,true)
    if(security.status().configured)security.assertUnlocked()
@@ -648,10 +646,9 @@ app.whenReady().then(async () => {
    const now = new Date()
    const twoDigits = (value: number) => String(value).padStart(2, '0')
    const date = [now.getFullYear(), twoDigits(now.getMonth() + 1), twoDigits(now.getDate())].join('-')
-   const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(twoDigits).join('-')
-   const selected=await dialog.showSaveDialog(window,{title:'导出加密数据库',defaultPath:`TermDesk-backup-${date}_${time}.db`,filters:[{name:'TermDesk 数据库',extensions:['db']}]})
+   const selected=await dialog.showSaveDialog(window,{title:'备份数据库',defaultPath:`TermDesk-backup-${date}.db`,filters:[{name:'TermDesk 数据库',extensions:['db']}]})
    if(selected.canceled||!selected.filePath)return false
-   if(epoch!==securityRevision||selection!==context.selectionEpoch)throw new Error('工作区已锁定或导出已取消')
+   if(epoch!==securityRevision||selection!==context.selectionEpoch)throw new Error('工作区已锁定或备份已取消')
    await security.exportFile(selected.filePath);return true
   })
   guardedHandle('database:select',async event=>{
@@ -668,11 +665,18 @@ app.whenReady().then(async () => {
   guardedHandle('database:import',async(event,password)=>{
    const {window}=databaseContext(event),snapshot=imports.get(window.id)
    if(!snapshot)throw new Error('请重新选择备份')
-   const confirm=await dialog.showMessageBox(window,{signal:flow!.abort.signal,type:'warning',buttons:['取消','导入并重新启动'],cancelId:0,defaultId:0,message:'导入将替换所有窗口共用的数据库，关闭全部连接和传输并重启 TermDesk。继续吗？'})
-   if(confirm.response!==1)return false
-   if(imports.get(window.id)!==snapshot)throw new Error('请重新选择备份')
+   const merging=security.status().configured
    await security.importBackup(snapshot,password)
-   restarting=true;app.relaunch();app.quit();return true
+   if(merging){
+    const workspace={data:readWorkspace(),revision:++workspaceRevision,imported:true}
+    for(const context of contexts.values())if(alive(context)){
+     context.window.webContents.send('workspace:changed',workspace)
+     context.window.webContents.send('vault:changed')
+     context.window.webContents.send('vmrack:changed')
+    }
+    if(snapshot.documents['host-systems-v1.json'])await hostSystems.refresh()
+   }
+   return true
   })
   guardedHandle('security:lock',event=>{check(event,true);return security.lock()})
   guardedHandle('security:minutes',(event,minutes)=>{check(event);return security.setLockMinutes(minutes)})

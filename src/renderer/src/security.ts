@@ -26,7 +26,7 @@ function password(value: string) {
 function applyState(value: SecurityState) {
   if (!value || typeof value.configured !== 'boolean' || typeof value.locked !== 'boolean' || !(LOCK_MINUTES as readonly number[]).includes(value.lockMinutes) || value.error !== undefined && typeof value.error !== 'string') throw new Error('安全状态无效，请重试。')
   revision++
-  Object.assign(securityState, { configured: value.configured, locked: value.locked || !value.configured || Boolean(value.error), lockMinutes: value.lockMinutes, mode:value.mode, otherTask:value.otherTask, migrationRequired: value.migrationRequired === true, error: value.error })
+  Object.assign(securityState, { configured: value.configured, locked: value.locked || !value.configured || Boolean(value.error), lockMinutes: value.lockMinutes, mode:value.mode, otherTask:value.otherTask, error: value.error })
   securityReady.value = true
 }
 function failClosed(error: unknown) {
@@ -66,10 +66,6 @@ export async function setupSecurity(value: string, lockMinutes: number = 5) {
 export async function unlockSecurity(value: string) {
   if(securityState.mode!=='yubikey')password(value)
   await mutate(api => api.unlock(value))
-}
-export async function migrateSecurity(value: string) {
-  password(value)
-  await mutate(api => api.migrate(value))
 }
 export async function lockSecurity() {
   if (!securityPreview) { securityState.locked = true; revision++ }

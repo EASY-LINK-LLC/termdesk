@@ -8,6 +8,17 @@ import type { HostSystemSnapshot } from '../shared/hostSystems'
 const LIMIT = 10000
 const MAX_BYTES = 4 * 1024 * 1024
 
+export function parseHostSystems(raw:Buffer):Record<string,HostSystemId>{
+  if (raw.length > MAX_BYTES) throw new Error()
+  const value: unknown = JSON.parse(raw.toString('utf8'))
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error()
+  const data = value as { version?: unknown; systems?: unknown }
+  if (data.version !== 1 || !data.systems || typeof data.systems !== 'object' || Array.isArray(data.systems)) throw new Error()
+  const entries = Object.entries(data.systems)
+  if (entries.length > LIMIT || entries.some(([key, system]) => !key || key.length > 1024 || /[\x00-\x1f\x7f]/.test(key) || !isHostSystemId(system))) throw new Error()
+  return Object.fromEntries(entries) as Record<string, HostSystemId>
+}
+
 /** Endpoint metadata is independent of editable host records and never contains credentials. */
 export class HostSystems {
   private queue: Promise<unknown> = Promise.resolve()
@@ -17,17 +28,10 @@ export class HostSystems {
   constructor(private file: string, private changed: (value: HostSystemSnapshot) => void = () => {}, private database?:DocumentStore) {}
 
   private async load() {
-    if (this.systems) return this.systems
+    if (!this.database && this.systems) return this.systems
     try {
       const raw = this.database?Buffer.from(this.database.read('host-systems-v1.json')??'{"version":1,"systems":{}}'):await readFile(this.file)
-      if (raw.length > MAX_BYTES) throw new Error()
-      const value: unknown = JSON.parse(raw.toString('utf8'))
-      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error()
-      const data = value as { version?: unknown; systems?: unknown }
-      if (data.version !== 1 || !data.systems || typeof data.systems !== 'object' || Array.isArray(data.systems)) throw new Error()
-      const entries = Object.entries(data.systems)
-      if (entries.length > LIMIT || entries.some(([key, system]) => !key || key.length > 1024 || /[\x00-\x1f\x7f]/.test(key) || !isHostSystemId(system))) throw new Error()
-      this.systems = Object.fromEntries(entries) as Record<string, HostSystemId>
+      this.systems = parseHostSystems(raw)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('系统识别记录读取失败，已保留原文件')
       this.systems = {}
@@ -71,6 +75,11 @@ export class HostSystems {
     })
     this.queue = task.catch(() => {})
     return task
+  }
+
+  async refresh() {
+    const snapshot=await this.list()
+    this.changed({...snapshot,revision:++this.revision})
   }
 
   async whenIdle() { await this.queue }
