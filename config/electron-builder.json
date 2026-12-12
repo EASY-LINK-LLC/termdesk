@@ -83,5 +83,6 @@
     "nsis": "1.2.1"
   },
   "afterAllArtifactBuild": "scripts/cleanup-mac-stage.cjs",
+  "afterPack": "scripts/pack-windows-fido.cjs",
   "beforePack": "scripts/check-rdp-package.cjs"
 }

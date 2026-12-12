@@ -57,6 +57,8 @@ FIDO2 PIN 通过标准输入传给短时运行的硬件组件。该组件使用 
 
 ### 运行组件
 
+Windows x64 安装版内置独立的 Python、FIDO2 和 PC/SC 组件，安装后可直接使用。若提示内置组件缺失或加载失败，请重新安装 TermDesk。
+
 macOS 开发环境可复用 Homebrew 安装的 `ykman`。也可以用 Python 3.10 或更新版本，在 TermDesk 用户数据目录安装独立的 `fido2-runtime` 虚拟环境。以下命令仅用于安装运行组件。使用新钥匙前可在 Yubico Authenticator 中设置 FIDO2 PIN。
 
 macOS：
@@ -67,7 +69,7 @@ python3 -m venv "$runtime"
 "$runtime/bin/python" -m pip install 'fido2==2.2.1'
 ```
 
-Windows PowerShell：
+Windows 源码开发环境（PowerShell）：
 
 ```powershell
 $runtime = Join-Path $env:LOCALAPPDATA 'TermDesk\fido2-runtime'

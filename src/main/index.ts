@@ -357,6 +357,7 @@ const windowsStorage = ownsWorkspace && defaultWindowsProfile
   : undefined
 
 function fidoRuntime() {
+  if (process.platform === 'win32' && app.isPackaged) return join(fidoRoot(), 'runtime')
   const legacy = join(app.getPath('userData'), 'fido2-runtime')
   if (!windowsStorage) return legacy
   const local = join(windowsStorage.cache, 'fido2-runtime')

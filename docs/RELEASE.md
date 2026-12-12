@@ -15,6 +15,12 @@
 
 包只包含生产 `out/`、清单及运行依赖，排除源码、测试、截图和真实用户数据。SSH 使用 ssh2 的 JavaScript/Node crypto 实现，排除本机构建的可选 cpu-features 和 sshcrypto 加速模块，避免 Mac 二进制混入 Windows 包；不改变支持的 SSH 认证流程。ssh2 的过滤仅针对 `crypto/build/`，必须保留 `crypto/poly1305.js` 等纯 JS/WASM 运行脚本。Finder 原生拖拽模块只通过 mac.extraResources 放入 App 的 `Contents/Resources/native/`，必须与 App 架构相同。`npm run build` 会先按本机架构检查/编译该模块，因此不要仅修改 builder 的目标架构进行跨架构 Mac 发布。
 
+## Windows FIDO2 组件
+
+构建机需要 Python 3（Windows 使用 `python`，macOS 使用 `python3`）。Windows x64 打包时，`scripts/pack-windows-fido.py` 按 `native/fido2/windows-x64.lock` 下载嵌入版 Python 和依赖，校验 SHA256 后缓存到 `native/fido2/out/downloads/`。缓存完整时可以离线组装。Windows 构建机还会使用包内解释器加载凭据脚本和 PC/SC 模块，检查原生依赖。
+
+安装版从 `resources/fido2/runtime/Scripts/python.exe` 运行凭据脚本，无需用户安装 Python。真机验收时用普通用户启动 TermDesk，插入一把 YubiKey，验证读取凭据和 SSH 签名。
+
 ## 工作区安全组件
 
 `native/security/` 提供 PIV 0x84 和 SQLCipher 读写辅助程序。使用 go.mod 指定的 Go 版本及 vendored 依赖。在该目录执行 `go test -mod=vendor ./...`。macOS ARM64 使用 `MACOSX_DEPLOYMENT_TARGET=12.0 go build -mod=vendor -trimpath -ldflags="-s -w -extldflags=-mmacosx-version-min=12.0" -o ../resources/darwin-arm64/termdesk-security .`。Windows x64 使用 `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -ldflags="-s -w" -o ../resources/win32-x64/termdesk-security.exe .`。

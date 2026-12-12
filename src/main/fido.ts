@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { app } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -49,14 +50,18 @@ async function runHelper(request:object,root:string,runtime:string,signal:AbortS
   const candidates=[join(runtime,windows?'Scripts/python.exe':'bin/python')]
   if (process.platform==='darwin') candidates.push('/opt/homebrew/opt/ykman/libexec/bin/python','/usr/local/opt/ykman/libexec/bin/python')
   const python=candidates.find(p=>existsSync(p))
-  if (!python) throw new Error('缺少 FIDO2 运行组件，请按 TermDesk 凭据文档安装')
+  const bundled = windows && app.isPackaged
+  if (!python) throw new Error(bundled ? '内置 FIDO2 运行组件缺失，请重新安装 TermDesk' : '缺少 FIDO2 运行组件，请按 TermDesk 凭据文档安装')
   hardwareBusy=true
   try{return await new Promise<FidoSnapshot|SigningReply>((resolve,reject)=>{
     const child=execFile(python,['-I','-B',join(root,'credentials.py')],{
       signal, timeout:90000, killSignal:'SIGKILL', maxBuffer:512*1024, encoding:'utf8', windowsHide:true,
     },(error,stdout,stderr)=>{
       if (error) {
-        reject(new Error(signal.aborted?'已取消 YubiKey 操作':stderr.includes('ModuleNotFoundError')?'FIDO2 运行组件不完整，请按凭据文档安装依赖':'YubiKey 操作中断，请重新读取钥匙确认状态'))
+        if (signal.aborted) reject(new Error('已取消 YubiKey 操作'))
+        else if (stderr.includes('ModuleNotFoundError') || stderr.includes('ImportError')) {
+          reject(new Error(bundled ? '内置 FIDO2 运行组件加载失败，请重新安装 TermDesk' : 'FIDO2 运行组件不完整，请按凭据文档安装依赖'))
+        } else reject(new Error('YubiKey 操作中断，请重新读取钥匙确认状态'))
         return
       }
       try {
