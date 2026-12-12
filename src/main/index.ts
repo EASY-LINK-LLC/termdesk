@@ -42,6 +42,16 @@ import { createDebugLog, failureDetails } from './debugLog'
 import { isOpsKind } from './operations'
 function fidoRoot(){return app.isPackaged?join(process.resourcesPath,'fido2'):join(app.getAppPath(),'native/fido2')}
 app.setName('TermDesk')
+// The Windows RDP child HWND needs the parent window's redirection bitmap.
+// Chromium reads its feature flags during startup, before any session opens.
+if(process.platform==='win32'){
+ const disabled=app.commandLine.getSwitchValue('disable-features').split(',').filter(Boolean)
+ if(!disabled.includes('RemoveRedirectionBitmap')){
+  disabled.push('RemoveRedirectionBitmap')
+  app.commandLine.removeSwitch('disable-features')
+  app.commandLine.appendSwitch('disable-features',disabled.join(','))
+ }
+}
 const MAX_WINDOWS=8,MAX_PROCESS_SESSIONS=128
 interface WindowContext {
  window:BrowserWindow; rdp:RdpRuntime; rdpPorts:RdpPortSettings; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
