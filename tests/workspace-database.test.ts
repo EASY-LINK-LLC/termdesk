@@ -1,8 +1,8 @@
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest'
-import { mkdtempSync,readFileSync,rmSync,writeFileSync,mkdirSync } from 'node:fs'
+import { mkdtempSync,readFileSync,truncateSync,rmSync,writeFileSync,mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createECDH, createHash } from 'node:crypto'
+import { createECDH, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { SecureNative,type HardwareKey,type Pair } from '../src/main/secureNative'
 import { WorkspaceDatabase } from '../src/main/workspaceDatabase'
 import { SecurityManager } from '../src/main/security'
@@ -25,9 +25,10 @@ class TestNative extends SecureNative{
  async hardware(action:'pair'|'seal'|'open',signal:AbortSignal,keys?:Pair,data?:Buffer,aad?:Buffer){
   if(signal.aborted)throw Error('cancelled')
   if(action==='pair')return this.inserted
-  if(action==='seal')return Buffer.concat([Buffer.from('v3:'),data!,aad!]).toString('base64')
-  if(!keys?.some(k=>k.public===this.inserted.public)||!data!.subarray(35).equals(aad!))throw Error('钥匙不匹配')
-  return data!.subarray(3,35).toString('base64')
+  const prefix=Buffer.from(keys!.length===1?'v4:':keys!.length===2?'v3:':'v5:'+String.fromCharCode(keys!.length))
+  if(action==='seal')return Buffer.concat([prefix,data!,aad!]).toString('base64')
+  if(!keys!.some(k=>k.public===this.inserted.public&&k.serial===this.inserted.serial)||!data!.subarray(prefix.length+32).equals(aad!))throw Error('钥匙不匹配')
+  return data!.subarray(prefix.length,prefix.length+32).toString('base64')
  }
 }
 let dir:string,native:TestNative
@@ -40,6 +41,19 @@ function workspace(directory=dir){
 beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'td-db-test-'));native=new TestNative(nativeFile)})
 afterEach(()=>rmSync(dir,{force:true,recursive:true}))
 describe('SQLCipher portable workspace',()=>{
+ it('preserves the destination when the temporary database exceeds its read limit',()=>{
+  const file=join(dir,'existing.db')
+  writeFileSync(file,'untouched')
+  const io=native as unknown as {database:(mode:string,path:string)=>string}
+  const create=vi.spyOn(io,'database').mockImplementationOnce((mode,path)=>{
+   expect(mode).toBe('create')
+   truncateSync(path,144*1024*1024+1)
+   return ''
+  })
+  expect(()=>native.write(file,'{}')).toThrow('144 MiB')
+  expect(create).toHaveBeenCalledOnce()
+  expect(readFileSync(file,'utf8')).toBe('untouched')
+ })
  it('preserves an unreadable database instead of allowing first-time setup',async()=>{
   const {db}=workspace()
   writeFileSync(db.file,'invalid database')
@@ -348,7 +362,14 @@ describe('SQLCipher portable workspace',()=>{
   await db.changeMode(next,otherPair);db.lock()
   await expect(db.unlock(next)).rejects.toThrow('钥匙不匹配')
   native.inserted=otherPair[1];await db.unlock('')
-  await expect(db.importBackup(snapshot,'')).rejects.toThrow('相同的主备钥匙')
+  await expect(db.importBackup(snapshot,'')).rejects.toThrow('钥匙不匹配')
+  native.inserted=pair[0]
+  await db.importBackup(snapshot,'')
+  expect(db.status().pairedKeys?.map(k=>k.serial)).toEqual([3,4])
+  db.lock()
+  await expect(db.unlock('')).rejects.toThrow('钥匙不匹配')
+  native.inserted=otherPair[0]
+  await db.unlock('')
   expect(await vault.list()).toHaveLength(2)
  })
 
@@ -446,4 +467,381 @@ it('protects VMRack credentials and cached account summaries across lock, rekey 
   await db.importBackup(db.inspectBackup(backup),next)
   expect(db.status().locked).toBe(false)
   expect(db.read(name)).toEqual(profile)
+})
+
+describe('PIV key management',()=>{
+ const signal=()=>new AbortController().signal
+ it('creates a single-key workspace, encrypts names and restores the original single-key backup',async()=>{
+  const {db}=workspace()
+  await db.initialize()
+  await expect(db.setupHardware([pair[0]],10,[' '])).rejects.toThrow('名称')
+  await db.setupHardware([pair[0]],10,[' 日常办公 '])
+  expect(db.status().pairedKeys).toEqual([{name:'日常办公',serial:1}])
+  expect(native.read(db.file)).not.toContain('日常办公')
+  const original=db.inspectBackup(db.file)
+  await db.renameKey(1,'外出')
+  await expect(db.renameKey(2,'备用')).rejects.toThrow('登记')
+  db.lock()
+  expect(db.status().pairedKeys).toBeUndefined()
+  const reopened=workspace().db
+  await reopened.initialize()
+  native.inserted=pair[1]
+  await expect(reopened.unlock('')).rejects.toThrow('不匹配')
+  native.inserted=pair[0]
+  await reopened.unlock('')
+  expect(reopened.status().pairedKeys).toEqual([{name:'外出',serial:1}])
+  const restored=workspace(join(dir,'restored')).db
+  await restored.initialize()
+  await restored.importBackup(original,'')
+  expect(restored.status().pairedKeys).toEqual([{name:'日常办公',serial:1}])
+ })
+ it('requires the original for adding a backup, rejects duplicates and supports either key after commit',async()=>{
+  const {db}=workspace()
+  await db.initialize();await db.setup(pass,5)
+  await db.changeMode(pass,[pair[0]],['工作'])
+  native.inserted=pair[1]
+  await expect(db.prepareKeyChange('add',signal())).rejects.toThrow('不匹配')
+  native.inserted=pair[0]
+  const draft=await db.prepareKeyChange('add',signal())
+  await expect(draft.commit('未验证')).rejects.toThrow('验证')
+  for(const key of [pair[0],{...pair[1],serial:1},{...pair[0],serial:2}]){
+   native.inserted=key
+   await expect(draft.register()).rejects.toThrow('尚未配对')
+  }
+  native.inserted=pair[1]
+  expect(await draft.register()).toBe(2)
+  await draft.commit('家中')
+  expect(db.status().pairedKeys).toEqual([{name:'工作',serial:1},{name:'家中',serial:2}])
+  await expect(draft.commit('重复')).rejects.toThrow('更改')
+  for(const key of pair){db.lock();native.inserted=key;await db.unlock('')}
+ })
+ it('adds the eighth backup with backup approval and requires removal at capacity',async()=>{
+  const {db}=workspace()
+  const keys:Pair=[device(1),...Array.from({length:8},(_,i)=>device(i+2))]
+  await db.initialize()
+  await expect(db.setupHardware([...keys,device(11)],5)).rejects.toThrow('9')
+  await expect(db.setupHardware([keys[0],...keys.slice(1,9),keys[7]],5)).rejects.toThrow('不同')
+  const initial=keys.slice(0,8) as Pair
+  await db.setupHardware(initial,5,initial.map(k=>'钥匙'+k.serial))
+  native.inserted=keys[8]
+  await expect(db.prepareKeyChange('add',signal())).rejects.toThrow('不匹配')
+  native.inserted=keys[7]
+  const add=await db.prepareKeyChange('add',signal())
+  native.inserted=keys[8]
+  await add.register()
+  await add.commit('最后一把')
+  await expect(db.prepareKeyChange('add',signal())).rejects.toThrow('上限')
+  await db.renameKey(9,'远端备用')
+  const backup=db.inspectBackup(db.file)
+  for(const key of keys){db.lock();native.inserted=key;await db.unlock('')}
+  expect(db.status().pairedKeys?.[8]).toEqual({serial:9,name:'远端备用'})
+  native.inserted=keys[7]
+  await db.removeKey(9,signal())
+  const replace=await db.prepareKeyChange('add',signal())
+  native.inserted=keys[6]
+  await expect(replace.register()).rejects.toThrow('尚未配对')
+  const replacement=device(11)
+  native.inserted=replacement
+  await replace.register()
+  await replace.commit('新备用')
+  db.lock()
+  native.inserted=keys[8]
+  await expect(db.unlock('')).rejects.toThrow('不匹配')
+  const restored=workspace(join(dir,'restored')).db
+  await restored.initialize()
+  await restored.importBackup(backup,'')
+  expect(restored.status().pairedKeys?.[8]).toEqual({serial:9,name:'远端备用'})
+  for(const key of [keys[0],keys[7],replacement]){
+   native.inserted=key
+   db.lock()
+   await db.unlock('')
+   expect(db.status().pairedKeys?.map(k=>k.serial)).toEqual([...initial.map(k=>k.serial),11])
+  }
+ })
+ it('restores and removes keys from an old 100-key backup without allowing additions',async()=>{
+  const {db}=workspace()
+  const keys:Pair=[device(1),...Array.from({length:99},(_,i)=>device(i+2))]
+  const id=randomUUID(),key=randomBytes(32)
+  const wrapped=await native.hardware('seal',signal(),keys,key,Buffer.from('termdesk/workspace/v1/'+id+'/hardware'))
+  const auth={mode:'yubikey',keys,key:wrapped}
+  const mac=createHmac('sha256',key).update(JSON.stringify([1,id,auth,5,{}])).digest('base64')
+  const file=join(dir,'legacy.db')
+  native.write(file,JSON.stringify({version:1,id,auth,lockMinutes:5,documents:{},mac}))
+  await db.initialize()
+  native.inserted=keys[99]
+  await db.importBackup(db.inspectBackup(file),'')
+  expect(db.status().pairedKeys).toHaveLength(100)
+  await expect(db.prepareKeyChange('add',signal())).rejects.toThrow('上限')
+  await db.removeKey(1,signal())
+  const reopened=workspace().db
+  await reopened.initialize()
+  native.inserted=keys[99]
+  await reopened.unlock('')
+  expect(reopened.status().pairedKeys?.map(k=>k.serial)).toEqual(keys.slice(1).map(k=>k.serial))
+  await expect(reopened.prepareKeyChange('add',signal())).rejects.toThrow('上限')
+ })
+ it('removes with any currently paired key and preserves the old backup and live data',async()=>{
+  const {db}=workspace()
+  const keys:Pair=[pair[0],pair[1],otherPair[0],otherPair[1]]
+  await db.initialize();await db.setupHardware(keys,5,['主','甲','乙','丙'])
+  db.write('known-hosts-v1.json','{"host":"record"}')
+  const before=readFileSync(db.file),original=db.inspectBackup(db.file)
+  const session=db.rootDraft('live')
+  session.save('temporary')
+  await expect(db.removeKey(100,signal())).rejects.toThrow('未登记')
+  native.inserted=device(1)
+  await expect(db.removeKey(1,signal())).rejects.toThrow('不匹配')
+  native.inserted=device(99)
+  await expect(db.removeKey(2,signal())).rejects.toThrow('不匹配')
+  native.inserted=pair[0]
+  const cancelled=new AbortController()
+  cancelled.abort()
+  await expect(db.removeKey(1,cancelled.signal)).rejects.toThrow()
+  vi.spyOn(native,'write').mockImplementationOnce(()=>{throw Error('failed')})
+  await expect(db.removeKey(1,signal())).rejects.toThrow('failed')
+  expect(readFileSync(db.file)).toEqual(before)
+  await db.removeKey(1,signal())
+  expect(db.status().pairedKeys).toEqual([{serial:2,name:'甲'},{serial:3,name:'乙'},{serial:4,name:'丙'}])
+  expect(db.inspectBackup(db.file).documents).not.toEqual(original.documents)
+  expect(session.read()).toBe('temporary')
+  db.lock();native.inserted=pair[0]
+  await expect(db.unlock('')).rejects.toThrow('不匹配')
+  for(const key of keys.slice(1)){native.inserted=key;db.lock();await db.unlock('')}
+  native.inserted=pair[0]
+  await db.importBackup(original,'')
+  expect(db.status().pairedKeys?.map(k=>k.serial)).toEqual([2,3,4])
+  await expect(db.removeKey(2,signal())).rejects.toThrow('不匹配')
+  native.inserted=pair[1]
+  await db.removeKey(2,signal())
+  native.inserted=otherPair[1]
+  await db.removeKey(3,signal())
+  await expect(db.removeKey(4,signal())).rejects.toThrow('至少保留')
+  expect(db.status().pairedKeys).toEqual([{serial:4,name:'丙'}])
+  db.lock();native.inserted=pair[1]
+  await expect(db.unlock('')).rejects.toThrow('不匹配')
+  native.inserted=otherPair[1];await db.unlock('')
+  expect(db.read('known-hosts-v1.json')).toBe('{"host":"record"}')
+  expect(session.read()).toBe('temporary')
+ })
+ it('requires a current password at activation and expires dialog-specific approvals',async()=>{
+  const {db}=workspace()
+  await db.initialize()
+  await db.setup(pass,5)
+  await expect(db.prepareHardwareSwitch(next,signal())).rejects.toThrow('主密码错误')
+  const cancelled=new AbortController()
+  const closed=await db.prepareHardwareSwitch(pass,cancelled.signal)
+  cancelled.abort()
+  await expect(closed.commit(pair,['甲','乙'])).rejects.toThrow()
+  const clock=vi.spyOn(performance,'now').mockReturnValue(100)
+  try{
+   const expired=await db.prepareHardwareSwitch(pass,signal())
+   clock.mockReturnValue(60100)
+   expect(expired.check).toThrow('已过期')
+   await expect(expired.commit(pair,['甲','乙'])).rejects.toThrow('已过期')
+   expect(db.status().mode).toBe('password')
+   const fresh=await db.prepareHardwareSwitch(pass,signal())
+   await fresh.commit(pair,['甲','乙'])
+   await expect(fresh.commit(otherPair,['乙','丙'])).rejects.toThrow('更改')
+   const draft=await db.prepareKeyChange('add',signal())
+   const change=await db.preparePasswordSwitch(signal())
+   native.inserted=otherPair[0]
+   await draft.register()
+   clock.mockReturnValue(120101)
+   await expect(draft.commit('替换')).rejects.toThrow('已过期')
+   await expect(change(next)).rejects.toThrow('已过期')
+   expect(db.status().pairedKeys?.map(k=>k.serial)).toEqual([1,2])
+  }finally{clock.mockRestore()}
+ })
+ it('requires fresh verification for single-key addition and invalidates approval on abort or lock',async()=>{
+  const {db}=workspace()
+  await db.initialize();await db.setupHardware([pair[0]],5,['原主钥匙'])
+  native.inserted=otherPair[0]
+  await expect(db.prepareKeyChange('add',signal())).rejects.toThrow('不匹配')
+  const before=readFileSync(db.file)
+  for(const cancel of ['close','lock','failure','commit']){
+   native.inserted=pair[0]
+   const controller=new AbortController()
+   const draft=await db.prepareKeyChange('add',controller.signal)
+   native.inserted=otherPair[0]
+   await draft.register()
+   if(cancel==='close')controller.abort()
+   if(cancel==='lock'){db.lock();native.inserted=pair[0];await db.unlock('')}
+   if(cancel==='failure')vi.spyOn(native,'write').mockImplementationOnce(()=>{throw Error('failed')})
+   if(cancel==='commit'){await draft.commit('新备用');break}
+   await expect(draft.commit('新备用')).rejects.toThrow()
+   expect(readFileSync(db.file)).toEqual(before)
+   expect(db.status().pairedKeys).toEqual([{name:'原主钥匙',serial:1}])
+  }
+  db.lock();native.inserted=pair[0]
+  await db.unlock('');db.lock()
+  native.inserted=otherPair[0];await db.unlock('')
+  expect(db.status().pairedKeys).toEqual([{name:'原主钥匙',serial:1},{name:'新备用',serial:3}])
+ })
+ it.each(['primary','backup'] as const)('upgrades legacy pairs and replaces %s with only the other key available',async role=>{
+  const {db}=workspace(),index=role==='primary'?0:1
+  await db.initialize();await db.setupHardware(pair,5)
+  db.write('known-hosts-v1.json','{"host":"current"}')
+  const before=db.inspectBackup(db.file)
+  expect(before.auth).not.toHaveProperty('names')
+  db.lock();native.inserted=pair[1-index]!
+  await db.unlock('')
+  expect(db.status().pairedKeys?.map(k=>k.name)).toEqual(['主钥匙','备用钥匙'])
+  const session=db.rootDraft('active')
+  session.save('temporary')
+  db.storeElevationKey('active',Buffer.from('session fixture'))
+  native.inserted=otherPair[0]
+  await expect(db.removeKey(pair[index].serial,signal())).rejects.toThrow('不匹配')
+  native.inserted=pair[1-index]
+  await db.removeKey(pair[index].serial,signal())
+  db.lock();await db.unlock('')
+  expect(db.status().primaryVacant).toBe(!index)
+  const calls=vi.spyOn(native,'hardware')
+  const draft=await db.prepareKeyChange(index?'add':'addPrimary',signal())
+  native.inserted=otherPair[0]
+  await draft.register()
+  await draft.commit('新钥匙')
+  expect(calls.mock.calls.map(c=>c[0])).toEqual(['open','pair','seal'])
+  expect(db.inspectBackup(db.file).documents).not.toEqual(before.documents)
+  expect(session.read()).toBe('temporary')
+  expect(await db.withElevationKey('active','',key=>key.toString(),signal())).toBe('session fixture')
+  db.lock();native.inserted=pair[index]
+  await expect(db.unlock('')).rejects.toThrow('不匹配')
+  for(const key of [otherPair[0],pair[1-index]!]){
+   db.lock();native.inserted=key;await db.unlock('')
+   expect(db.read('known-hosts-v1.json')).toBe('{"host":"current"}')
+   expect(db.status().pairedKeys?.[index]).toEqual({name:'新钥匙',serial:3})
+  }
+ })
+ it('requires a fresh original touch before accepting a password and cannot reuse a cancelled approval',async()=>{
+  const {db}=workspace()
+  await db.initialize();await db.setupHardware([pair[0]],5,['工作'])
+  native.inserted=otherPair[0]
+  await expect(db.preparePasswordSwitch(signal())).rejects.toThrow('不匹配')
+  native.inserted=pair[0]
+  const controller=new AbortController(),cancelled=await db.preparePasswordSwitch(controller.signal)
+  controller.abort()
+  await expect(cancelled(pass)).rejects.toThrow()
+  const change=await db.preparePasswordSwitch(signal())
+  native.inserted=otherPair[0]
+  await change(pass)
+  await expect(change(next)).rejects.toThrow()
+  expect(db.status().pairedKeys).toBeUndefined()
+  db.lock();await db.unlock(pass)
+ })
+ it('does not resurrect an old binding after the credential owner changes',async()=>{
+  const {db,vault}=workspace()
+  await db.initialize();await db.setup(pass,5)
+  const space=createDemo(),host=space.hosts[0]
+  host.auth='password';host.username='before'
+  db.write('workspace-v1.json',JSON.stringify(space))
+  const item=await vault.remember(host,{password:'before'})
+  const backup=db.inspectBackup(db.file)
+  await vault.update(item.id,{expectedRevision:item.revision,username:'after',name:'changed',password:'after'})
+  for(let n=0;n<2;n++){
+   expect(await db.importBackup(backup,pass)).toMatchObject({merge:{conflicts:1,skipped:1,added:0}})
+   expect(await vault.forHost(host)).toBeNull()
+   await expect(vault.resolve(host)).rejects.toThrow('没有可用')
+  }
+ })
+ it('filters stale local bindings before deduplication and merges idempotently',async()=>{
+  const {db,vault}=workspace(),source=workspace(join(dir,'incoming'))
+  await db.initialize();await db.setup(pass,5)
+  await source.db.initialize();await source.db.setup(next,5)
+  const space=createDemo(),host=space.hosts[0]
+  host.auth='password'
+  for(const target of [db,source.db])target.write('workspace-v1.json',JSON.stringify(space))
+  await vault.remember({...host,port:12000},{password:'old'})
+  await source.vault.remember(host,{password:'current'})
+  const backup=source.db.inspectBackup(source.db.file)
+  expect(await db.importBackup(backup,next)).toMatchObject({merge:{removed:1,added:1,skipped:0}})
+  expect(await vault.resolve(host)).toMatchObject({password:'current'})
+  const first=db.read('credentials-v1.json')
+  expect(await db.importBackup(backup,next)).toMatchObject({merge:{removed:0,added:0,skipped:1}})
+  expect(db.read('credentials-v1.json')).toBe(first)
+ })
+ it('checks gateway identity, prunes stale lastLoginKey and preserves a matching key',async()=>{
+  const current=workspace(),source=workspace(join(dir,'incoming'))
+  await source.db.initialize();await source.db.setup(pass,5)
+  const a=await source.vault.generate('a','','A'), b=await source.vault.generate('b','','B')
+  await current.db.initialize();await current.db.importBackup(source.db.inspectBackup(source.db.file),pass)
+  const replacement=await current.vault.generate('c','','C')
+  const privateKey=JSON.parse(current.db.read('credentials-v1.json')!).entries.find((e:{id:string})=>e.id===replacement.id).privateKey
+  await current.vault.update(a.id,{name:'rotated',username:'A',privateKey,expectedRevision:0})
+  const id='a'.repeat(64)
+  source.db.write('rdp-keys-v1.json',JSON.stringify({[id]:{port:43000,ids:[a.id,b.id],lastLoginKey:a.id}}))
+  const backup=source.db.inspectBackup(source.db.file)
+  const result=await current.db.importBackup(backup,pass)
+  expect(result).toMatchObject({merge:{conflicts:1,added:1,details:[{type:'RDP 网关'}]}})
+  expect(JSON.stringify(result)).not.toContain(privateKey)
+  const data=current.db.read('rdp-keys-v1.json')!
+  expect(JSON.parse(data)[id]).toEqual({port:43000,ids:[b.id]})
+  await current.db.importBackup(backup,pass)
+  expect(current.db.read('rdp-keys-v1.json')).toEqual(data)
+ })
+ it('keeps valid FIDO keys without silently promoting an alternate or blocking intentional restore',async()=>{
+  const current=workspace(),source=workspace(join(dir,'incoming'))
+  for(const {db} of [source,current]){await db.initialize();await db.setup(pass,5)}
+  const space=createDemo(), [a,b]=space.hosts
+  a.auth=b.auth='key'
+  source.db.write('workspace-v1.json',JSON.stringify(space))
+  const key={id:'a'.repeat(64),name:'main',username:'alias',application:'ssh:lab',publicKey:'sk-ssh-ed25519@openssh.com AAAA'}
+  const backup={...key,id:'b'.repeat(64),name:'other'}
+  rememberFidoCredentials(source.db,[key,backup])
+  rememberFidoCredentials(current.db,[{...backup,publicKey:'sk-ssh-ed25519@openssh.com AQID'}])
+  const refs=[key,backup].map(e=>'fido:'+e.id)
+  await source.vault.bind(a,refs[0],null,[refs[1]])
+  await source.vault.bind(b,refs[1],null,[refs[0]])
+  const snapshot=source.db.inspectBackup(source.db.file)
+  const result=await current.db.importBackup(snapshot,pass)
+  expect(result).toMatchObject({merge:{added:1,conflicts:2,details:[{host:a.name,type:'FIDO2 备用钥匙'},{host:b.name,type:'FIDO2 主钥匙'}]}})
+  expect(await current.vault.resolve(a)).toEqual({hardware:key,backups:[]})
+  expect(await current.vault.forHost(b)).toBeNull()
+  await current.vault.unbind(a.id)
+  await current.db.importBackup(snapshot,pass)
+  expect(await current.vault.resolve(a)).toEqual({hardware:key,backups:[]})
+ })
+ it('filters old endpoints before committing a merge without deleting standalone credentials',async()=>{
+  const {db}=workspace(),source=workspace(join(dir,'incoming'))
+  await db.initialize();await db.setup(pass,5)
+  await source.db.initialize();await source.db.setup(next,5)
+  const space=createDemo()
+  const [a,b,c]=space.hosts
+  for(const host of [a,b,c])host.auth='password'
+  source.db.write('workspace-v1.json',JSON.stringify(space))
+  for(const host of [a,b,c])await source.vault.remember(host,{password:'fixture-'+host.id})
+  const roots=[a,b,c].map(({id,address,port})=>({hostId:id,address,port,password:'fixture'}))
+  source.db.write('host-root-passwords-v1.json',JSON.stringify(roots))
+  a.port++;b.address='other.invalid'
+  db.write('workspace-v1.json',JSON.stringify(space))
+  await db.importBackup(source.db.inspectBackup(source.db.file),next)
+  expect(JSON.parse(db.read('host-root-passwords-v1.json')!)).toEqual([roots[2]])
+  const data=JSON.parse(db.read('credentials-v1.json')!)
+  expect(data.entries).toHaveLength(3)
+  expect(data.bindings).toMatchObject([{hostId:c.id}])
+ })
+ it('relabels role defaults on removal but keeps custom names',async()=>{
+  const {db}=workspace()
+  await db.initialize();await db.setupHardware([...pair,...otherPair],5,['主钥匙','备用钥匙 1','备用钥匙 2','办公室'])
+  native.inserted=pair[1]
+  await db.removeKey(1,signal())
+  expect(db.status().pairedKeys?.map(key=>key.name)).toEqual(['备用钥匙 1','备用钥匙 2','办公室'])
+ })
+ it('merges independently paired backups without replacing current identities, names or local records',async()=>{
+  const {db}=workspace(),incoming=workspace(join(dir,'other')).db
+  await db.initialize();await db.setupHardware([pair[0]],10,['本地'])
+  await incoming.initialize();await incoming.setupHardware(otherPair,5,['来源','备用'])
+  db.write('known-hosts-v1.json','{"host":"current"}')
+  incoming.write('known-hosts-v1.json','{"host":"old","incoming":"new"}')
+  const backup=incoming.inspectBackup(incoming.file)
+  const before=readFileSync(db.file)
+  await expect(db.importBackup(backup,'')).rejects.toThrow('不匹配')
+  expect(readFileSync(db.file)).toEqual(before)
+  native.inserted=otherPair[1]
+  await db.importBackup(backup,'')
+  db.lock()
+  await expect(db.unlock('')).rejects.toThrow('不匹配')
+  native.inserted=pair[0];await db.unlock('')
+  expect(db.status()).toMatchObject({pairedKeys:[{name:'本地',serial:1}],lockMinutes:10})
+  expect(JSON.parse(db.read('known-hosts-v1.json')!)).toEqual({host:'current',incoming:'new'})
+ })
 })

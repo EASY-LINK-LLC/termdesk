@@ -314,6 +314,24 @@ test('minimize and window blur release routing; Windows verifies native child fo
  await mock.call('close',id)
 })
 
+test('the connecting overlay covers the full physical viewport without blocking ActiveX startup', async () => {
+  const mock = await bridge(), { id, child } = await mock.connect()
+  const rect = { x: 11, y: 49, width: 801, height: 603 }
+  const layout = () => child.writes.filter(packet => packet.type === 'bounds').at(-1)
+  await mock.call('bounds', { id, visible: true, focused: false, rect, overlays: [{ ...rect, x: 0, y: 0 }] })
+  for (const scale of [1, 1.25, 1.5, 2]) {
+    mock.setScale(scale); mock.window.emit('move')
+    assert.equal(layout().visible, true)
+    assert.equal(layout().focused, true)
+    assert.deepEqual(layout().overlays, [{ x: 0, y: 0, width: layout().rect.width, height: layout().rect.height }])
+  }
+  mock.native(child, { type: 'state', state: 'connecting', code: 'authenticating' })
+  assert.equal(mock.events.at(-1).code, 'authenticating')
+  mock.native(child, { type: 'state', state: 'connected' })
+  await mock.call('bounds', { id, visible: true, focused: false, rect, overlays: [] })
+  assert.equal(layout().overlays, undefined)
+})
+
 test('floating controls clip local input regions at display DPI without changing desktop bounds', async () => {
   const mock = await bridge(), { id, child } = await mock.connect()
   mock.setScale(1.25)

@@ -3,7 +3,7 @@ import { ref, useId } from 'vue'
 import { Eye, EyeOff } from '@lucide/vue'
 import Input from './ui/Input.vue'
 import Textarea from './ui/Textarea.vue'
-import Button from './ui/Button.vue'
+import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 
 defineProps<{ value: string; kind: '密码' | '私钥'; fieldLabel?: string }>()
 const shown = ref(false)
@@ -15,9 +15,9 @@ const fieldId = useId()
  <div class="export-secret-field">
   <Textarea v-if="shown && kind === '私钥'" :id="fieldId" class="key-text" :model-value="value" :label="kind" readonly spellcheck="false" wrap="off"/>
   <Input v-else :id="fieldId" :model-value="shown ? value : '•'.repeat(32)" :type="shown ? 'text' : 'password'" :label="fieldLabel || kind" readonly autocomplete="off" spellcheck="false"/>
-  <Button variant="ghost" size="icon-sm" class="export-secret-eye" :aria-label="(shown ? '隐藏' : '显示') + kind" :title="(shown ? '隐藏' : '显示') + kind" @click="shown = !shown">
+  <PasswordVisibilityButton size="icon-sm" class="export-secret-eye" :aria-label="(shown ? '隐藏' : '显示') + kind" :title="(shown ? '隐藏' : '显示') + kind" @click="shown = !shown">
    <EyeOff v-if="shown"/><Eye v-else/>
-  </Button>
+  </PasswordVisibilityButton>
  </div>
 </template>
 

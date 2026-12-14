@@ -161,6 +161,11 @@ export class SshSessions {
     if(!(agent instanceof SoftwareSudoAgent))throw new Error('当前会话没有普通密钥提权请求')
     return agent.answer(requestId,password)
   }
+  waitingForKey(id:string){
+    const session=this.sessions.get(id)
+    return !!(session?.hardware?.waitingForKey || session?.portLogin?.agent?.waitingForKey ||
+      (session?.sudoAgent instanceof SudoAgent && session.sudoAgent.waitingForKey))
+  }
   submitPin(id:string,pin:string){
     const session=this.get(id)
     if(session.portLogin){if(pin)session.portLogin.agent?.submitPin(pin);else session.portLogin.cancel();return}
@@ -168,6 +173,13 @@ export class SshSessions {
     if(!session.hardware)throw new Error('YubiKey 认证已结束')
     session.hardware.submitPin(pin)
     this.state(id,'authenticating','请插入所选 YubiKey')
+  }
+  // OS session changes must also stop the FIDO helper waiting on a device.
+  // Established connections no longer own a login agent.
+  cancelHardwareLogin(){
+    for(const session of this.sessions.values()){
+      if(session.hardware && !session.sudoAgent)session.fail?.('系统已锁定，YubiKey 登录已取消，请重新连接')
+    }
   }
   lock(){
     for(const session of this.sessions.values()){session.shellRootVerified=false;session.operations?.get('softwareInstall')?.abort();session.operations?.get('applyTuning')?.abort();session.operations?.get('directories')?.abort();session.operations?.get('firewall')?.abort();session.operations?.get('apply')?.abort();session.portLogin?.cancel();session.terminalAccount?.abort();session.sudoAgent?.cancel();session.hardware?.clearPin()}
@@ -203,7 +215,7 @@ export class SshSessions {
     const agent=identity ? new FidoAgent(identity,()=>progress('pin'),()=>progress('touch'),()=>progress('insert')) : undefined
     const controller=new AbortController()
     session.sudoAgent?.pause()
-    session.portLogin={agent,cancel:()=>controller.abort()}
+    session.portLogin={agent,cancel:()=>{agent?.cancel();controller.abort()}}
     try {
       const auth=agent ?? await this.loginSoftware?.({...session.host,port,username,auth:'key'},selected[0])
       if(!auth)throw new Error('新端口登录凭据不可用')

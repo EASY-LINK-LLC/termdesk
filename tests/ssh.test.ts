@@ -157,6 +157,30 @@ it('keeps the pending hardware login alive until PIN input resumes after unlock'
  sessions.closeAll()
 })
 
+it('cancels an unfinished hardware login on OS lock without disconnecting active sessions',async()=>{
+ const events:SshEvent[]=[]
+ const sessions=new SshSessions(event=>events.push(event),async target=>target.id===host.id)
+ const active=sessions.create(host)
+ sessions.connect(active,{password:'fixture'})
+ await vi.waitFor(()=>expect(events).toContainEqual(expect.objectContaining({id:active,state:'connected'})))
+ const pending=sessions.create({...host,id:'pending',auth:'key'})
+ const blob=Buffer.from('isolated identity')
+ const key={publicKey:'sk-ssh-ed25519@openssh.com '+blob.toString('base64'),touchOnly:true,
+  sign:vi.fn((_pin:unknown,_challenge:string,signal:AbortSignal)=>new Promise<Buffer>((_,reject)=>{
+    signal.addEventListener('abort',()=>reject(signal.reason),{once:true})
+  }))}
+ sessions.connect(pending,{},undefined,key)
+ const agent=mocks.clients.at(-1).options.agent
+ agent.sign({getPublicSSH:()=>blob},Buffer.from('fixture'),{},vi.fn())
+ expect(key.sign).toHaveBeenCalledOnce()
+ sessions.lock()
+ sessions.cancelHardwareLogin()
+ expect(key.sign.mock.calls[0][2].aborted).toBe(true)
+ expect(events).toContainEqual(expect.objectContaining({id:pending,state:'error'}))
+ expect(()=>sessions.write(active,'fixture')).not.toThrow()
+ sessions.closeAll()
+})
+
 it('preserves a handshake across lock and clears login material when authentication completes',async()=>{
  let confirm!:(ok:boolean)=>void
  const events:SshEvent[]=[], clear=vi.fn()

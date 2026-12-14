@@ -11,6 +11,7 @@ import VmrackImagePicker from './VmrackImagePicker.vue'
 import VmrackVpsSummary from './VmrackVpsSummary.vue'
 import VmrackVpsConfig from './VmrackVpsConfig.vue'
 import Input from './ui/Input.vue'
+import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Select from './ui/Select.vue'
 import {notify} from '../tips'
 import {errorText} from './operations/client'
@@ -246,7 +247,7 @@ onBeforeUnmount(()=>{clearPassword();alive=false;lookupEpoch++})
       </div>
       <div class="login-row"><span>用户名</span><code>{{username}}</code></div>
       <template v-if="loginMode==='password'"><div class="login-row"><span>实例密码</span><div class="password-input"><Input v-model="password" label="实例登录密码" :type="revealed?'text':'password'" maxlength="64" autocomplete="new-password" placeholder="留空由平台生成密码" :disabled="busy"/>
-        <Button size="icon-sm" variant="ghost" :title="revealed?'隐藏密码':'显示密码'" :aria-label="revealed?'隐藏密码':'显示密码'" :disabled="busy" @click="revealed=!revealed"><component :is="revealed?EyeOff:Eye" aria-hidden="true"/></Button></div><Button size="sm" :disabled="busy" @click="generatePassword">生成随机密码</Button></div>
+        <PasswordVisibilityButton size="icon-sm" :title="revealed?'隐藏密码':'显示密码'" :aria-label="revealed?'隐藏密码':'显示密码'" :disabled="busy" @click="revealed=!revealed"><component :is="revealed?EyeOff:Eye" aria-hidden="true"/></PasswordVisibilityButton></div><Button size="sm" :disabled="busy" @click="generatePassword">生成随机密码</Button></div>
         <small :class="{error:passwordInvalid}">自定义密码为 8 至 64 位，大小写字母、数字和特殊字符至少包含三类，不含空格。请自行保存。</small>
       </template>
       <template v-else>

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Eye, EyeOff, LockKeyhole } from '@lucide/vue'
-import { isPresentedKeyError, LOCK_MINUTES } from '../../../shared/security'
+import { isExpiredApproval, isPresentedKeyError, LOCK_MINUTES } from '../../../shared/security'
 import { securityState, securityReady, securityPreview, useSecurityTask, setSecurityMinutes, changeSecurityPassword } from '../security'
 import { notify } from '../tips'
 import DatabaseActions from './DatabaseActions.vue'
+import YubiKeyManagement from './YubiKeyManagement.vue'
 import Button from './ui/Button.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Input from './ui/Input.vue'
@@ -14,8 +15,7 @@ import Dialog from './ui/Dialog.vue'
 const busy = ref(false), editing = ref(false), current = ref(''), next = ref(''), confirmation = ref('')
 const showCurrent = ref(false), showNext = ref(false), showConfirmation = ref(false)
 const disabled = computed(() => securityPreview || !securityReady.value || !securityState.configured || securityState.locked || Boolean(securityState.error))
-const verifyingKey = computed(() => busy.value && editing.value && securityState.mode === 'yubikey')
-const showBusy = computed(() => busy.value && !verifyingKey.value)
+const showBusy = computed(() => busy.value && editing.value)
 const options = LOCK_MINUTES.map(value => ({ value: String(value), label: `${value} 分钟` }))
 let disposed = false
 function clearSecrets() { current.value = ''; next.value = ''; confirmation.value = ''; showCurrent.value = false; showNext.value = false; showConfirmation.value = false }
@@ -30,8 +30,17 @@ async function changeMinutes(value: string) {
 const reservation=useSecurityTask()
 async function edit() {
   if(busy.value||disabled.value)return
-  try{if(await reservation.begin('password')){clearSecrets();editing.value=true}}
-  catch(error){errorTip(error)}
+  busy.value=true
+  try {
+    if(!await reservation.begin('password'))return
+    if(securityState.mode==='yubikey')await window.termdesk!.security!.verifyPasswordSwitch(reservation.token)
+    if(!reservation.token || disposed || disabled.value)return
+    clearSecrets()
+    editing.value=true
+  } catch(error) {
+    reservation.end()
+    errorTip(error)
+  } finally {busy.value=false}
 }
 async function changePassword() {
   if (busy.value || disabled.value || !editing.value) return
@@ -39,8 +48,8 @@ async function changePassword() {
   if (next.value !== confirmation.value) { notify('两次输入的新主密码不一致。', 'error'); return }
   busy.value = true
   try { await changeSecurityPassword(current.value, next.value,reservation.token); if (!disposed) { editing.value = false; if (!disabled.value) notify('主密码已修改') } }
-  catch (error) { errorTip(error) }
-  finally { if (!verifyingKey.value) clearSecrets(); if (!disposed) busy.value = false }
+  catch (error) { if(isExpiredApproval(error))editing.value=false; errorTip(error) }
+  finally { clearSecrets(); if (!disposed) busy.value = false }
 }
 watch(disabled, value => { if (value) { reservation.end();editing.value = false; clearSecrets() } })
 watch(editing, value => { if (!value) {reservation.end();clearSecrets()} })
@@ -51,14 +60,15 @@ onBeforeUnmount(() => { disposed = true; reservation.end();clearSecrets() })
   <template v-if="securityPreview"><div class="setting-card"><div><h2>主密码与自动锁定</h2><p>浏览器仅供界面预览，不启用真实安全锁。请在桌面版设置主密码。</p></div><LockKeyhole class="security-setting-icon" aria-hidden="true" /></div></template>
   <template v-else>
     <div class="setting-card security-settings">
-      <div class="security-summary"><h2>工作区数据库</h2><p>{{securityState.mode==='yubikey'?'当前使用主备 YubiKey · PIV 84':'当前使用主密码'}}</p></div>
+      <div class="security-summary"><h2>工作区数据库</h2><p>{{securityState.mode==='yubikey'?'当前使用 YubiKey · PIV 84':'当前使用主密码'}}</p></div>
       <DatabaseActions class="security-controls">
         <div class="security-time-control"><Select :model-value="String(securityState.lockMinutes)" :options="options" label="自动锁定时间" class="security-minutes" :disabled="disabled || showBusy || !!securityState.otherTask" @update:model-value="changeMinutes" /></div>
         <Button :disabled="disabled || showBusy || !!securityState.otherTask" @click="edit">{{securityState.mode==='yubikey'?'切换到主密码':'修改主密码'}}</Button>
       </DatabaseActions>
     </div>
-    <Dialog :open="editing" @update:open="!busy && (editing = $event)" :title="securityState.mode==='yubikey'?'切换到主密码':'修改主密码'"  :busy="showBusy" description="请妥善保管新主密码，忘记后无法找回。">
-      <form id="security-password-form" class="host-form" :inert="verifyingKey" @submit.prevent="changePassword">
+    <YubiKeyManagement v-if="securityState.mode==='yubikey' && securityState.pairedKeys?.length"/>
+    <Dialog :open="editing" @update:open="!busy && (editing = $event)" :title="securityState.mode==='yubikey'?'切换到主密码':'修改主密码'"  :busy="showBusy" :description="securityState.mode==='yubikey'?undefined:'请妥善保管新主密码，忘记后无法找回。'">
+      <form id="security-password-form" class="host-form" @submit.prevent="changePassword">
         <label v-if="securityState.mode!=='yubikey'">当前主密码
           <span class="security-secret-field">
             <Input v-model="current" label="当前主密码" :type="showCurrent ? 'text' : 'password'" autocomplete="current-password" minlength="8" maxlength="2048" :disabled="showBusy" spellcheck="false" />

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="330" height="62" color="#5b5bd6" viewBox="0 0 330 62" fill="none">
+<style>
+  @media (prefers-color-scheme: dark) {
+    :root { color: #b4b4ff; }
+    #drop feDropShadow { flood-color: #b4b4ff; flood-opacity: .18; }
+  }
+</style>
+<defs>
+<linearGradient id="metal" x2="0" y2="1"><stop stop-color="#8a909c"/><stop offset=".13" stop-color="#e9eaec"/><stop offset=".6" stop-color="#b6bbc3"/><stop offset=".84" stop-color="#dddfe1"/><stop offset="1" stop-color="#777a80"/></linearGradient>
+<linearGradient id="black" x1="0" y1="0" x2=".4" y2="1"><stop stop-color="#494953"/><stop offset=".54" stop-color="#24252f"/><stop offset="1" stop-color="#13151d"/></linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#ffdf94"/><stop offset=".28" stop-color="#e4ae5e"/><stop offset=".61" stop-color="#ffde95"/><stop offset="1" stop-color="#bd7b24"/></linearGradient>
+<filter id="drop" width="160%" height="200%" x="-30%" y="-50%"><feDropShadow dx="0" dy="4" stdDeviation="2.6" flood-opacity=".24" flood-color="#1e1e4c"/></filter>
+
+<linearGradient id="trace"><stop stop-color="currentColor" stop-opacity="0"/><stop offset="1" stop-color="currentColor" stop-opacity=".54"/></linearGradient>
+<radialGradient id="halo"><stop stop-color="currentColor" stop-opacity=".15"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>
+<g id="lane" stroke="url(#trace)" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+<path d="M8 31H102M16 10h51l10 10h36M42 48h29l8-8h34M67 56h21l7-7h28"/>
+<g fill="currentColor" fill-opacity=".52" stroke="none"><circle cx="102" cy="31" r="2"/><circle cx="113" cy="20" r="1.6"/><circle cx="113" cy="40" r="1.6"/><circle cx="123" cy="49" r="1.5"/></g>
+<g stroke="currentColor" stroke-width="1" stroke-opacity=".27"><circle cx="68" cy="10" r="2.3"/><circle cx="79" cy="40" r="2.3"/></g>
+</g></defs>
+<ellipse fill="url(#halo)" cx="165" cy="32" rx="84" ry="31"/>
+<use href="#lane"/><use href="#lane" transform="translate(330 62) rotate(180)"/>
+<g transform="translate(119 62) scale(1.02) translate(0 -76)"><g filter="url(#drop)"><g transform="rotate(-12 45 45)">
+<rect x="65" y="37.4" width="19" height="15.2" rx="2" fill="url(#metal)" stroke="#848691" stroke-width=".6"/>
+<rect x="56" y="34.3" width="13" height="22" rx="2" fill="#171822"/>
+<path d="M21 32h40q4 0 4 4v19q0 4-4 4H21a13.5 13.5 0 1 1 0-27" fill="#11141a"/>
+<path d="M21 31h40q3 0 3 3v20q0 3-3 3H21a13 13 0 0 1 0-26" fill="url(#black)" stroke="#58595c" stroke-width=".6"/>
+<circle cx="18" cy="44.5" r="3.8" fill="#101014"/><circle cx="18" cy="45.4" r="2.9" fill="#cfd0e4"/>
+<circle cx="51" cy="44" r="8.3" fill="#141418"/><circle cx="51" cy="44" r="7.35" fill="url(#gold)"/><circle cx="51" cy="44" r="5.4" stroke="#a46c26" stroke-width=".55" fill="none"/><path d="M48 41.7l3 3 3-3m-3 3V48" stroke="#945b17" stroke-width="1.1" fill="none"/></g></g>
+
+</g>
+</svg>

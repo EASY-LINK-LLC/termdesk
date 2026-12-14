@@ -1,3 +1,4 @@
+import { credentialEndpoint as endpoint } from './hostEndpoint'
 import type { InitializedLogin } from '../shared/linuxAccount'
 import type { WorkspaceDatabase } from './workspaceDatabase'
 import { validateLegacy } from './security'
@@ -20,7 +21,6 @@ interface EntryInput { name:string;username?:string;kind:'password'|'key';passwo
 interface EntryUpdate { expectedRevision?:number; name:string;username:string;password?:string;privateKey?:string;passphrase?:string }
 interface Binding { alternates?:string[];hostId:string;endpoint:string;credential:string;name:string;address:string }
 interface Data { version:1; entries:Entry[]; bindings:Binding[] }
-const endpoint=(host:Host)=>createHash('sha256').update(JSON.stringify(host.protocol==='rdp'?['rdp',host.address.toLowerCase(),host.port,host.username,host.auth,host.domain||'']:[host.address.toLowerCase(),host.port,host.username,host.auth])).digest('hex')
 const title=(name:unknown)=>{if(typeof name!=='string'||name.length>120)throw new Error('凭据名称不能超过 120 字');return name.trim()}
 const account=(value:unknown)=>{if(typeof value!=='string'||!value.trim()||value.length>256)throw new Error('请输入 1–256 字的账号');return value.trim()}
 const text=(v:unknown,max:number)=>typeof v==='string'&&v.length<=max

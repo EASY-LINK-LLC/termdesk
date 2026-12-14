@@ -81,7 +81,7 @@ async function remove(){
   removeOpen.value=false
   try{
     await read(props.session,'softwareRemove',{product:props.product,manager:props.inventory.manager,packages})
-    notify('已提交卸载。请在终端核对包管理器列出的变更，结束后刷新。','info',7000)
+    notify('已提交卸载。请在终端核对包管理器列出的变更，结束后刷新。','info')
     emit('terminal')
   }catch(e){submissionError(e)}
   finally{submitting.value=false}

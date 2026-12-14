@@ -23,7 +23,7 @@ try {
       const emit = value => test.listeners.forEach(listener => listener(value)); test.emit = emit
       window.rdpPrototype = {
         info: async () => ({ platform, backend: 'fixture', rendering, available: true }),
-        connect: async value => { test.requests.push(value); setTimeout(() => emit({ id: 'fixture-session', type: 'state', state: 'connected' }), 0); return { id: 'fixture-session' } },
+        connect: async value => { test.requests.push(value); return { id: 'fixture-session' } },
         activate: async () => {}, bounds: async value => { test.bounds.push(value) }, close: async () => {}, command: async ({id,action}) => { if(action==='fullscreen'){test.fullscreen=!test.fullscreen;emit({id,type:'fullscreen',enabled:test.fullscreen})} }, suspend: async () => {}, onEvent: listener => { test.listeners.push(listener); return () => {} }, present: async () => {},
         input: async value => { test.inputs.push(value); test.order.push(`input:${value.scanCode}:${value.down}`) }, releaseInput: async id => { test.releases.push(id) },
         clipboard: async value => { test.clipboardCalls.push(value); test.order.push(`clipboard:${value.action}`); if (value.action === 'copy-intent') { await new Promise((resolve, reject) => { test.completeCopyIntent = fail => fail ? reject(new Error('fixture-copy-intent-failed')) : resolve() }); return }; emit({ id: value.id, type: 'clipboard-status', state: 'busy' }); await new Promise(resolve => { test.completeClipboard = () => { emit({ id: value.id, type: 'clipboard-status', state: 'ready' }); resolve() } }) },
@@ -34,7 +34,28 @@ try {
     await page.goto(server.resolvedUrls.local[0])
     await page.locator('#rdp-host').fill('fixture.invalid')
     await page.locator('#rdp-connect').click()
+    await page.locator('.rdp-state-panel').getByText('正在连接', { exact: true }).waitFor()
+    await page.waitForFunction(() => window.__rdpCheck.bounds.at(-1)?.visible)
+    const connectingBounds = await page.evaluate(() => window.__rdpCheck.bounds.at(-1))
+    const { width: w, height: h } = connectingBounds.rect
+    assert.ok(w > 300 && h > 200)
+    if (rendering === 'native') {
+      assert.deepEqual(connectingBounds.overlays, [{ x: 0, y: 0, width: w, height: h }])
+      assert.equal(await page.locator('.rdp-state-panel').evaluate(panel =>
+        getComputedStyle(panel).backgroundColor === getComputedStyle(document.body).backgroundColor &&
+        getComputedStyle(panel).backgroundColor !== 'rgb(255, 255, 255)'), true)
+      await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'state', state: 'connecting', code: 'authenticating' }))
+      if (width === 800) {
+        await page.getByRole('button', { name: '显示 Windows 登录界面' }).click()
+        await page.waitForFunction(() => window.__rdpCheck.bounds.at(-1)?.overlays?.length === 0)
+      }
+    } else assert.equal(connectingBounds.overlays, undefined)
+    await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'state', state: 'connected' }))
     await page.locator('.rdp-tab[data-state="connected"]').waitFor()
+    if (rendering === 'native') await page.waitForFunction(() => {
+      const latest = window.__rdpCheck.bounds.at(-1)
+      return latest?.visible && latest.overlays?.length === 1 && latest.overlays[0].height < latest.rect.height
+    })
     const viewport = page.locator('.rdp-native-viewport')
     if (rendering === 'frames') {
       await viewport.click({ position: { x: 50, y: 50 } })

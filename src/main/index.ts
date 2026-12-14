@@ -26,10 +26,10 @@ import type { HardwareIdentity } from './fidoAgent'
 import { matchFido, manageFido, signFido, waitForFido } from './fido'
 import { Vault } from './vault'
 import { takeVaultPrivateKey } from './vaultInput'
-import { SecureNative, type HardwareKey } from './secureNative'
+import { SecureNative, validPair, type HardwareKey, type PivPrompt } from './secureNative'
 import { WorkspaceDatabase } from './workspaceDatabase'
 import { SecurityManager } from './security'
-import { taskLabels, YUBIKEY_ERROR_PRESENTED, type YubiKeyPromptEvent, type YubiKeyRole, type SecurityTask, type SecurityState } from '../shared/security'
+import { maxWorkspaceKeys, validKeyName, taskLabels, YUBIKEY_ERROR_PRESENTED, type YubiKeyPromptEvent, type YubiKeyRole, type SecurityTask, type SecurityState } from '../shared/security'
 import { Snippets } from './snippets'
 import { FileService, localHomeDirectory, localFileName } from './files'
 import { FinderDragController, loadFinderDragBridge, type FinderDragBridge } from './finderDrag'
@@ -64,23 +64,47 @@ let trust:HostTrust
 let vault:Vault
 let snippets:Snippets
 let security:WorkspaceDatabase
-const pairDrafts=new Map<number,HardwareKey[]>()
 const imports=new Map<number,ReturnType<WorkspaceDatabase['inspectBackup']>>()
 let workspaceRevision=0
-let flow:{owner:WindowContext; kind:SecurityTask; token:string; abort:AbortController}|undefined
-interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; elevationTarget?:string; promptId?:string; fidoAbort?:AbortController; cancelled?:boolean }
+interface SecurityFlow {
+ owner:WindowContext
+ kind:SecurityTask
+ token:string
+ abort:AbortController
+ registrations?:{key:HardwareKey;name:string}[]
+ keyChange?:Awaited<ReturnType<WorkspaceDatabase['prepareKeyChange']>>
+ passwordSwitch?:Awaited<ReturnType<WorkspaceDatabase['preparePasswordSwitch']>>
+}
+let flow:SecurityFlow|undefined
+interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; removalSerial?:number; elevationTarget?:string; promptId?:string; selectDevice?:(serial:number)=>void; fidoAbort?:AbortController; cancelled?:boolean }
 let securityOwner:SecurityRequest|undefined
+// All TermDesk windows share the same physical reader.
+let keyReadyAt = 0
+function startKeyCooldown() {
+ if (Date.now() >= keyReadyAt) keyReadyAt = Date.now() + 15_000
+}
+function keyCoolingDown(context:WindowContext,revision:number) {
+ if (Date.now() >= keyReadyAt) return false
+ if (current(context,revision)) context.window.webContents.send('security:yubikey-prompt',{stage:'cooldown',until:keyReadyAt})
+ return true
+}
 function sendKeyPrompt(request:SecurityRequest, event:YubiKeyPromptEvent) {
  if(current(request.context,request.revision))request.context.window.webContents.send('security:yubikey-prompt',event)
 }
-function beginKeyPrompt() {
+function beginKeyPrompt():PivPrompt {
  const request=securityOwner
- if(!request)throw new Error('没有正在进行的安全操作')
+ if(!request || request.cancelled)throw new Error('没有正在进行的安全操作')
+ if(keyCoolingDown(request.context,request.revision))throw new Error(YUBIKEY_ERROR_PRESENTED)
  const id=randomUUID()
  request.promptId=id
- sendKeyPrompt(request,{id,stage:'insert',role:request.role,elevationTarget:request.elevationTarget})
- return () => {
-  if(securityOwner===request&&!request.cancelled)sendKeyPrompt(request,{id,stage:'touch'})
+ sendKeyPrompt(request,{id,stage:'insert',role:request.role,removalSerial:request.removalSerial,elevationTarget:request.elevationTarget})
+ return {
+  touch:()=>{if(securityOwner===request&&!request.cancelled)sendKeyPrompt(request,{id,stage:'touch'})},
+  devices:(choices,selected,select)=>{
+   if(securityOwner!==request||request.cancelled)return
+   request.selectDevice=choices.length>1?select:undefined
+   sendKeyPrompt(request,{id,stage:'devices',choices,selected})
+  }
  }
 }
 let hostSystems:HostSystems
@@ -102,14 +126,14 @@ function check(event:Electron.IpcMainInvokeEvent|Electron.IpcMainEvent,allowLock
  return context
 }
 function windowSecurity(context:WindowContext,state=security.status()):SecurityState{
- return {...state,otherTask:flow&&flow.owner!==context?flow.kind:undefined}
+ return {...state,lockEpoch:securityRevision,otherTask:flow&&flow.owner!==context?flow.kind:undefined}
 }
 function broadcastSecurity(state=security.status()){
  for(const context of contexts.values())if(alive(context))context.window.webContents.send('security:state',windowSecurity(context,state))
 }
 function securityChanged(state:SecurityState){
  for(const context of contexts.values()){context.rdp.setSuspended(state.locked)}
- if(state.locked){platformAccess.abort();platformAccess=new AbortController();securityOwner?.fidoAbort?.abort();securityOwner=undefined;flow?.abort.abort();flow=undefined;pairDrafts.clear();imports.clear();securityRevision++;for(const controller of confirmations.keys())controller.abort();for(const context of contexts.values()){context.sessions.lock();for(const key of context.keyFiles.values())key.fill(0);context.keyFiles.clear()}}
+ if(state.locked){platformAccess.abort();platformAccess=new AbortController();securityOwner?.fidoAbort?.abort();securityOwner=undefined;flow?.abort.abort();flow=undefined;imports.clear();securityRevision++;for(const controller of confirmations.keys())controller.abort();for(const context of contexts.values()){context.sessions.lock();for(const key of context.keyFiles.values())key.fill(0);context.keyFiles.clear()}}
  broadcastSecurity(state)
  if(!state.locked)wakeUnlockWaiters()
 }
@@ -138,12 +162,16 @@ async function confirmUnlocked(context:WindowContext,revision:number,options:Ele
  }
  return{response:typeof options==='function'?0:options.cancelId??0,checkboxChecked:false}
 }
-const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:pair','security:hardware','security:cancel','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
+const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:pair','security:hardware','security:cancel','security:select-device','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
 // Accepted background reads/writes finish normally; user-granted capabilities and
 // clipboard/external-open actions must not survive a lock/unlock boundary.
 const epochBoundChannels=new Set(['vmrack:recharge','vmrack:recharge-history','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:order-history','vmrack:catalog','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
-const securityOperations=new Set(['ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:manage','security:setup','security:unlock','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
-const taskChannels=new Map<string,SecurityTask>([['database:select','import'],['database:import','import'],['database:export','export'],['security:pair','pair'],['security:hardware','pair'],['security:password','password']])
+const keyTasks = [
+ ['security:prepare-key','manage'],['security:register-key','manage'],['security:confirm-key','manage'],
+ ['security:rename-key','manage'],['security:remove-key','manage'],['security:verify-switch','password']
+] as const
+const securityOperations=new Set([...keyTasks.map(([channel])=>channel),'ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:manage','security:setup','security:unlock','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
+const taskChannels=new Map<string,SecurityTask>([...keyTasks,['database:select','import'],['database:import','import'],['database:export','export'],['security:pair','pair'],['security:hardware','pair'],['security:password','password']])
 const vaultMutations=new Set(['fido:manage','vault:save','vault:update','vault:generate','vault:unbind','vault:rename','vault:remove','vault:bind'])
 function notifyVaultChanged(owner:WindowContext){
  if(!security.status().locked)for(const context of contexts.values()){
@@ -160,11 +188,14 @@ function guardedHandle(channel:string,listener:(event:Electron.IpcMainInvokeEven
   if(kind&&(!flow||flow.kind!==kind||flow.token!==args.pop()))throw new Error('操作已结束，请重新打开弹窗')
   if(flow&&exclusive&&!kind)throw new Error('请先完成当前安全操作')
   if(exclusive && securityOwner)throw new Error('已有安全操作正在进行，请稍后重试')
-  const role:YubiKeyRole = channel==='fido:manage'?'fido':channel==='security:pair' ? (args[0]==='backup'?'backup':'primary') : channel==='database:import'?'backup-file':'paired'
-  const request:SecurityRequest|undefined=exclusive?{context,revision,role}:undefined
+  const role:YubiKeyRole = channel==='security:remove-key'?'removal':channel==='security:prepare-key'?'original':
+   channel==='security:register-key'?(flow?.keyChange?.role==='backup'?'new-backup':'new-primary'):
+   channel==='fido:manage'?'fido':channel==='security:pair' ? (args[0]==='backup'?'backup':'primary') : channel==='database:import'?'backup-file':'paired'
+  const request:SecurityRequest|undefined=exclusive?{context,revision,role,removalSerial:role==='removal'?args[0]:undefined}:undefined
   if(request)securityOwner=request
   try{
    const result=await listener(event,...args)
+   if(request?.cancelled)throw new Error('YubiKey 验证已取消')
    if(epochBoundChannels.has(channel))requireCurrent(context,revision,accessRevision)
    if(vaultMutations.has(channel))notifyVaultChanged(context)
    if(request?.promptId)sendKeyPrompt(request,{id:request.promptId,stage:'closed'})
@@ -213,6 +244,9 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
   requireCurrent(context,revision)
  }
  const identity=(entry:typeof entries[number]):HardwareIdentity=>({
+  beforePrompt:()=>{
+   if(keyCoolingDown(context,revision))throw new Error('YubiKey 正在准备，请稍后重试')
+  },
   publicKey:entry.publicKey!,touchOnly:!entry.requiresPin,sudo:true,
   waitForDevice:async signal=>{await unlocked(signal);return waitForFido(root,runtime,signal)},
   sign:async(pin,challenge,signal,touch)=>{
@@ -282,7 +316,6 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
 function cancelWindowSecurity(context:WindowContext){
  context.selectionEpoch++
  imports.delete(context.window.id)
- pairDrafts.delete(context.window.id)
  if(securityOwner?.context===context){securityOwner.fidoAbort?.abort();security.cancel();securityOwner=undefined}
  if(flow?.owner===context){flow.abort.abort();flow=undefined;broadcastSecurity()}
 }
@@ -602,7 +635,7 @@ app.whenReady().then(async () => {
   guardedHandle('security:begin',(event,kind:SecurityTask,token:unknown)=>{
     const owner=check(event,true)
     if(!Object.hasOwn(taskLabels,kind)||typeof token!=='string'||!/^[a-f0-9-]{36}$/i.test(token))throw new Error('无效操作')
-    if(security.status().configured||kind==='export'||kind==='password')security.assertUnlocked()
+    if(security.status().configured||kind==='export'||kind==='password'||kind==='manage')security.assertUnlocked()
     if(flow)throw new Error('已有窗口正在'+taskLabels[flow.kind])
     if(securityOwner)throw new Error('已有安全操作正在进行')
     flow={owner,kind,token,abort:new AbortController()};broadcastSecurity()
@@ -622,30 +655,76 @@ app.whenReady().then(async () => {
    if(security.status().configured)security.assertUnlocked()
    return context
   }
+  guardedHandle('security:select-device',(event,id,serial)=>{
+   const request=securityOwner
+   if(!request?.selectDevice || request.context!==check(event,true) || request.promptId!==id ||
+      request.cancelled || !Number.isSafeInteger(serial))throw new Error('设备选择已失效')
+   request.selectDevice(serial)
+  })
   guardedHandle('security:cancel',(event,id)=>{
    const request=securityOwner
    if(request && request.context===check(event,true) && typeof id==='string' && request.promptId===id && !request.cancelled){
     request.cancelled=true
+    startKeyCooldown()
     if(request.fidoAbort)request.fidoAbort.abort()
     else security.cancel()
    }
   })
-  guardedHandle('security:pair',async(event,role)=>{
-   const {window}=databaseContext(event)
+  guardedHandle('security:pair',async(event,role,name)=>{
+   databaseContext(event)
+   if(security.status().mode==='yubikey')throw new Error('请在 YubiKey 管理中添加或移除钥匙')
    if(role!=='primary'&&role!=='backup')throw new Error('无效的钥匙角色')
-   if(role==='primary')pairDrafts.set(window.id,[])
-   const draft=pairDrafts.get(window.id)
-   if(!draft||draft.length!==(role==='primary'?0:1))throw new Error('请依次登记主钥匙和备用钥匙')
-   const key=await security.pair()
-   if(pairDrafts.get(window.id)!==draft||draft.some(old=>old.serial===key.serial||old.public===key.public))throw new Error('请插入不同的备用钥匙')
-   draft.push(key);return key.serial
+   if(!validKeyName(name))throw new Error('请输入有效的钥匙名称')
+   const task=flow!
+   const draft=task.registrations??=[]
+   if(role==='primary'&&draft.length)throw new Error('主钥匙已登记')
+   if(role==='backup'&&!draft.length)throw new Error('请先登记主钥匙')
+   if(draft.length>=maxWorkspaceKeys)throw new Error('钥匙已达上限')
+   const existing=draft.map(entry=>entry.key)
+   const exclude=validPair(existing)?existing:undefined
+   if(existing.length&&!exclude)throw new Error('配对信息无效')
+   const key=await security.pair(exclude)
+   task.abort.signal.throwIfAborted()
+   if(draft.some(old=>old.key.serial===key.serial||old.key.public===key.public))throw new Error('请插入不同的备用钥匙')
+   draft.push({key,name:name.trim()})
+   return key.serial
   })
-  guardedHandle('security:hardware',async(event,password,minutes)=>{
-   const {window}=databaseContext(event),keys=pairDrafts.get(window.id)
-   if(!keys||keys.length!==2)throw new Error('请先完成主备钥匙配对')
-   const pair:[HardwareKey,HardwareKey]=[keys[0],keys[1]]
-   const state=security.status().configured?await security.changeMode(password,pair):await security.setupHardware(pair,minutes)
-   pairDrafts.delete(window.id);return state
+  guardedHandle('security:hardware',async(event,minutes,password)=>{
+   databaseContext(event)
+   const task=flow!,draft=task.registrations??[],keys=draft.map(entry=>entry.key)
+   if(!validPair(keys))throw new Error('请先完成 YubiKey 配对')
+   const names=draft.map(entry=>entry.name)
+   const state=security.status().configured
+    ? await (await security.prepareHardwareSwitch(password,task.abort.signal)).commit(keys,names)
+    : await security.setupHardware(keys,minutes,names)
+   task.registrations=undefined
+   return state
+  })
+  guardedHandle('security:prepare-key',async(_event,target)=>{
+   const task=flow!
+   task.keyChange=undefined
+   task.keyChange=await security.prepareKeyChange(target,task.abort.signal)
+  })
+  guardedHandle('security:register-key',()=>{
+   if(!flow?.keyChange)throw new Error('请先开始配对流程')
+   return flow.keyChange.register()
+  })
+  guardedHandle('security:confirm-key',async(_event,name)=>{
+   const task=flow!
+   if(!task.keyChange)throw new Error('请重新验证钥匙')
+   await task.keyChange.commit(name)
+   task.keyChange=undefined
+  })
+  guardedHandle('security:remove-key',(_event,serial)=>{
+   const task=flow!
+   task.keyChange=undefined
+   return security.removeKey(serial,task.abort.signal)
+  })
+  guardedHandle('security:rename-key',(_event,serial,name)=>security.renameKey(serial,name))
+  guardedHandle('security:verify-switch',async()=>{
+   const task=flow!
+   task.passwordSwitch=undefined
+   task.passwordSwitch=await security.preparePasswordSwitch(task.abort.signal)
   })
   guardedHandle('database:open-directory', async event => {
     databaseContext(event)
@@ -677,7 +756,7 @@ app.whenReady().then(async () => {
    const {window}=databaseContext(event),snapshot=imports.get(window.id)
    if(!snapshot)throw new Error('请重新选择备份')
    const merging=security.status().configured
-   await security.importBackup(snapshot,password)
+   const result=await security.importBackup(snapshot,password)
    if(merging){
     const workspace={data:readWorkspace(),revision:++workspaceRevision,imported:true}
     for(const context of contexts.values())if(alive(context)){
@@ -686,16 +765,26 @@ app.whenReady().then(async () => {
      context.window.webContents.send('vmrack:changed')
     }
     if(snapshot.documents['host-systems-v1.json'])await hostSystems.refresh()
+    if('merge' in result)return result.merge
    }
    return true
   })
   guardedHandle('security:lock',event=>{check(event,true);return security.lock()})
   guardedHandle('security:minutes',(event,minutes)=>{check(event);return security.setLockMinutes(minutes)})
-  guardedHandle('security:password',(event,currentPassword,nextPassword)=>{check(event);return security.changePassword(currentPassword,nextPassword)})
+  guardedHandle('security:password',(_event,currentPassword,nextPassword)=>{
+   if(typeof nextPassword!=='string')throw new Error('请输入有效的主密码')
+   if(security.status().mode!=='yubikey')return security.changePassword(currentPassword,nextPassword)
+   if(!flow?.passwordSwitch)throw new Error('请先验证已配对的 YubiKey')
+   return flow.passwordSwitch(nextPassword)
+  })
   ipcMain.on('security:activity',event=>{try{const context=check(event,true);if(context.window.isFocused()&&!context.window.isMinimized())security.activity()}catch{/* Invalid activity cannot extend the idle deadline. */}})
   idleTimer=setInterval(()=>security.checkIdle(),1000);idleTimer.unref()
-  powerMonitor.on('suspend',()=>security.lock())
-  powerMonitor.on('lock-screen',()=>security.lock())
+  const lockForSystem=()=>{
+   security.lock()
+   for(const context of contexts.values())context.sessions.cancelHardwareLogin()
+  }
+  powerMonitor.on('suspend',lockForSystem)
+  powerMonitor.on('lock-screen',lockForSystem)
   const snippetStore=(event:Electron.IpcMainInvokeEvent)=>{check(event);if(quitCleanupStarted)throw new Error('应用正在退出，暂不能操作命令片段');return snippets}
   guardedHandle('snippets:list',event=>snippetStore(event).list())
   guardedHandle('snippets:save',(event,value:unknown)=>snippetStore(event).save(value))
@@ -770,7 +859,11 @@ app.whenReady().then(async () => {
     return sessions.answerElevation(sid,idOf(requestId),password)
   })
   guardedHandle('ssh:cancel-elevation',(event,id,requestId)=>check(event).sessions.answerElevation(idOf(id),idOf(requestId),null))
-  guardedHandle('ssh:fido-pin',(event,id,pin)=>check(event).sessions.submitPin(idOf(id),pin))
+  guardedHandle('ssh:fido-pin',(event,id,pin)=>{
+    const {sessions}=check(event),sid=idOf(id)
+    if(pin==='' && sessions.waitingForKey(sid))startKeyCooldown()
+    sessions.submitPin(sid,pin)
+  })
   guardedHandle('ssh:connect',async(event,id,value:unknown)=>{
     const context=check(event),{sessions,keyFiles,revision}=context,accessRevision=securityRevision;const sid=idOf(id),host=sessions.host(sid)
     if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('认证信息无效')
@@ -819,7 +912,7 @@ app.whenReady().then(async () => {
    const owner=securityOwner!
    const controller=new AbortController()
    owner.fidoAbort=controller
-   const touch=beginKeyPrompt()
+   const {touch}=beginKeyPrompt()
    const root=fidoRoot()
    const snapshot=await manageFido(input,root,fidoRuntime(),controller.signal,touch)
    requireCurrent(owner.context,owner.revision,accessRevision)
@@ -907,7 +1000,13 @@ app.whenReady().then(async () => {
   guardedHandle('ssh:history',async(event,id)=>{const {sessions}=check(event);try{return await readHistory(await sessions.getSftp(idOf(id)))}catch{throw new Error('无法读取命令历史，请检查连接与权限')}})
   guardedHandle('ssh:write',(event,id,data)=>{const {sessions}=check(event);if(typeof data!=='string')throw new Error('输入无效');sessions.write(idOf(id),data)})
   guardedHandle('ssh:resize',(event,id,cols,rows)=>{const {sessions}=check(event,true);if(!Number.isInteger(cols)||!Number.isInteger(rows)||cols<2||cols>1000||rows<1||rows>500)throw new Error('终端尺寸无效');sessions.resize(idOf(id),cols,rows)})
-  guardedHandle('ssh:close',(event,id)=>{const context=check(event,true),sid=idOf(id);context.sessions.close(sid);releaseAccountOperations(new Set([sid]));context.sessionIds.delete(sid)})
+  guardedHandle('ssh:close',(event,id)=>{
+    const context=check(event,true),sid=idOf(id)
+    if(context.sessions.waitingForKey(sid))startKeyCooldown()
+    context.sessions.close(sid)
+    releaseAccountOperations(new Set([sid]))
+    context.sessionIds.delete(sid)
+  })
   ipcMain.on('ssh:ack',(event,id,bytes)=>{try{const {sessions}=check(event,true);if(Number.isInteger(bytes)&&bytes>0&&bytes<=65536)sessions.ack(idOf(id),bytes)}catch{ /* Invalid unsolicited acknowledgements have no effect. */ }})
   guardedHandle('files:default-local',event=>{const {files}=check(event);return files.defaultLocal(localHomeDirectory(()=>app.getPath('home')))})
   guardedHandle('files:choose',async event=>{const context=check(event),{window,files,revision}=context,accessRevision=securityRevision;const result=await dialog.showOpenDialog(window,{title:'选择本地工作目录',properties:['openDirectory','createDirectory']});if(result.canceled)return null;requireCurrent(context,revision,accessRevision);const folder=await files.authorize(result.filePaths[0]);requireCurrent(context,revision,accessRevision);return folder})

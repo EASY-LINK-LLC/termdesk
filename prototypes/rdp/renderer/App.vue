@@ -44,6 +44,20 @@ const model = createPrototypeModel(api, {
 state.value = model.state
 const active = computed(() => state.value.tabs.find(tab => tab.key === state.value.activeKey))
 const renderingFrames = computed(() => state.value.info?.rendering === 'frames')
+// Some Windows hosts need interaction on the remote logon screen before
+// LoginComplete. Only expose it on request, and only for that connection.
+const manualLogin = ref('')
+const loginOffer = ref('')
+watch(() => {
+  const tab = state.value.tabs.find(item => item.key === state.value.activeKey)
+  return state.value.info?.rendering === 'native' && tab?.state === 'connecting' && tab.code === 'authenticating' ? tab.key : ''
+}, (key, _old, cleanup) => {
+  loginOffer.value = ''
+  if (!key) return
+  const timer = setTimeout(() => { loginOffer.value = key }, 2000)
+  cleanup(() => clearTimeout(timer))
+})
+watch(manualLogin, scheduleBounds)
 const canCommand = computed(() => !state.value.formOpen && !state.value.locked && props.visible && Boolean(api && active.value?.id && active.value.state === 'connected'))
 const fullscreen = computed(() => canCommand.value && state.value.tabs.some(tab => tab.key === state.value.activeKey && tab.fullscreen))
 const pinned = ref(true), toolbarOpen = ref(true)
@@ -151,7 +165,12 @@ function syncBounds(): Promise<void> {
   const requests = state.value.tabs.filter(tab => tab.id).map(tab => {
     const element = viewportElements.get(tab.key), rect = element?.getBoundingClientRect()
     const visible = Boolean(props.visible && rect && rect.width > 0 && rect.height > 0 && state.value.activeKey === tab.key && ['connecting', 'connected'].includes(tab.state) && !state.value.formOpen && !state.value.locked && document.visibilityState === 'visible')
-    const overlays = visible && element && rect && state.value.info?.rendering === 'native' ? (props.covered ? [{x:0,y:0,width:Math.floor(rect.width),height:Math.floor(rect.height)}] : nativeOverlayRects(element, rect)) : undefined
+    // ActiveX needs a visible, correctly sized HWND to begin connecting.
+    // Clip its blank surface so the themed connection panel stays visible.
+    const coverDesktop = props.covered || (tab.state === 'connecting' && manualLogin.value !== tab.key)
+    const overlays = visible && element && rect && state.value.info?.rendering === 'native'
+      ? coverDesktop ? [{ x: 0, y: 0, width: Math.floor(rect.width), height: Math.floor(rect.height) }] : nativeOverlayRects(element, rect)
+      : undefined
     return { id: tab.id, overlays, rect: rect && visible ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.max(1, Math.floor(rect.width)), height: Math.max(1, Math.floor(rect.height)) } : hiddenRect, visible, focused: visible && !props.covered && viewportFocus.value === tab.key && document.hasFocus() }
   })
   const layout = JSON.stringify(requests)
@@ -340,7 +359,14 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
           <div :ref="element => bindViewport(tab.key, element)" class="rdp-native-viewport" :class="{ 'is-focused': viewportFocus === tab.key }" :data-viewport-key="tab.key" :data-rendering="state.info?.rendering" tabindex="0" aria-label="远程桌面，按 Ctrl+Alt+Shift 返回本地工具" @pointerdown="pointerEvent(tab, $event, 'down')" @pointerup="pointerEvent(tab, $event, 'up')" @pointermove="pointerEvent(tab, $event, 'move')" @wheel="wheelEvent(tab, $event)" @pointercancel="blurViewport(tab)" @contextmenu.prevent @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)" @keydown="keyEvent(tab, $event, true)" @keyup="keyEvent(tab, $event, false)" @focus="focusViewport(tab)" @blur="blurViewport(tab, $event)">
             <canvas v-if="renderingFrames" :ref="element => bindCanvas(tab.key, element)" class="rdp-frame-canvas" :data-canvas-key="tab.key" aria-label="远程桌面帧"/>
             <textarea v-if="renderingFrames" :ref="element => bindInputHost(tab.key, element)" class="rdp-input-host" aria-label="远程桌面输入" tabindex="-1" autocomplete="off" autocapitalize="off" autocorrect="off" :spellcheck="false" @focus="markViewportFocused(tab)" @blur="blurViewport(tab, $event)" @compositionstart="compositionStart(tab)" @compositionend="compositionEnd(tab, $event)" @beforeinput="beforeTextInput(tab, $event)" @input="textInput(tab, $event)"/>
-            <div v-if="tab.state !== 'connected'" class="rdp-state-panel"><Monitor class="rdp-state-icon" aria-hidden="true"/><h2>{{stateNames[tab.state]}}</h2><p v-if="tab.message">{{tab.message}}</p><code v-if="tab.code">{{tab.code}}</code><div v-if="tab.state !== 'connecting'" class="rdp-state-actions"><Button @click="openForm"><RefreshCw/>{{embedded ? '重新连接' : '新建连接'}}</Button><Button @click="closeTab(tab.key)">关闭</Button></div></div>
+            <div v-if="tab.state !== 'connected'" class="rdp-state-panel">
+              <Monitor class="rdp-state-icon" aria-hidden="true"/>
+              <h2>{{stateNames[tab.state]}}</h2>
+              <p v-if="tab.message">{{tab.message}}</p>
+              <code v-if="tab.code && tab.state !== 'connecting'">{{tab.code}}</code>
+              <Button v-if="loginOffer === tab.key && manualLogin !== tab.key" @click="manualLogin = tab.key">显示 Windows 登录界面</Button>
+              <div v-if="tab.state !== 'connecting'" class="rdp-state-actions"><Button @click="openForm"><RefreshCw/>{{embedded ? '重新连接' : '新建连接'}}</Button><Button @click="closeTab(tab.key)">关闭</Button></div>
+            </div>
           </div>
           <div class="rdp-overlays">
             <button v-if="fullscreen && !pinned && !tab.diagnosticsVisible" v-observe-overlay type="button" class="rdp-reveal" aria-label="显示全屏工具栏" @pointerenter="revealToolbar" @pointerleave="hideToolbarSoon" @focus="releaseToTools(tab)" @click="releaseToTools(tab)"></button>

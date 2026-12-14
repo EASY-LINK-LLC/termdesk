@@ -12,6 +12,7 @@ import { notify } from '../tips'
 import RootSessionNotice from './RootSessionNotice.vue'
 import Button from './ui/Button.vue'
 import Input from './ui/Input.vue'
+import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Select from './ui/Select.vue'
 
 const props = defineProps<{ host: Host; sessionId: string; visible: boolean; vaultRevision?: number; shellRevision?: number }>()
@@ -224,7 +225,7 @@ function back() {
         <h3>root 新密码</h3>
         <div v-if="rootPassword" class="group secret">
           <Input v-model="rootPassword" label="root 新密码" :type="revealed ? 'text' : 'password'" readonly autocomplete="off" spellcheck="false"/>
-          <Button variant="ghost" size="icon-sm" :aria-label="revealed ? '隐藏 root 密码' : '显示 root 密码'" :title="revealed ? '隐藏密码' : '显示密码'" @click="revealed=!revealed"><EyeOff v-if="revealed"/><Eye v-else/></Button>
+          <PasswordVisibilityButton size="icon-sm" :aria-label="revealed ? '隐藏 root 密码' : '显示 root 密码'" :title="revealed ? '隐藏密码' : '显示密码'" @click="revealed=!revealed"><EyeOff v-if="revealed"/><Eye v-else/></PasswordVisibilityButton>
           <Button variant="ghost" size="icon-sm" aria-label="复制 root 密码" title="复制密码" @click="copyPassword"><Copy/></Button>
         </div>
         <p class="hint">{{ result && (!result.pendingStep || result.pendingStep === 'finish') ? 'root 密码已更新并加密保存。可在主机管理中右键导出。' : '此次配置会更新服务器的 root 密码。新密码仅加密保存到这台主机的记录中。' }}</p>

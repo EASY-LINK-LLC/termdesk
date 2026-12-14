@@ -110,6 +110,7 @@ async function exercise(){
  page=await app.firstWindow();page.setDefaultTimeout(10000)
  await app.evaluate(({app,BrowserWindow})=>{const window=BrowserWindow.getAllWindows()[0];window.show();app.focus({steal:true});window.focus()})
  page.on('pageerror',e=>errors.push(e.message))
+ await page.getByRole('button',{name:'使用主密码创建'}).click()
  await page.getByRole('heading',{name:'设置主密码',exact:true}).waitFor()
  const passwords=page.locator('.security-form input')
  await passwords.nth(0).fill(secret);await passwords.nth(1).fill(secret)

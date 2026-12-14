@@ -45,6 +45,13 @@ watch(visible, open => {
   hideScrollbar();
   if (open && props.container) previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 }, { immediate: true });
+const header = ref<HTMLElement>();
+function openAutoFocus(event: Event) {
+  emit('open-auto-focus', event);
+  if (event.defaultPrevented || !header.value) return;
+  event.preventDefault();
+  header.value.focus({ preventScroll: true });
+}
 function closeAutoFocus(event: Event) {
   if (locked.value) { event.preventDefault(); return; }
   emit('close-auto-focus', event);
@@ -62,11 +69,11 @@ onBeforeUnmount(hideScrollbar);
         v-bind="description ? {} : { 'aria-describedby': undefined }"
         class="dialog-content"
         :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential', 'signing-dialog': appearance === 'signing', 'recharge-dialog': appearance === 'recharge' }"
-        @open-auto-focus="emit('open-auto-focus', $event)"
+        @open-auto-focus="openAutoFocus"
         @close-auto-focus="closeAutoFocus"
  @pointer-down-outside="$event.preventDefault()"
  @escape-key-down="busy && $event.preventDefault()"
-        ><header class="dialog-header">
+        ><header ref="header" class="dialog-header" tabindex="-1">
           <div>
             <slot name="before-title" />
             <span v-if="eyebrow" class="dialog-eyebrow">{{eyebrow}}</span>
@@ -91,6 +98,7 @@ onBeforeUnmount(hideScrollbar);
   ></DialogRoot>
 </template>
 <style scoped>
+.dialog-header:focus { outline: none; box-shadow: none; }
 .dialog-title.with-icon{display:flex;align-items:center;gap:12px}
 .dialog-title.with-icon svg{width:26px;height:26px;color:var(--primary)}
 .dialog-contained-overlay{position:absolute;inset:0;backdrop-filter:none;background:var(--overlay)}

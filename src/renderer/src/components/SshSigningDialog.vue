@@ -50,7 +50,7 @@ async function submit(){
       <div class="signing-field">
         <input :id="formId+'-password'" ref="field" v-model="password" class="input" :type="revealed?'text':'password'" autocomplete="off" spellcheck="false" maxlength="2048"
           :disabled="busy" required :aria-invalid="!!error" :aria-describedby="formId+'-host '+formId+'-context '+formId+'-error'" @input="error=''"/>
-        <PasswordVisibilityButton class="signing-eye" tabindex="0" :disabled="busy" :aria-label="revealed?'隐藏主密码':'显示主密码'" :aria-pressed="revealed" @click="revealed=!revealed"><EyeOff v-if="revealed"/><Eye v-else/></PasswordVisibilityButton>
+        <PasswordVisibilityButton class="signing-eye" :disabled="busy" :aria-label="revealed?'隐藏主密码':'显示主密码'" :aria-pressed="revealed" @click="revealed=!revealed"><EyeOff v-if="revealed"/><Eye v-else/></PasswordVisibilityButton>
       </div>
       <p :id="formId+'-error'" class="signing-error" aria-live="polite">{{error}}</p>
     </form>
@@ -70,6 +70,5 @@ async function submit(){
 .signing-field{position:relative}
 .signing-field .input{width:100%;height:40px;padding-right:44px}
 .signing-field .signing-eye{position:absolute;inset:4px 5px auto auto;width:32px;height:32px;min-height:0;color:var(--muted-foreground)}
-.signing-field .signing-eye:focus-visible{outline:2px solid var(--primary)}
 .signing-error{min-height:24px;margin:0;padding-top:3px;color:var(--destructive);font-size:12px;line-height:18px}
 </style>

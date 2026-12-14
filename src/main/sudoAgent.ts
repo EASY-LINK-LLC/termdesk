@@ -26,6 +26,7 @@ export function sudoChallenge(data: Buffer, namespace: string) {
 
 export class SudoAgent {
   private pending?: {signer: FidoAgent; cancel: () => void}
+  get waitingForKey(){return !!this.pending?.signer.waitingForKey}
   private paused = false
   pause() {
     if (this.pending) throw new Error('请先完成终端中正在进行的提权验证，再重试新端口登录')

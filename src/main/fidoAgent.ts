@@ -4,6 +4,7 @@ import { BaseAgent, type GetStreamCallback, type ParsedKey, type IdentityCallbac
 export class FidoPinRequired extends Error {}
 
 export interface HardwareIdentity {
+  beforePrompt?:()=>void
   select?:(pin:string|undefined,signal:AbortSignal)=>Promise<HardwareIdentity>
   publicKey:string
   sudo?: boolean
@@ -20,6 +21,14 @@ export class FidoAgent extends BaseAgent {
   private readonly operation=new AbortController()
   private resolvePin?: (pin:string)=>void
   private started=false
+  private waiting=false
+  get waitingForKey(){return this.waiting && !this.operation.signal.aborted}
+  private beginPrompt(){
+    this.operation.signal.throwIfAborted()
+    this.identity.beforePrompt?.()
+    this.waiting=true
+    this.promptInsert()
+  }
 
   private signedWithoutUV=false
   private pinRetry=false
@@ -46,7 +55,7 @@ export class FidoAgent extends BaseAgent {
     if(!select){callback(null,[this.blob]);return}
     const signal=this.operation.signal
     const match=async()=>{
-      this.promptInsert()
+      this.beginPrompt()
       let selected:HardwareIdentity
       try{selected=await select(undefined,signal)}
       catch(error){
@@ -62,7 +71,7 @@ export class FidoAgent extends BaseAgent {
       this.blob=Buffer.from(selected.publicKey.split(' ')[1],'base64')
       return [this.blob]
     }
-    void match().then(keys=>{if(!signal.aborted)callback(null,keys)},error=>{if(!signal.aborted)callback(error)})
+    void match().finally(()=>{this.waiting=false}).then(keys=>{if(!signal.aborted)callback(null,keys)},error=>{if(!signal.aborted)callback(error)})
   }
   private requestPin(){
     const signal=this.operation.signal
@@ -91,7 +100,7 @@ export class FidoAgent extends BaseAgent {
     const signal=this.operation.signal
     const challenge=createHash('sha256').update(data).digest('base64')
     const sign=async()=>{
-      this.promptInsert()
+      this.beginPrompt()
       if(this.matchedPin){
         const pin=this.matchedPin.toString()
         this.clearPin()
@@ -112,6 +121,6 @@ export class FidoAgent extends BaseAgent {
       this.promptInsert()
       return this.identity.sign(pin,challenge,signal,this.promptTouch)
     }
-    void sign().then(signature=>{if(!signal.aborted)done(null,signature)},error=>{if(!signal.aborted)done(error)})
+    void sign().finally(()=>{this.waiting=false}).then(signature=>{if(!signal.aborted)done(null,signature)},error=>{if(!signal.aborted)done(error)})
   }
 }

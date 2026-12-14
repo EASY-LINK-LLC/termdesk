@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 90">
+<defs>
+<linearGradient id="metal" x2="0" y2="1"><stop stop-color="#8a909c"/><stop offset=".13" stop-color="#e9eaec"/><stop offset=".6" stop-color="#b6bbc3"/><stop offset=".84" stop-color="#dddfe1"/><stop offset="1" stop-color="#777a80"/></linearGradient>
+<linearGradient id="black" x1="0" y1="0" x2=".4" y2="1"><stop stop-color="#494953"/><stop offset=".54" stop-color="#24252f"/><stop offset="1" stop-color="#13151d"/></linearGradient>
+<linearGradient id="gold" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#ffdf94"/><stop offset=".28" stop-color="#e4ae5e"/><stop offset=".61" stop-color="#ffde95"/><stop offset="1" stop-color="#bd7b24"/></linearGradient>
+<filter id="drop" width="160%" height="200%" x="-30%" y="-50%"><feDropShadow dx="0" dy="4" stdDeviation="2.6" flood-opacity=".24" flood-color="#1e1e4c"/></filter>
+</defs>
+<circle cx="45" cy="45" r="44" fill="#f0f0ff"/>
+<g fill="none" stroke="#cdcffa" stroke-width=".65"><circle cx="45" cy="45" r="40"/><circle cx="45" cy="45" r="32" stroke-dasharray="1 2"/><circle cx="45" cy="45" r="23"/><path d="M45 1v5m0 78v5M1 45h5m78 0h5"/></g>
+<g fill="#9292e0"><circle cx="16" cy="31" r="1.2"/><circle cx="70" cy="65" r="1.4"/><circle cx="33" cy="83" r="1"/></g>
+<g filter="url(#drop)"><g transform="rotate(-36 45 45)">
+<rect x="65" y="37.4" width="19" height="15.2" rx="2" fill="url(#metal)" stroke="#848691" stroke-width=".6"/>
+<rect x="56" y="34.3" width="13" height="22" rx="2" fill="#171822"/>
+<path d="M21 32h40q4 0 4 4v19q0 4-4 4H21a13.5 13.5 0 1 1 0-27" fill="#11141a"/>
+<path d="M21 31h40q3 0 3 3v20q0 3-3 3H21a13 13 0 0 1 0-26" fill="url(#black)" stroke="#58595c" stroke-width=".6"/>
+<circle cx="18" cy="44.5" r="3.8" fill="#101014"/><circle cx="18" cy="45.4" r="2.9" fill="#cfd0e4"/>
+<circle cx="51" cy="44" r="8.3" fill="#141418"/><circle cx="51" cy="44" r="7.35" fill="url(#gold)"/><circle cx="51" cy="44" r="5.4" stroke="#a46c26" stroke-width=".55" fill="none"/><path d="M48 41.7l3 3 3-3m-3 3V48" stroke="#945b17" stroke-width="1.1" fill="none"/></g></g>
+</svg>

@@ -1,11 +1,16 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createEmptyWorkspace, parseWorkspace } from '../shared/model'
 import { groupRows, type HostGroup } from '../shared/hostGroups'
 import { parseSnippets } from '../shared/snippets'
 import { readVmrackRecord, vmrackDocument } from './vmrack'
-import { parseRootPasswords, rootPasswordDocument } from './hostRootPasswords'
-import { fidoDocument, parseFidoCredentials } from './fidoCredentials'
+import { credentialEndpoint } from './hostEndpoint'
+import { isSshHost, type Host } from '../shared/model'
+import { isFidoReference } from '../shared/vault'
+import { gatewayIdentity } from './rdpGateway'
+import type { MergeSummary } from '../shared/security'
+import { parseRootPasswords, rootPasswordDocument, sameServer } from './hostRootPasswords'
+import { fidoDocument, parseFidoCredentials, type StoredResidentCredential } from './fidoCredentials'
 import { rdpKeysDocument, parseRdpKeyProfiles } from '../shared/rdpKeys'
 import { parseHostSystems } from './hostSystems'
 import type { FileName } from './workspaceDatabase'
@@ -58,19 +63,110 @@ function workspace(local:string|undefined, incoming:string){
   return parseWorkspace({...current,groups,hosts,firewallTemplates})
 }
 
-export function mergeBackupDocument(name:FileName, local:string|undefined, incoming:string):string {
-  if(local===incoming)return incoming
+type Entry={id:string;name:string;username?:string;kind:string;revision?:number;password?:string;privateKey?:string;passphrase?:string;publicKey?:string}
+type Binding={hostId:string;endpoint:string;credential:string;alternates?:string[]}
+
+// The incoming and effective key sets must agree. Never send either set to the UI.
+export class MergeKeys {
+  sourceHardware=new Map<string,StoredResidentCredential>()
+  hardware=new Map<string,StoredResidentCredential>()
+  sourceKeys=new Map<string,Entry>()
+  keys=new Map<string,Entry>()
+
+  hardwareProblem(id:string, incoming=true){
+    const key=this.hardware.get(id)
+    const source=incoming?this.sourceHardware.get(id):key
+    if(!source || !key)return '缺少钥匙记录'
+    if(!source.application.startsWith('ssh:') || source.application!==key.application || source.username!==key.username)
+      return '用途或凭据账号不一致'
+    if(!source.publicKey?.startsWith('sk-') || source.publicKey!==key.publicKey)return '公钥缺失或不一致'
+    if((source.deviceSerial && key.deviceSerial && source.deviceSerial!==key.deviceSerial) ||
+        (source.handle && source.handle!==key.handle))return '设备或凭据引用不一致'
+    return ''
+  }
+
+  gatewayProblem(id:string){
+    if(isFidoReference(id))return this.hardwareProblem(id)
+    const fingerprint=(entry?:Entry)=>{
+      if(entry?.kind!=='key'||!entry.privateKey||!entry.publicKey)return
+      const encoded=entry.publicKey.trim().split(/\s+/)[1]
+      if(!encoded)return
+      const bytes=Buffer.from(encoded,'base64')
+      if(!bytes.length || bytes.toString('base64')!==encoded)return
+      return createHash('sha256').update(bytes).digest('hex')
+    }
+    const source=fingerprint(this.sourceKeys.get(id))
+    return source && source===fingerprint(this.keys.get(id)) ? '' : '密钥缺失或公钥指纹不一致'
+  }
+}
+
+function conflict(stats:MergeSummary,host:string,type:string,reason:string,action='跳过，请重新关联'){
+  stats.conflicts++
+  stats.details.push({host,type,reason,action})
+}
+
+// Check endpoints before resolving collisions. Keep existing, intentional historical logins.
+function mergeReferences<T extends {hostId:string}>(local:T[], backup:T[], valid:(row:T)=>boolean,
+  resolve:(row:T,incoming:boolean)=>T|undefined, stats:MergeSummary){
+  const kept:T[]=[]
+  const used=new Set<string>()
+  for(const [rows,incoming] of [[local,false],[backup,true]] as const){
+    for(const row of rows){
+      const result=valid(row)&&!used.has(row.hostId)?resolve(row,incoming):undefined
+      if(!result){if(incoming)stats.skipped++;else stats.removed++;continue}
+      used.add(row.hostId)
+      kept.push(result)
+      if(incoming)stats.added++
+    }
+  }
+  return kept
+}
+
+export function mergeBackupDocument(name:FileName, local:string|undefined, incoming:string,
+  hosts:Map<string,Host>, stats:MergeSummary, keys:MergeKeys):string {
+  if(local===incoming && name!==rootPasswordDocument && name!=='credentials-v1.json' && name!==fidoDocument && name!==rdpKeysDocument)return incoming
   const current=local===undefined?undefined:JSON.parse(local)
   const backup=JSON.parse(incoming)
   switch(name){
     case 'workspace-v1.json':
       return JSON.stringify(workspace(local,incoming))
     case 'credentials-v1.json': {
-      type Entry={id:string;name:string}
       const entries:Entry[]=current?.entries??[]
       const names=new Set(entries.map(e=>e.name))
       const merged=appendMissing<Entry>(entries,backup.entries,e=>e.id)
-      const bindings=appendMissing<{hostId:string}>(current?.bindings??[],backup.bindings,b=>b.hostId)
+      keys.keys=new Map(merged.map(e=>[e.id,e]))
+      keys.sourceKeys=new Map((backup.entries as Entry[]).map(e=>[e.id,e]))
+      const originals=new Map(entries.map(e=>[e.id,e]))
+      const changed=new Set<string>()
+      for(const source of backup.entries as Entry[]){
+        const local=originals.get(source.id)
+        if(local && (local.username!==source.username || local.kind!==source.kind ||
+            (local.revision??0)!==(source.revision??0) || local.password!==source.password ||
+            local.privateKey!==source.privateKey || local.passphrase!==source.passphrase))changed.add(source.id)
+      }
+      const bindings=mergeReferences<Binding>(current?.bindings??[],backup.bindings,b=>{
+        const host=hosts.get(b.hostId)
+        return !!host && host.protocol!=='serial' && credentialEndpoint(host)===b.endpoint
+      },(b,incoming)=>{
+        const host=hosts.get(b.hostId)!
+        if(!isFidoReference(b.credential)){
+          if(!incoming || !changed.has(b.credential))return b
+          const type=host.protocol==='rdp'?'RDP 登录':host.auth==='key'?'SSH 密钥':'SSH 密码'
+          conflict(stats,host.name,type,'凭据账号、类型、版本或认证内容有变化')
+          return
+        }
+        const problem=!isSshHost(host)||host.auth!=='key'?'主机认证方式不匹配':keys.hardwareProblem(b.credential,incoming)
+        if(problem){
+          conflict(stats,host.name,'FIDO2 主钥匙',problem,incoming?'跳过，请确认登录钥匙':'移除失效关联，请重新确认')
+          return
+        }
+        const alternates=b.alternates?.filter(id=>!keys.hardwareProblem(id,incoming))
+        if(alternates && alternates.length!==b.alternates!.length){
+          conflict(stats,host.name,'FIDO2 备用钥匙','备用引用缺失或不匹配','仅保留有效钥匙')
+          return {...b,alternates:alternates.length?alternates:undefined}
+        }
+        return b
+      },stats)
       return JSON.stringify({version:1,entries:merged.map((e,i)=>i<entries.length?e:{...e,name:availableName(e.name,names,120)}),bindings})
     }
     case 'snippets-v1.json': {
@@ -79,14 +175,36 @@ export function mergeBackupDocument(name:FileName, local:string|undefined, incom
       const incomingEntries=parseSnippets(backup.entries).filter(e=>!commands.has(e.command))
       return JSON.stringify({version:1,entries:appendMissing(entries,incomingEntries,e=>e.id)})
     }
-    case fidoDocument:
-      return JSON.stringify({version:1,entries:appendMissing(local?parseFidoCredentials(local):[],parseFidoCredentials(incoming),e=>e.id)})
+    case fidoDocument: {
+      const source=parseFidoCredentials(incoming)
+      const entries=appendMissing(local?parseFidoCredentials(local):[],source,e=>e.id)
+      keys.sourceHardware=new Map(source.map(e=>['fido:'+e.id,e]))
+      keys.hardware=new Map(entries.map(e=>['fido:'+e.id,e]))
+      return JSON.stringify({version:1,entries})
+    }
     case rootPasswordDocument:
-      return JSON.stringify(appendMissing(parseRootPasswords(local),parseRootPasswords(incoming),e=>e.hostId))
+      return JSON.stringify(mergeReferences(parseRootPasswords(local),parseRootPasswords(incoming),row=>{
+        const host=hosts.get(row.hostId)
+        return !!host && sameServer(row,host)
+      },row=>row,stats))
     case 'known-hosts-v1.json':
       return JSON.stringify({...backup,...current})
-    case rdpKeysDocument:
-      return JSON.stringify({...parseRdpKeyProfiles(incoming),...current})
+    case rdpKeysDocument: {
+      const profiles=local?parseRdpKeyProfiles(local):{}
+      const names=new Map([...hosts.values()].filter(h=>h.protocol==='rdp').map(h=>[gatewayIdentity(h.address,h.port,h.username,h.domain),h.name]))
+      for(const [endpoint,profile] of Object.entries(parseRdpKeyProfiles(incoming))){
+        if(profiles[endpoint]){stats.skipped++;continue}
+        const ids=profile.ids.filter(id=>!keys.gatewayProblem(id))
+        if(ids.length!==profile.ids.length){
+          conflict(stats,names.get(endpoint)??'未关联的远程桌面','RDP 网关','密钥缺失或身份不一致',
+            ids.length?'只导入匹配的密钥':'跳过，请重新配置')
+        }
+        if(!ids.length){stats.skipped++;continue}
+        profiles[endpoint]={...profile,ids,lastLoginKey:profile.lastLoginKey && ids.includes(profile.lastLoginKey)?profile.lastLoginKey:undefined}
+        stats.added++
+      }
+      return JSON.stringify(profiles)
+    }
     case 'known-rdp-certificates-v1.json': {
       const entries=appendMissing(current?certificates(current):[],certificates(backup),e=>JSON.stringify([e.host,e.port]))
       const store={version:1,entries}

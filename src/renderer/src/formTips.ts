@@ -24,6 +24,6 @@ export function notifyFormInvalid(event: Event) {
   event.preventDefault()
   const first = field.form && Array.from(field.form.elements).find(item => isFormField(item) && item.willValidate && !item.validity.valid)
   if (first && first !== field) return
-  notify(validationMessage(field), 'error')
+  notify(validationMessage(field), 'warning')
   field.focus({ preventScroll: true })
 }

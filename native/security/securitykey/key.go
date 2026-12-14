@@ -15,7 +15,10 @@ type Device interface {
 	Identify() (Identity, error)
 	WithKey(func(ecdh.KeyExchanger) error) error
 }
-type Reader struct{}
+type reader struct {
+	name string
+	id   Identity
+}
 type cardKey struct {
 	public *ecdh.PublicKey
 	handle *piv.ECDSAPrivateKey
@@ -25,18 +28,32 @@ func (k cardKey) PublicKey() *ecdh.PublicKey                { return k.public }
 func (k cardKey) Curve() ecdh.Curve                         { return k.public.Curve() }
 func (k cardKey) ECDH(peer *ecdh.PublicKey) ([]byte, error) { return k.handle.ECDH(peer) }
 
-func visit(use func(*piv.YubiKey, Identity, *ecdsa.PublicKey) error) error {
-	readers, err := piv.Cards()
+// Devices acquires and releases each PC/SC transaction independently. No
+// private key operation is performed while building the selection list.
+func Devices() ([]Device, error) {
+	names, err := piv.Cards()
 	if err != nil {
-		return errors.New("无法访问系统智能卡服务，请重新插入 YubiKey 后重试")
+		return nil, errors.New("无法访问系统智能卡服务，请重新插入 YubiKey 后重试")
 	}
-	if len(readers) == 0 {
-		return errors.New("未检测到智能卡读卡器，请插入 YubiKey")
+	var devices []Device
+	var lastErr error
+	for _, name := range names {
+		err := visit(name, func(_ *piv.YubiKey, id Identity, _ *ecdsa.PublicKey) error {
+			devices = append(devices, reader{name: name, id: id})
+			return nil
+		})
+		if err != nil {
+			lastErr = err
+		}
 	}
-	if len(readers) > 1 {
-		return errors.New("请只连接本次使用的一把 YubiKey，再重试")
+	if len(devices) == 0 && lastErr != nil {
+		return nil, lastErr
 	}
-	card, err := piv.Open(readers[0])
+	return devices, nil
+}
+
+func visit(name string, use func(*piv.YubiKey, Identity, *ecdsa.PublicKey) error) error {
+	card, err := piv.Open(name)
 	if err != nil {
 		return errors.New("无法连接到 YubiKey，请确认钥匙已插好后重试")
 	}
@@ -47,7 +64,7 @@ func visit(use func(*piv.YubiKey, Identity, *ecdsa.PublicKey) error) error {
 	}
 	deviceCert, err := card.AttestationCertificate()
 	if err != nil {
-		return err
+		return errors.New("无法读取 YubiKey 设备证明")
 	}
 	att, err := verifyAttestation(deviceCert, cert)
 	if err != nil || att.Serial == 0 || att.Version.Major != 5 || att.Slot != slot84 || att.TouchPolicy != piv.TouchPolicyAlways || att.PINPolicy != piv.PINPolicyNever {
@@ -63,12 +80,15 @@ func visit(use func(*piv.YubiKey, Identity, *ecdsa.PublicKey) error) error {
 	}
 	return use(card, Identity{att.Serial, key}, pub)
 }
-func (Reader) Identify() (id Identity, err error) {
-	err = visit(func(_ *piv.YubiKey, i Identity, _ *ecdsa.PublicKey) error { id = i; return nil })
-	return
-}
-func (Reader) WithKey(use func(ecdh.KeyExchanger) error) error {
-	return visit(func(card *piv.YubiKey, id Identity, pub *ecdsa.PublicKey) error {
+func (r reader) Identify() (Identity, error) { return r.id, nil }
+
+func (r reader) WithKey(use func(ecdh.KeyExchanger) error) error {
+	return visit(r.name, func(card *piv.YubiKey, id Identity, pub *ecdsa.PublicKey) error {
+		// Re-attest on the same handle used for ECDH. A reader name can be
+		// reused by another device after an unplug or a change of port.
+		if id.Serial != r.id.Serial || !id.Public.Equal(r.id.Public) {
+			return errors.New("所选 YubiKey 已更改，请重新选择")
+		}
 		key, err := card.PrivateKey(slot84, pub, piv.KeyAuth{})
 		if err != nil {
 			return err

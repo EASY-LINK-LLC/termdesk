@@ -1,31 +1,29 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { clearTips, notify, tips } from '../src/renderer/src/tips'
+import { clearTips, notify, pauseTip, resumeTip, tips } from '../src/renderer/src/tips'
 
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { clearTips(); vi.useRealTimers() })
 
-it('dismisses success after 2 seconds, info after 3.5 and errors after 7', () => {
-  notify('已保存')
-  notify('正在刷新', 'info')
-  notify('保存失败', 'error')
-  const tones = () => tips.value.map(tip => tip.tone)
-  vi.advanceTimersByTime(1999)
-  expect(tones()).toEqual(['success', 'info', 'error'])
-  vi.advanceTimersByTime(1)
-  expect(tones()).toEqual(['info', 'error'])
-  vi.advanceTimersByTime(1499)
-  expect(tones()).toEqual(['info', 'error'])
-  vi.advanceTimersByTime(1)
-  expect(tones()).toEqual(['error'])
-  vi.advanceTimersByTime(3499)
-  expect(tones()).toEqual(['error'])
-  vi.advanceTimersByTime(1)
-  expect(tones()).toEqual([])
-})
+it.each([['success', 2000], ['info', 3000], ['warning', 4000], ['error', 6000]])(
+  'uses the shared %s duration', (tone, duration) => {
+    notify('操作结果', tone)
+    vi.advanceTimersByTime(duration - 1)
+    expect(tips.value).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(tips.value).toHaveLength(0)
+  },
+)
 
-it('honors an explicit duration', () => {
-  notify('已完成', 'success', 4000)
-  vi.advanceTimersByTime(3999)
+it('pauses just the hovered tip and resumes its remaining time', () => {
+  notify('已复制')
+  notify('读取失败', 'error')
+  vi.advanceTimersByTime(1500)
+  const id = tips.value[0].id
+  pauseTip(id)
+  vi.advanceTimersByTime(6000)
+  expect(tips.value.map(tip => tip.message)).toEqual(['已复制'])
+  resumeTip(id)
+  vi.advanceTimersByTime(499)
   expect(tips.value).toHaveLength(1)
   vi.advanceTimersByTime(1)
   expect(tips.value).toHaveLength(0)

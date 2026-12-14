@@ -26,12 +26,13 @@ function password(value: string) {
 function applyState(value: SecurityState) {
   if (!value || typeof value.configured !== 'boolean' || typeof value.locked !== 'boolean' || !(LOCK_MINUTES as readonly number[]).includes(value.lockMinutes) || value.error !== undefined && typeof value.error !== 'string') throw new Error('安全状态无效，请重试。')
   revision++
-  Object.assign(securityState, { configured: value.configured, locked: value.locked || !value.configured || Boolean(value.error), lockMinutes: value.lockMinutes, mode:value.mode, otherTask:value.otherTask, error: value.error })
+  if(value.lockEpoch!==undefined)securityState.lockEpoch=value.lockEpoch
+  Object.assign(securityState, { configured: value.configured, locked: value.locked || !value.configured || Boolean(value.error), lockMinutes: value.lockMinutes, mode:value.mode, primaryVacant:value.primaryVacant, pairedKeys:value.pairedKeys, otherTask:value.otherTask, error: value.error })
   securityReady.value = true
 }
 function failClosed(error: unknown) {
   revision++
-  securityState.locked = true
+  securityState.pairedKeys = undefined; securityState.locked = true
   securityState.error = errorMessage(error)
   securityReady.value = false
 }
@@ -68,7 +69,7 @@ export async function unlockSecurity(value: string) {
   await mutate(api => api.unlock(value))
 }
 export async function lockSecurity() {
-  if (!securityPreview) { securityState.locked = true; revision++ }
+  if (!securityPreview) { securityState.pairedKeys = undefined; securityState.locked = true; revision++ }
   await mutate(api => api.lock())
 }
 export async function setSecurityMinutes(value: number) {
@@ -109,7 +110,7 @@ function stopAll() {
   document.removeEventListener('keydown', trustedActivity, true)
   document.removeEventListener('wheel', trustedActivity, true)
   clients = 0
-  if (!securityPreview) { securityReady.value = false; securityState.locked = true }
+  if (!securityPreview) { securityReady.value = false; securityState.pairedKeys = undefined; securityState.locked = true }
 }
 export function startSecurity(): () => void {
   clients++

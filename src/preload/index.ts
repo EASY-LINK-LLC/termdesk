@@ -66,13 +66,21 @@ const api: DesktopApi = {
   },
   hostSystems:{list:()=>ipcRenderer.invoke('host-systems:list'),onChange:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/hostSystems').HostSystemSnapshot)=>callback(value);ipcRenderer.on('host-systems:changed',listener);return()=>ipcRenderer.removeListener('host-systems:changed',listener)}},
   security:{beginTask:(kind,token)=>ipcRenderer.invoke('security:begin',kind,token),endTask:token=>ipcRenderer.invoke('security:end',token),focusTask:()=>ipcRenderer.invoke('security:focus'),
-    pair:(role,token)=>ipcRenderer.invoke('security:pair',role,token),useHardware:(current,minutes,token)=>ipcRenderer.invoke('security:hardware',current,minutes,token),
+    prepareKeyChange:(target,token)=>ipcRenderer.invoke('security:prepare-key',target,token),
+    registerNewKey:token=>ipcRenderer.invoke('security:register-key',token),
+    confirmKeyChange:(name,token)=>ipcRenderer.invoke('security:confirm-key',name,token),
+    removeKey:(serial,token)=>ipcRenderer.invoke('security:remove-key',serial,token),
+    renameKey:(serial,name,token)=>ipcRenderer.invoke('security:rename-key',serial,name,token),
+    verifyPasswordSwitch:token=>ipcRenderer.invoke('security:verify-switch',token),
+    pair:(role,name,token)=>ipcRenderer.invoke('security:pair',role,name,token),
+    useHardware:(minutes,current,token)=>ipcRenderer.invoke('security:hardware',minutes,current,token),
     openDatabaseDirectory:()=>ipcRenderer.invoke('database:open-directory'),
     onYubiKeyPrompt:callback=>{
       const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/security').YubiKeyPromptEvent)=>callback(value)
       ipcRenderer.on('security:yubikey-prompt',listener)
       return ()=>ipcRenderer.removeListener('security:yubikey-prompt',listener)
     },
+    selectDevice:(id,serial)=>ipcRenderer.invoke('security:select-device',id,serial),
     cancelOperation:id=>ipcRenderer.invoke('security:cancel',id),exportDatabase:token=>ipcRenderer.invoke('database:export',token),
     selectBackup:token=>ipcRenderer.invoke('database:select',token),importBackup:(password,token)=>ipcRenderer.invoke('database:import',password,token),status:()=>ipcRenderer.invoke('security:status'),setup:(password,minutes)=>ipcRenderer.invoke('security:setup',password,minutes),unlock:password=>ipcRenderer.invoke('security:unlock',password),lock:()=>ipcRenderer.invoke('security:lock'),setLockMinutes:minutes=>ipcRenderer.invoke('security:minutes',minutes),changePassword:(currentPassword,nextPassword,token)=>ipcRenderer.invoke('security:password',currentPassword,nextPassword,token),activity:()=>ipcRenderer.send('security:activity'),onChange:callback=>{const listener=(_event:Electron.IpcRendererEvent,state:import('../shared/security').SecurityState)=>callback(state);ipcRenderer.on('security:state',listener);return()=>ipcRenderer.removeListener('security:state',listener)}},
   window:{platform:process.platform,setTitleBarColors:colors=>ipcRenderer.invoke('window:titlebar-colors',colors),bootstrap:()=>ipcRenderer.invoke('window:bootstrap'),create:()=>ipcRenderer.invoke('window:create'),duplicate:host=>ipcRenderer.invoke('window:duplicate',host),onGeometry:callback=>{let active=true;const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/window').WindowGeometry)=>{if(active)callback(value)};ipcRenderer.on('window:geometry',listener);void ipcRenderer.invoke('window:geometry').then(value=>{if(active)callback(value)}).catch(()=>{});return()=>{active=false;ipcRenderer.removeListener('window:geometry',listener)}}},

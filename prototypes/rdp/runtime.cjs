@@ -61,6 +61,7 @@ const messages = {
   'backend-unavailable': '尚未构建当前平台的原生 RDP 后端。',
   'certificate-required': '服务器证书需要验证，连接未继续。',
   'certificate-confirmation': '请在系统证书窗口中确认服务器身份。',
+  'authenticating': '正在登录 Windows…',
   'certificate-trust-unavailable': '无法读取或保存 RDP 证书信任记录，连接已停止。',
   'authentication-failed': '认证失败，请检查账号、域及密码。',
   'connect-timeout': '连接超时。',
@@ -102,6 +103,11 @@ function nativeOverlays(session) {
   const scale = screen.getDisplayMatching(window.getBounds()).scaleFactor
   const originX = Math.round(session.rect.x * scale), originY = Math.round(session.rect.y * scale)
   return { overlays: session.overlays.map(box => {
+    // Match nativeRect's rounded size exactly. Rounding the far edge relative
+    // to the origin can leave a white one-pixel strip at fractional DPI.
+    if (box.x === 0 && box.y === 0 && box.width === session.rect.width && box.height === session.rect.height) {
+      return { x: 0, y: 0, width: Math.round(box.width * scale), height: Math.round(box.height * scale) }
+    }
     const left = session.rect.x + box.x, top = session.rect.y + box.y
     const x = Math.max(0, Math.floor(left * scale) - originX), y = Math.max(0, Math.floor(top * scale) - originY)
     const right = Math.min(Math.round(session.rect.width * scale), Math.ceil((left + box.width) * scale) - originX)
