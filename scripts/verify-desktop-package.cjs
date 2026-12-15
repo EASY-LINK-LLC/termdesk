@@ -11,7 +11,8 @@ module.exports = async function verifyDesktopPackage(context) {
     : join(context.appOutDir, 'TermDesk.app', 'Contents', 'Resources')
   // The dev server can rewrite out/main while electron-builder copies files.
   // Inspect the packed program, not the mutable build directory.
-  const main = extractFile(join(resources, 'app.asar'), 'out/main/index.js')
+  // ASAR splits internal directories using the build host's path separator.
+  const main = extractFile(join(resources, 'app.asar'), join('out', 'main', 'index.js'))
   if (main.includes('openapi-la.global.test.com') || main.includes('vmrackDev = true')) {
     throw new Error('安装包包含 VMRack 测试环境，请停止开发进程并重新执行生产构建。')
   }

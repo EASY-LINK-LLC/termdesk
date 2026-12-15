@@ -4,6 +4,8 @@ import {mkdtemp,mkdir,readFile,readdir,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 const check=createRequire(import.meta.url)('../scripts/check-rdp-package.cjs')
+const verify=createRequire(import.meta.url)('../scripts/verify-desktop-package.cjs')
+const {createPackage,uncache}=createRequire(import.meta.url)('@electron/asar')
 const roots:string[]=[]
 it('keeps Windows and cross-build helper sources in sync without a dangling PowerShell comma',async()=>{
  const root=join(process.cwd(),'prototypes/rdp/native/windows')
@@ -20,6 +22,19 @@ it('keeps Windows and cross-build helper sources in sync without a dangling Powe
 })
 async function root(){const path=await mkdtemp(join(tmpdir(),'termdesk-rdp-package-'));roots.push(path);return path}
 afterEach(async()=>{await Promise.all(roots.splice(0).map(path=>rm(path,{recursive:true,force:true})))})
+it('reads the packaged Windows main entry and rejects development builds before bundling FIDO',async()=>{
+ const appOutDir=await root()
+ const source=join(appOutDir,'source'),resources=join(appOutDir,'resources')
+ const archive=join(resources,'app.asar')
+ await Promise.all([mkdir(join(source,'out','main'),{recursive:true}),mkdir(resources)])
+ await writeFile(join(source,'out','main','index.js'),'const vmrackDev = true')
+ await createPackage(source,archive)
+ try {
+  await expect(verify({appOutDir,electronPlatformName:'win32'})).rejects.toThrow('VMRack 测试环境')
+ } finally {
+  uncache(archive)
+ }
+})
 async function mac(version:number,cpu=0x0100000c){
  const project=await root(),out=join(project,'prototypes/rdp/native/macos/out');await mkdir(join(out,'lib'),{recursive:true})
  const binary=Buffer.alloc(64);binary.writeUInt32LE(0xfeedfacf,0);binary.writeUInt32LE(cpu,4);binary.writeUInt32LE(1,16);binary.writeUInt32LE(0x32,32);binary.writeUInt32LE(24,36);binary.writeUInt32LE(version,44)
