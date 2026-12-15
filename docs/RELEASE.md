@@ -4,14 +4,11 @@
 
 首次准备依赖时在项目目录执行 `npm ci`，已有依赖的重新打包不需要机械重复安装。`npm run package:mac` 在 macOS 上生成 Apple Silicon 分享 ZIP，校验成功后自动删除项目内本次打包的 TermDesk.app；`npm run package:win` 构建 Windows x64 NSIS 安装程序，可从 macOS 交叉打包；按用户要求不再生成 Windows 便携 zip；`npm run package:all` 在 Mac 上先完成一轮生产构建，再依次打包两平台。产物按 `release/${os}/` 分平台保存：macOS 为 `release/mac/`，Windows 为 `release/win/`；不发布、不自动覆盖系统中的已安装 App。
 
-`release/` 根目录只保留 `mac/`、`win/` 两个目录，仅保留最新版本，不积累旧包、便携包、中间文件、旧校验和或旧说明。当前两平台版本为 0.2.1。
+0.2.13 将 Windows YubiKey 服务、RDP 剪贴板和工作区改动合并发布。Windows 禁用向 RDP 画面及工具栏拖入文件，保留文本和文件复制粘贴。发布说明见 [v0.2.13](releases/v0.2.13.md)。
 
-- `release/mac/TermDesk-0.2.1-mac-arm64.zip`
-- `release/win/TermDesk-0.2.1-windows-x64.zip`，解压后运行 `TermDesk-0.2.1-windows-x64-setup.exe`。
+推送与 package.json 版本一致的 v 标签会触发 `.github/workflows/desktop-build.yml`。两个任务均完成后发布 GitHub Release，上传 `TermDesk-0.2.13-mac-arm64.zip` 和 `TermDesk-0.2.13-windows-x64.zip`。Windows ZIP 内含 NSIS 安装程序。单独推送 main 只构建，不发布。
 
-两平台各自提供目录内的 `使用说明.txt` 和 `SHA256SUMS.txt`。
-
-`config/electron-builder.json` 固定应用 ID `com.laya.termdesk`，应用名 `TermDesk`；首次使用需要下载对应 Electron 运行时及 NSIS 工具。安装程序的新安装默认选中“所有用户”，仍可切换“仅当前用户”及选择目录；已有安装按原安装范围升级。卸载默认保留用户数据和主密码；新卸载选项可显式清理个人信息。安装范围不等于运行账号，主密码库继续属于实际运行的 Windows 用户。当前包未使用开发者证书签名或 Apple 公证。平台图标保存在 `build/`，修改图标可在 Mac 执行 `npm run icons`，无需新增依赖；Windows 打包直接使用生成好的 ICO。
+`config/electron-builder.json` 固定应用 ID `com.laya.termdesk`，应用名 `TermDesk`；首次使用需要下载对应 Electron 运行时及 NSIS 工具。包含 YubiKey 服务的安装包使用所有用户模式，程序目录固定为 `%ProgramFiles%\TermDesk`。安装、升级和卸载由 Windows 确认管理员权限，安装完成后从普通用户桌面启动主程序。卸载默认保留用户数据和主密码；新卸载选项可显式清理个人信息。安装范围不等于运行账号，主密码库继续属于实际运行的 Windows 用户。当前包未使用开发者证书签名或 Apple 公证。平台图标保存在 `build/`，修改图标可在 Mac 执行 `npm run icons`，无需新增依赖；Windows 打包直接使用生成好的 ICO。
 
 包只包含生产 `out/`、清单及运行依赖，排除源码、测试、截图和真实用户数据。SSH 使用 ssh2 的 JavaScript/Node crypto 实现，排除本机构建的可选 cpu-features 和 sshcrypto 加速模块，避免 Mac 二进制混入 Windows 包；不改变支持的 SSH 认证流程。ssh2 的过滤仅针对 `crypto/build/`，必须保留 `crypto/poly1305.js` 等纯 JS/WASM 运行脚本。Finder 原生拖拽模块只通过 mac.extraResources 放入 App 的 `Contents/Resources/native/`，必须与 App 架构相同。`npm run build` 会先按本机架构检查/编译该模块，因此不要仅修改 builder 的目标架构进行跨架构 Mac 发布。
 
@@ -19,7 +16,11 @@
 
 构建机需要 Python 3（Windows 使用 `python`，macOS 使用 `python3`）。Windows x64 打包时，`scripts/pack-windows-fido.py` 按 `native/fido2/windows-x64.lock` 下载嵌入版 Python 和依赖，校验 SHA256 后缓存到 `native/fido2/out/downloads/`。缓存完整时可以离线组装。Windows 构建机还会使用包内解释器加载凭据脚本和 PC/SC 模块，检查原生依赖。
 
-安装版从 `resources/fido2/runtime/Scripts/python.exe` 运行凭据脚本，无需用户安装 Python。真机验收时用普通用户启动 TermDesk，插入一把 YubiKey，验证读取凭据和 SSH 签名。
+构建 Windows 包还需要 `native/fido2/service/go.mod` 指定的 Go 工具链。打包钩子先检查 app.asar，发现开发环境的 VMRack 测试地址或缺失 YubiKey 服务客户端时停止构建。通过后编译 x64 的 `termdesk-yubikey.exe`，同时将随包 Python 运行时、依赖和脚本的完整文件清单摘要写入服务。安装及服务启动时均校验。修改脚本后需要重新构建，不能只替换单个文件。服务的进程通信、输入校验、中断和运行时完整性测试可在该模块执行 `go test -race ./...`。
+
+NSIS 注册自动启动的 `TermDeskYubiKey` 服务，运行账户为 LocalSystem。卸载及升级移除旧文件之前停止并注销服务。服务只接受本地控制台当前已解锁用户的请求，检查客户端和父进程所在路径，客户端核对服务控制管理器中的进程 ID。服务只运行随包的固定凭据脚本，不接收外部命令、环境变量或脚本路径。Windows 开发环境和 macOS 沿用直接运行凭据脚本的流程。
+
+Windows 实机验收需检查首次安装、覆盖升级、重启和卸载。用普通用户启动应用，通过 `Get-Service TermDeskYubiKey` 查看服务，验证读取钥匙、两次独立的 SSH 登录及 SFTP 登录不再弹 UAC。等待触摸时分别测试锁屏、休眠、关闭窗口和取消。确认旧请求不会重放，已建立的连接可继续使用。
 
 ## 工作区安全组件
 

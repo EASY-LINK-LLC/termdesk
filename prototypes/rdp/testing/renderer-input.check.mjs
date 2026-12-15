@@ -167,9 +167,18 @@ try {
       await page.locator('.rdp-titlebar').waitFor()
     }
     const transfer = await page.evaluateHandle(() => { const data = new DataTransfer(); data.items.add(new File(['fixture-only'], 'fixture-drop.txt', { type: 'text/plain' })); return data })
-    await viewport.dispatchEvent('drop', { dataTransfer: transfer })
-    await page.waitForFunction(() => window.__rdpCheck.dropCalls.length === 1)
-    assert.deepEqual(await page.evaluate(() => window.__rdpCheck.dropCalls[0]), { id: 'fixture-session', files: [{ name: 'fixture-drop.txt', size: 12 }] })
+    if (platform === 'win32') {
+      for (const target of [viewport, page.locator('.rdp-session-toolbar')]) {
+        await target.dispatchEvent('dragover', { dataTransfer: transfer })
+        assert.equal(await transfer.evaluate(data => data.dropEffect), 'none')
+        await target.dispatchEvent('drop', { dataTransfer: transfer })
+      }
+      assert.equal(await page.evaluate(() => window.__rdpCheck.dropCalls.length), 0)
+    } else {
+      await viewport.dispatchEvent('drop', { dataTransfer: transfer })
+      await page.waitForFunction(() => window.__rdpCheck.dropCalls.length === 1)
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.dropCalls[0]), { id: 'fixture-session', files: [{ name: 'fixture-drop.txt', size: 12 }] })
+    }
     await page.evaluate(() => window.__rdpCheck.emit({ id: 'fixture-session', type: 'clipboard-files', generation: 1, files: [{ index: 0, name: 'remote-fixture.txt', size: 42, directory: false, localPath: 'C:\\fixture-only\\private' }] }))
     const drag = page.locator('.rdp-file-drag')
     await drag.waitFor()

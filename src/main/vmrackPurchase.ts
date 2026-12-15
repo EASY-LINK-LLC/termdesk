@@ -1,10 +1,11 @@
 import {readMetalConfiguration} from '../shared/vmrackMetalHardware'
+import {isIPv4} from 'node:net'
 import {randomUUID} from 'node:crypto'
-import type {VmrackKeys} from '../shared/vmrack'
-import {isServerPurchase,validServerPassword,activeFields,type PurchaseKind,type PurchaseQuote,type PurchaseOrder,type Catalog,type CatalogOption,type VpsLine,compatibleMemory} from '../shared/vmrackPurchase'
+import type {VmrackKeys,RenewalQuote} from '../shared/vmrack'
+import {isServerPurchase,validServerPassword,activeFields,type PurchaseKind,type PurchaseQuote,type PurchaseOrder,type PurchaseOrderPage,type Catalog,type CatalogOption,type VpsLine,compatibleMemory} from '../shared/vmrackPurchase'
 import {VmrackResponseError,VmrackBusinessError,purchaseRequest,resourceRequest,collectPages,storefrontCatalog,storefrontTrafficSteps} from './vmrack'
 
-const routes:Record<PurchaseKind,string>={vps:'server',metal:'bare-metal',disk:'disk',ip:'ip',snapshot:'snapshot',backup:'backup',traffic:'server-traffic-package'}
+const routes:Record<PurchaseKind,string>={vps:'server',metal:'bare-metal',disk:'disk',ip:'ip',ipChange:'ip',snapshot:'snapshot',backup:'backup',traffic:'server-traffic-package'}
 const obj=(v:unknown):Record<string,unknown>=>v!==null&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:{}
 const scalar=(v:unknown)=>typeof v==='string'?v:typeof v==='number'&&Number.isSafeInteger(v)?String(v):''
 const idPattern=/^[1-9]\d{0,19}$/
@@ -24,6 +25,11 @@ export function preparePurchase(rawKind:unknown,input:unknown){
   for(const f of fields){
     const v=raw[f.key]
     if(f.optional&&(v===''||v===undefined))continue
+    if(kind==='ipChange'&&f.key==='address'){
+      if(typeof v!=='string'||!isIPv4(v))throw new Error('当前公网 IPv4 地址无效')
+      values.address=v
+      continue
+    }
     if(f.key==='image_id'||f.key==='bandwidth_type_id'){
       if(!validCatalogToken(v))throw new Error('请检查'+f.label)
       values[f.key]=v;buy[f.key]=v
@@ -52,12 +58,36 @@ export function preparePurchase(rawKind:unknown,input:unknown){
   }
   if(['vps','disk','metal'].includes(kind))buy.auto_renew=false
   if(kind==='ip')quote.type=1
+  if(kind==='ipChange'){
+    quote.resource_type=buy.resource_type=Number(values.resource_type??'1')
+    quote.type=6
+  }
   return {kind,values,buy,quote}
 }
 type Draft=ReturnType<typeof preparePurchase>
+// Resolve the displayed IPv4 against this account's current bindings. The IP
+// resource ID is never supplied by the renderer or inferred from the server ID.
+async function boundIPv4(keys:VmrackKeys,serverId:string,address:string,resourceType:string,signal:AbortSignal,send:typeof fetch){
+  const ips=await collectPages(offset=>resourceRequest(keys,'/v1/cloud/ips?limit=100&offset='+offset+'&order=asc&server_id='+serverId+'&sort=created_at',signal,send),item=>{
+    const row=obj(item)
+    return {id:scalar(row.id),server:scalar(row.server_id),type:scalar(row.resource_type),address:scalar(row.address),status:scalar(row.status)}
+  })
+  const matches=ips.filter(ip=>ip.server===serverId&&ip.type===resourceType&&ip.address===address)
+  if(matches.length!==1||!idPattern.test(matches[0].id)||matches[0].status!=='2')
+    throw new Error('当前公网 IP 已变化或不在使用中，请刷新服务器详情')
+  return matches[0].id
+}
 async function pricing(keys:VmrackKeys,draft:Draft,signal:AbortSignal,send:typeof fetch){
+  if(draft.kind==='ipChange'){
+    const id=await boundIPv4(keys,draft.values.server_id,draft.values.address,draft.values.resource_type??'1',signal,send)
+    if(draft.quote.ip_id!==undefined&&draft.quote.ip_id!==id)throw new Error('公网 IP 绑定已变化，未下单。请刷新服务器详情')
+    draft.quote.ip_id=id
+  }
   const data=await purchaseRequest(keys,'/v1/cloud/quotes/'+routes[draft.kind],signal,send,draft.quote)
-  const row=obj(data.quote)
+  return priceDetails(data.quote)
+}
+function priceDetails(raw:unknown){
+  const row=obj(raw)
   function cents(key:string){
     const v=scalar(row[key])
     if(!/^\d{1,20}$/.test(v))throw new Error('VMRack 未返回有效报价，请重新询价')
@@ -65,11 +95,39 @@ async function pricing(keys:VmrackKeys,draft:Draft,signal:AbortSignal,send:typeo
   }
   return {total:cents('total'),subtotal:row.subtotal==null?'':cents('subtotal'),discount:row.discount==null?'':cents('discount')}
 }
+async function renewalTerms(keys:VmrackKeys,resource:RenewalQuote['resource'],resourceId:unknown,signal:AbortSignal,send:typeof fetch){
+  if(typeof resourceId!=='string'||!idPattern.test(resourceId))throw new Error('续费资源 ID 无效')
+  const disk=resource==='disk'
+  const route={disk:'disk',metal:'bare-metal',server:'server'}[resource]
+  const data=await purchaseRequest(keys,'/v1/cloud/quotes/'+route+'-renewal',signal,send,{id:resourceId})
+  if(!Array.isArray(data.list)||!data.list.length)throw new Error(disk?'暂无独立续费报价，套餐内数据盘请随云服务器续费':'当前服务器暂无可用的续费报价')
+  const seen=new Set<string>()
+  return data.list.map(item=>{
+    const row=obj(item),months=scalar(row.tenancy_months)
+    if(!['1','3','6','12','24'].includes(months)||(disk&&months==='24')||seen.has(months))throw new Error('平台返回的续费期限无效')
+    seen.add(months)
+    return {months,resource,resourceId,...priceDetails(row.quote)}
+  }).sort((a,b)=>Number(a.months)-Number(b.months))
+}
 function parseOrder(raw:unknown):PurchaseOrder{
   const row=obj(raw),id=orderId(scalar(row.order_id))
   const ids=[scalar(row.resource_id),...(Array.isArray(row.resource_ids)?row.resource_ids.map(scalar):[])]
-  return {id,amount:scalar(row.amount),status:scalar(row.status),payment:scalar(row.payment_status),delivery:scalar(row.resource_status),
+  return {id,amount:scalar(row.amount),status:scalar(row.status),paymentMethod:scalar(row.payment_method),payment:scalar(row.payment_status),delivery:scalar(row.resource_status),
     reason:typeof row.payment_failed_reason==='string'?row.payment_failed_reason.slice(0,512):'',resourceIds:[...new Set(ids.filter(x=>idPattern.test(x)))]}
+}
+export async function listOrders(keys:VmrackKeys,offset:unknown,limit:unknown,signal:AbortSignal,send:typeof fetch=fetch):Promise<PurchaseOrderPage>{
+  if(typeof offset!=='number'||!Number.isSafeInteger(offset)||offset<0||
+     typeof limit!=='number'||!Number.isInteger(limit)||limit<1||limit>500)throw new Error('订单分页参数无效')
+  const data=await purchaseRequest(keys,'/v1/cloud/purchases?limit='+limit+'&offset='+offset,signal,send)
+  const raw=data.total
+  const total=raw==null||raw===''?undefined:Number(scalar(raw))
+  if(total!==undefined&&(!/^\d+$/.test(scalar(raw))||!Number.isSafeInteger(total)))throw new Error('平台返回的订单总数无效')
+  const rows=data.list??(total!==undefined&&offset>=total?[]:null)
+  if(!Array.isArray(rows)||rows.length>limit||total!==undefined&&rows.length>Math.max(0,total-offset))
+    throw new Error('平台返回的订单列表格式无效')
+  const list=rows.map(parseOrder)
+  if(new Set(list.map(row=>row.id)).size!==list.length)throw new Error('平台返回了重复订单，请刷新列表')
+  return {list,total}
 }
 export async function lookupOrder(keys:VmrackKeys,input:unknown,signal:AbortSignal,send:typeof fetch=fetch){
   const id=orderId(input),data=await purchaseRequest(keys,'/v1/cloud/purchases/'+id,signal,send)
@@ -79,7 +137,7 @@ export async function lookupOrder(keys:VmrackKeys,input:unknown,signal:AbortSign
 }
 // The renderer can submit only a single-use reference to an immutable, account-scoped quote.
 export class PurchaseSession{
-  private pending?:{scope:string;draft:Draft;result:PurchaseQuote;time:number}
+  private pending?:{scope:string;time:number;offers:({draft:Draft;result:PurchaseQuote}|{draft:null;result:RenewalQuote})[]}
   private sequence=0
   async quote(keys:VmrackKeys,scope:string,kind:unknown,values:unknown,signal:AbortSignal,send:typeof fetch=fetch){
     const n=++this.sequence
@@ -87,29 +145,51 @@ export class PurchaseSession{
     const draft=preparePurchase(kind,values)
     const result={kind:draft.kind,values:draft.values,ticket:randomUUID(),...await pricing(keys,draft,signal,send)}
     if(n!==this.sequence)throw new Error('购买配置已变化，请重新询价')
-    this.pending={scope,draft,result,time:Date.now()}
-    return result
+    this.pending={scope,offers:[{draft,result}],time:Date.now()}
+    return {...result,values:{...result.values}}
   }
-  async submit(keys:VmrackKeys,scope:string,ticket:unknown,confirm:(quote:PurchaseQuote)=>Promise<boolean>,check:()=>void,signal:()=>AbortSignal,send:typeof fetch=fetch,password?:unknown){
-    const p=this.pending
-    if(!p||p.scope!==scope||p.result.ticket!==ticket||Date.now()-p.time>300000)throw new Error('报价已失效，请重新询价')
+  async renewals(keys:VmrackKeys,scope:string,id:unknown,signal:AbortSignal,send:typeof fetch=fetch,resource:RenewalQuote['resource']='server'){
+    const n=++this.sequence
     this.pending=undefined
-    if(password!==undefined&&(!isServerPurchase(p.draft.kind)||p.draft.buy.key_pair_id||!validServerPassword(password)))throw new Error('服务器登录凭证无效，请重新检查密码和 SSH 密钥')
+    const terms=await renewalTerms(keys,resource,id,signal,send)
+    if(n!==this.sequence)throw new Error('续费配置已变化，请重新询价')
+    const quotes:RenewalQuote[]=terms.map(term=>({...term,kind:'renewal',ticket:randomUUID()}))
+    // All periods belong to the same offer. Selecting one consumes every ticket.
+    this.pending={scope,time:Date.now(),offers:quotes.map(result=>({draft:null,result}))}
+    return quotes.map(q=>({...q}))
+  }
+  async submit(keys:VmrackKeys,scope:string,ticket:unknown,confirm:(quote:PurchaseQuote|RenewalQuote)=>Promise<boolean>,check:()=>void,signal:()=>AbortSignal,send:typeof fetch=fetch,password?:unknown){
+    const pending=this.pending,p=pending?.offers.find(o=>o.result.ticket===ticket)
+    if(!pending||!p||pending.scope!==scope||Date.now()-pending.time>300000)throw new Error('报价已失效，请重新询价')
+    this.pending=undefined
+    if(password!==undefined&&(!p.draft||!isServerPurchase(p.draft.kind)||p.draft.buy.key_pair_id||!validServerPassword(password)))throw new Error('服务器登录凭证无效，请重新检查密码和 SSH 密钥')
     if(!await confirm(p.result))return null
     check()
-    if(p.draft.kind==='vps'){
+    if(p.draft?.kind==='vps'){
       const {product_id,bandwidth_type_id}=p.draft.values
-      const product=(await storefrontCatalog('vpsProducts',signal(),send)).find(row=>scalar(row.id)===product_id)
+      const product=(await storefrontCatalog(keys,'vpsProducts',signal(),send)).find(row=>scalar(row.id)===product_id)
       if(soldProduct(product))throw new Error('当前机房规格已售罄，未下单。')
       if(Array.isArray(product?.bandwidth_configs)&&product.bandwidth_configs.map(obj).some(row=>scalar(row.bandwidth_type_id)===bandwidth_type_id&&soldRoute(row)))throw new Error('当前公网线路已售罄，未下单。')
       check()
     }
-    const current=await pricing(keys,p.draft,signal(),send)
-    if(current.total!==p.result.total||current.discount!==p.result.discount||current.subtotal!==p.result.subtotal)throw new Error('平台报价已变化，未下单。请重新询价并确认新价格。')
+    let current:ReturnType<typeof priceDetails>|undefined,path:string,body:Record<string,unknown>
+    if(p.draft){
+      current=await pricing(keys,p.draft,signal(),send)
+      path=p.draft.kind==='ipChange'?'/v1/cloud/ips/'+p.draft.quote.ip_id+'/change':'/v1/cloud/purchases/'+routes[p.draft.kind]
+      body=password===undefined?p.draft.buy:{...p.draft.buy,password}
+    }else{
+      const {resource,resourceId,months}=p.result
+      current=(await renewalTerms(keys,resource,resourceId,signal(),send)).find(t=>t.months===months)
+      path='/v1/cloud/renewals'
+      body={resource_type:{server:1,metal:2,disk:3}[resource],resource_id:resourceId,tenancy_months:months}
+    }
+    if(!current||current.total!==p.result.total||current.discount!==p.result.discount||current.subtotal!==p.result.subtotal)throw new Error('平台报价已变化，未下单。请重新询价并确认新价格。')
     check()
     try{
-      const data=await purchaseRequest(keys,'/v1/cloud/purchases/'+routes[p.draft.kind],signal(),send,password===undefined?p.draft.buy:{...p.draft.buy,password})
-      return parseOrder(data.order)
+      const data=await purchaseRequest(keys,path,signal(),send,body)
+      const order=parseOrder(data.order)
+      if(!p.draft&&order.resourceIds.length&&!order.resourceIds.includes(p.result.resourceId))throw new Error('续费订单的资源 ID 不匹配')
+      return order
     }catch(e){
       if(e instanceof VmrackBusinessError)throw e
       throw new Error('未取得可核实的购买订单，请先核对 VMRack 订单或资源，避免重复扣款。'+(e instanceof VmrackResponseError||password===undefined&&e instanceof Error?e.message:'请求未完成'))
@@ -134,6 +214,11 @@ export async function purchaseCatalog(keys:VmrackKeys,raw:unknown,signal:AbortSi
     const n=(x:unknown)=>Number.isSafeInteger(Number(x))&&Number(x)>=0?Number(x):0
     const choices=(x:unknown)=>Array.isArray(x)?[...new Set(x.map(scalar).filter(s=>/^[1-9]\d*$/.test(s)))]:[]
     const option:CatalogOption={value:id,label:(scalar(row.name)||scalar(row.remark)||scalar(obj(row.disk).name)||id).slice(0,180)}
+    if(raw==='disks'){
+      if(row.status!=null)option.disabled=!['2','4'].includes(scalar(row.status))
+      const type=Number(row.disk_type)===1?'系统盘':Number(row.disk_type)===2?'数据盘':''
+      if(type)option.label+=' · '+type+(row.size_gb?' '+scalar(row.size_gb)+' GB':'')
+    }
     if(raw==='lines'||raw==='vpsProducts'||raw==='metalProducts')option.description=scalar(row.description).slice(0,220)
     if(raw==='vpsProducts'||raw==='metalProducts'){
       option.disabled=row.purchasable===false
@@ -164,7 +249,7 @@ export async function purchaseCatalog(keys:VmrackKeys,raw:unknown,signal:AbortSi
   const options=rows.filter(r=>raw==='vpsProducts'||raw==='metalProducts'||r.available).map(r=>r.option)
   if(raw==='vpsProducts'){
     if(options.length){
-      const products=new Map((await storefrontCatalog('vpsProducts',signal,send)).map(p=>[scalar(p.id),p]))
+      const products=new Map((await storefrontCatalog(keys,'vpsProducts',signal,send)).map(p=>[scalar(p.id),p]))
       const tiers=new Map<string,ReturnType<typeof storefrontTrafficSteps>>()
       const tasks:Promise<void>[]=[]
       for(const p of options){
@@ -185,7 +270,7 @@ export async function purchaseCatalog(keys:VmrackKeys,raw:unknown,signal:AbortSi
             unit:scalar(row.traffic_unit),steps:[],disabled:row.purchasable===false,storefrontTraffic:true,...(soldRoutes.has(id)?{soldOut:true}:{})}
           if(region&&line.maxTraffic&&['1','2'].includes(line.unit)){
             const key=JSON.stringify([region,id])
-            if(!tiers.has(key))tiers.set(key,storefrontTrafficSteps(region,id,signal,send))
+            if(!tiers.has(key))tiers.set(key,storefrontTrafficSteps(keys,region,id,signal,send))
             tasks.push(tiers.get(key)!.then(steps=>{line.steps=steps}))
           }
           return line
@@ -195,7 +280,7 @@ export async function purchaseCatalog(keys:VmrackKeys,raw:unknown,signal:AbortSi
     }
   }else if(raw==='metalProducts'&&options.length){
     // Match the deployment page's included IP count to the signed product by ID.
-    const storefront=await storefrontCatalog('metalProducts',signal,send)
+    const storefront=await storefrontCatalog(keys,'metalProducts',signal,send)
     const byId=new Map(storefront.map(row=>[scalar(row.id),row]))
     for(const option of options){
       const detail=byId.get(option.value),spec=option.metal
@@ -204,7 +289,7 @@ export async function purchaseCatalog(keys:VmrackKeys,raw:unknown,signal:AbortSi
       spec.maxIps??=ipCount(detail.max_ipv4_num)
     }
   }else if(raw==='lines'&&options.length){
-    const names=new Map((await storefrontCatalog('lines',signal,send)).map(l=>[scalar(l.id),l]))
+    const names=new Map((await storefrontCatalog(keys,'lines',signal,send)).map(l=>[scalar(l.id),l]))
     const translations=new Map([['Premium Hybrid','三网精品（混合回程）'],['Premium','三网精品'],['Platinum','三网优化'],['Global BGP','美国原生']])
     for(const line of options){
       const localized=names.get(line.value)

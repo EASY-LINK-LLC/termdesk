@@ -1,5 +1,5 @@
 export interface TerminalAddress { start:number; end:number; kind:'ipv4'|'ipv6'|'mac' }
-const ipv4 = (value:string) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(value) && value.split('.').every(part => Number(part) <= 255 && (part.length === 1 || part[0] !== '0'))
+export const isIPv4Address = (value:string) => /^(?:\d{1,3}\.){3}\d{1,3}$/.test(value) && value.split('.').every(part => Number(part) <= 255 && (part.length === 1 || part[0] !== '0'))
 
 export function isIPv6Address(value:string):boolean {
  if(value.length > 128)return false
@@ -8,7 +8,7 @@ export function isIPv6Address(value:string):boolean {
  if(!value.includes(':') || /[^0-9a-f:.]/i.test(value))return false
  if(value.includes('.')){
   const tail=value.slice(value.lastIndexOf(':')+1)
-  if(!ipv4(tail))return false
+  if(!isIPv4Address(tail))return false
   value=value.slice(0,value.length-tail.length)+'ffff:ffff'
  }
  const compressed=value.includes('::')
@@ -32,7 +32,7 @@ export function findTerminalAddresses(text:string):TerminalAddress[] {
  const ipv6=result.slice()
  for(const match of text.matchAll(/(?:\d{1,3}\.){3}\d{1,3}/g)){
   const start=match.index!,end=start+match[0].length
-  if(boundary(start,end)&&ipv4(match[0])&&!overlaps(ipv6,start,end))result.push({start,end,kind:'ipv4'})
+  if(boundary(start,end)&&isIPv4Address(match[0])&&!overlaps(ipv6,start,end))result.push({start,end,kind:'ipv4'})
  }
  const ips=result.slice().sort((a,b)=>a.start-b.start)
  for(const match of text.matchAll(/(?:[0-9a-f]{2}:){5}[0-9a-f]{2}/gi)){

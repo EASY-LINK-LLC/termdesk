@@ -61,7 +61,7 @@ export class RdpPortSettings {
         const path = join(dir, filename)
         await writeFile(path, script, {mode:0o600})
         current()
-        await runtime.invoke('drop-files', {id, paths:[path]})
+        await runtime.invoke('send-local-files', {id, paths:[path]})
         current()
         this.end(id)
         this.directories.set(id, dir)

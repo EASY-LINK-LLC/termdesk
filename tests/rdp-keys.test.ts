@@ -74,7 +74,7 @@ describe('RDP key session controls',()=>{
   const {runtime,access,tunnel,invoke}=fixture()
   const {id}=await access.connect(runtime,host,{},undefined,()=>{})
   await access.setup(runtime,id,3390,[key],'send',false,()=>{})
-  const drop=vi.mocked(runtime.invoke).mock.calls.find(([op])=>op==='drop-files')
+  const drop=vi.mocked(runtime.invoke).mock.calls.find(([op])=>op==='send-local-files')
   expect(drop?.[1]).toMatchObject({id})
   const path=(drop?.[1] as {paths:string[]}).paths[0]
   try {

@@ -19,9 +19,8 @@ $arguments = @(
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Web.Extensions.dll',
     (Join-Path $PSScriptRoot 'RdpHost.cs'),
     (Join-Path $PSScriptRoot 'DisplaySize.cs'),
-    (Join-Path $PSScriptRoot 'TextPaste.cs'),
+    (Join-Path $PSScriptRoot 'ClipboardSync.cs'),
     (Join-Path $PSScriptRoot 'ClipboardFiles.cs'),
-    (Join-Path $PSScriptRoot 'NativeFileDropTarget.cs')
 )
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw ('Windows helper compilation failed with exit code ' + $LASTEXITCODE) }

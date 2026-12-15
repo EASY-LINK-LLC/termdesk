@@ -65,7 +65,7 @@ export class RdpKeySessions {
         const path=join(directory,'Setup-TermDeskGateway.ps1')
         await writeFile(path,'\uFEFF'+script,{mode:0o600})
         guard();this.connected(runtime,id)
-        await runtime.invoke('drop-files',{id,paths:[path]})
+        await runtime.invoke('send-local-files',{id,paths:[path]})
         guard();this.connected(runtime,id)
       }catch(error){await rm(directory,{recursive:true,force:true});throw error}
       if(record.installerDir)void rm(record.installerDir,{recursive:true,force:true}).catch(()=>{})

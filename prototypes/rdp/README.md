@@ -40,7 +40,7 @@ npm run rdp:prototype:build
 - Windows 原生控件在所属标签的子 HWND 内直接绘图；布局随标签区域、侧栏、工具栏和显示器缩放更新。真实焦点与 DPI 仍需 Windows 验收。
 - Mac 通过 headless FreeRDP 解码，二进制传递局部 RGBA 更新到标签内 Canvas。保留完整画面基底、最多一帧在途，消费后 ACK；隐藏/暂停停止帧推送，恢复完整帧。软件 GDI / Canvas 是本轮原型路径，不能称为最终 GPU 路径。
 - 远程获焦后按键和应用快捷键优先远端，`Esc` 也发给远端；`Ctrl+Alt+Shift` 返回本机工具，点击桌面重新捕获。Mac Command 按 Ctrl 发送，中文通过输入法提交和 Unicode 键盘事件发送；Windows 使用系统控件的快捷键转发及原生 IME。系统保留键、真实 Windows 组合键及原生 IME 仍有真机验收边界。
-- 文本和文件通过 CLIPRDR 双向互通；粘贴等待同步确认，远端文件复制按本次意图准备临时快照，避免晚到结果覆盖本机新复制的内容。使用复制粘贴快捷键，或将文件直接拖到远程画面。工具栏保留可拖出的文件条。文件拖入是粘贴到当前远端窗口；远端任意图标直接跨窗口拖出未实现，先复制后使用文件条/本机粘贴。完整操作和限制见 [输入与文件互通](../../docs/RDP_INTERACTION.md)。
+- 文本和文件通过 CLIPRDR 双向互通；粘贴等待同步确认，远端文件复制按本次意图准备临时快照，避免晚到结果覆盖本机新复制的内容。Windows 使用 Ctrl+C / Ctrl+V 复制文件，禁用画面和工具栏拖入。macOS 仍可将文件拖到远程画面。工具栏保留可拖出的文件条。文件拖入是粘贴到当前远端窗口；远端任意图标直接跨窗口拖出未实现，先复制后使用文件条/本机粘贴。完整操作和限制见 [输入与文件互通](../../docs/RDP_INTERACTION.md)。
 - 诊断只展示实际取得的数据；未知 RTT、硬解、UDP 等保持未知，不用配置参数填充成实测值。
 
 当前不接入正式主机保存、已保存凭据、音频、磁盘/设备重定向、RemoteApp 或 RD Gateway；剪贴板仅实现文本与文件。原型暂停只是遮挡与停止输入/画面的功能检查，不是正式主密码功能。
@@ -94,7 +94,7 @@ python3 prototypes/rdp/testing/rdp-loopback-weaknet.py
 | 标签 / 输入 / 画面 | `renderer/App.vue`、`model.ts`、`input.ts`、`inputQueue.ts`、`frames.ts` |
 | Windows 后端 | `native/windows/RdpHost.cs`、`build.ps1` |
 | Mac 后端 | `native/macos/helper.mm`、`build.sh`、`bundle.py` |
-| 输入与互通 | `renderer/input.ts`、`clipboard.cjs`、`file-drag.cjs`、`native/macos/clipboard_bridge.hpp`、`clipboard_files.hpp`、`pasteboard.mm`；Windows `ClipboardFiles.cs`、`NativeFileDropTarget.cs` |
+| 输入与互通 | `renderer/input.ts`、`clipboard.cjs`、`file-drag.cjs`、`native/macos/clipboard_bridge.hpp`、`clipboard_files.hpp`、`pasteboard.mm`；Windows `ClipboardFiles.cs` |
 | 模拟链路 | `testing/weaknet.mjs`、`testing/README.md` |
 
 选型与正式接入的兼容边界仍见项目 [RDP 方案](../../docs/RDP_PROPOSAL.md)。

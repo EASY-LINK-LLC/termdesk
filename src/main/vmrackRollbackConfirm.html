@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>回滚快照</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#fff,#282a3b);--ink:light-dark(#17182b,#f5f6fc);--muted:light-dark(#666b81,#aaafc4);
+  --panel:light-dark(#f7f8fc,#202234);--line:light-dark(#e0e4ed,#3b3e53);
+  --blue:light-dark(#086ac9,#5fb4ff);--blue-bg:light-dark(#e9f4ff,#203b5b);
+  --amber:light-dark(#895208,#ffca7b);--warn-bg:light-dark(#fff7e8,#393236);
+}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);
+  font:13px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  -webkit-font-smoothing:antialiased;user-select:none}
+header,footer,.stamp,.notice,.identity,button,.symbol{display:flex;align-items:center}
+header{padding:20px 24px 16px;gap:12px;flex:none;-webkit-app-region:drag}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.symbol{width:42px;height:42px;justify-content:center;border-radius:12px;color:var(--blue);background:var(--blue-bg);flex:none}
+.symbol svg{width:23px;height:23px}
+.title{min-width:0}h1{font-size:18px;line-height:24px;letter-spacing:.2px;margin:0 0 3px;font-weight:620}
+.identity{font-size:12px;gap:9px;color:var(--muted);white-space:nowrap}
+#account{overflow:hidden;text-overflow:ellipsis}#region{border-left:1px solid var(--line);padding-left:9px}
+main{min-height:0;overflow:auto;flex:1;padding:0 24px 16px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;user-select:text}
+.stamp{padding:14px 16px;gap:8px;border-bottom:1px solid var(--line);font-weight:550}
+.stamp svg{color:var(--blue)}
+#time{margin-left:auto;font-size:18px;font-weight:620;font-variant-numeric:tabular-nums;letter-spacing:.15px}
+dl{display:grid;grid-template-columns:92px minmax(0,1fr);gap:9px 12px;padding:14px 16px;margin:0;align-items:baseline}
+dt{color:var(--muted);font-size:12px}
+dd{margin:0;text-align:right;overflow-wrap:anywhere;unicode-bidi:isolate;font-weight:550}
+.id{font:13px/1.45 ui-monospace,'SFMono-Regular',Consolas,monospace;font-variant-numeric:tabular-nums;letter-spacing:.15px}
+.notice{margin-top:14px;align-items:flex-start;gap:10px;font-size:12px;line-height:19px;border:1px solid color-mix(in srgb,var(--amber) 22%,transparent);
+  color:var(--amber);background:var(--warn-bg);padding:11px 14px;border-radius:10px}
+.notice strong{display:block;font-size:13px;margin-bottom:2px}
+footer{flex:none;justify-content:flex-end;padding:15px 24px 18px;border-top:1px solid var(--line);gap:10px}
+button{font:inherit;font-weight:550;cursor:pointer;justify-content:center;height:36px;min-width:80px;padding:0 16px;
+  border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;-webkit-app-region:no-drag}
+button:hover{background:var(--panel)}button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#close{margin-left:auto;min-width:30px;height:30px;padding:0;color:var(--muted);border:none;align-self:flex-start}
+#approve{background:#ce3547;color:white;border-color:transparent}#approve:hover{background:#b92a3b}
+@media(max-height:464px){
+  header{padding-block:16px 14px}
+  dl{row-gap:8px;padding-block:12px}
+  .stamp{padding-block:12px}
+  .notice{margin-top:12px}
+}
+</style>
+</head>
+<body>
+<header>
+  <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2.5 7M3 4v7h7M12 7v5l3 2"/></svg></span>
+  <div class="title">
+    <h1>回滚快照</h1>
+    <div class="identity"><span id="account"></span><span id="region"></span></div>
+  </div>
+  <button id="close" aria-label="关闭弹窗"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+</header>
+<main>
+  <section aria-label="回滚信息">
+    <div class="stamp">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>
+      恢复到 <time id="time"></time>
+    </div>
+    <dl>
+      <dt>目标实例</dt><dd id="instance"></dd>
+      <dt>实例 ID</dt><dd class="id" id="serverId"></dd>
+      <dt>系统盘 ID</dt><dd class="id" id="diskId"></dd>
+      <dt>快照名称</dt><dd id="snapshot"></dd>
+      <dt>快照 ID</dt><dd class="id" id="snapshotId"></dd>
+    </dl>
+  </section>
+  <div class="notice" id="warning">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01"/></svg>
+    <div><strong>回滚会覆盖系统盘，快照之后的更改将丢失。</strong>服务可能中断，请先备份重要数据。</div>
+  </div>
+</main>
+<footer>
+  <button id="cancel" autofocus>取消</button>
+  <button id="approve" aria-describedby="warning">确认回滚</button>
+</footer>
+</body>
+</html>

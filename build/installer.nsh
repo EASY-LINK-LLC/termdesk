@@ -2,6 +2,26 @@
 ManifestDPIAware true
 ManifestDPIAwareness "PerMonitorV2,System"
 
+; The SYSTEM service must never load a runtime from a per-user directory,
+; a legacy custom install path or a caller-supplied /D argument.
+!ifndef BUILD_UNINSTALLER
+  !macro customInit
+    StrCpy $INSTDIR "$PROGRAMFILES64\TermDesk"
+  !macroend
+
+  !macro customInstall
+    ClearErrors
+    StrCpy $R0 -1
+    ExecWait '"$PROGRAMFILES64\TermDesk\resources\fido2\termdesk-yubikey.exe" --install' $R0
+    ${If} ${Errors}
+    ${OrIf} $R0 != 0
+      MessageBox MB_ICONSTOP|MB_OK "无法安装或启动 TermDesk YubiKey 服务。请检查系统服务权限后重新安装。" /SD IDOK
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  !macroend
+!endif
+
 !ifdef BUILD_UNINSTALLER
   !include Sections.nsh
   Var /GLOBAL TermDeskDataOwner
@@ -27,6 +47,18 @@ ManifestDPIAwareness "PerMonitorV2,System"
 
   ; Required section, including silent uninstall.
   !macro customUnInstall
+    ; Stop before electron-builder moves or removes files, including on upgrade.
+    ${If} ${FileExists} "$PROGRAMFILES64\TermDesk\resources\fido2\termdesk-yubikey.exe"
+      ClearErrors
+      StrCpy $R0 -1
+      ExecWait '"$PROGRAMFILES64\TermDesk\resources\fido2\termdesk-yubikey.exe" --uninstall' $R0
+      ${If} ${Errors}
+      ${OrIf} $R0 != 0
+        MessageBox MB_ICONSTOP|MB_OK "无法停止或移除 TermDesk YubiKey 服务，已停止卸载。" /SD IDOK
+        SetErrorLevel 2
+        Abort
+      ${EndIf}
+    ${EndIf}
     ${IfNot} ${isUpdated}
       ${If} ${UAC_IsInnerInstance}
         ClearErrors

@@ -256,12 +256,7 @@ namespace TermDesk.RdpPrototype
             LoadTypeLibEx(Path.Combine(Environment.SystemDirectory, "mstscax.dll"), 2, out library);
         }
 
-        private IntPtr Function(string interfaceName, string member, INVOKEKIND kind, int parameters, out IntPtr instance)
-        {
-            return Function(interfaceName, member, kind, parameters, out instance, IntPtr.Zero);
-        }
-
-        private IntPtr Function(string interfaceName, string member, INVOKEKIND kind, int parameters, out IntPtr instance, IntPtr target)
+        private IntPtr Function(string interfaceName, string member, INVOKEKIND kind, int parameters, out IntPtr instance, IntPtr target = default(IntPtr))
         {
             instance = IntPtr.Zero;
             for (int index = 0; index < library.GetTypeInfoCount(); index++)
@@ -341,7 +336,7 @@ namespace TermDesk.RdpPrototype
             finally { if (variant != IntPtr.Zero) { VariantClear(variant); Marshal.FreeCoTaskMem(variant); } if (name != IntPtr.Zero) Marshal.FreeBSTR(name); if (instance != IntPtr.Zero) Marshal.Release(instance); }
         }
 
-        internal void Keys(int[] data, bool[] up)
+        internal int Keys(int[] data, bool[] up)
         {
             if (data.Length == 0 || data.Length != up.Length || data.Length > 20) throw new InvalidDataException();
             IntPtr instance;
@@ -351,49 +346,64 @@ namespace TermDesk.RdpPrototype
             {
                 Marshal.Copy(data, 0, keys, data.Length);
                 for (int index = 0; index < up.Length; index++) Marshal.WriteInt16(states, index * 2, up[index] ? (short)-1 : (short)0);
-                Marshal.ThrowExceptionForHR(((SendKeyArray)Marshal.GetDelegateForFunctionPointer(function, typeof(SendKeyArray)))(instance, data.Length, states, keys));
+                int hr = ((SendKeyArray)Marshal.GetDelegateForFunctionPointer(function, typeof(SendKeyArray)))(instance, data.Length, states, keys);
+                Marshal.ThrowExceptionForHR(hr);
+                return hr;
             }
             finally { Marshal.FreeCoTaskMem(keys); Marshal.FreeCoTaskMem(states); Marshal.Release(instance); }
         }
 
-        private IntPtr ClipboardPointer()
+        internal bool SetManualClipboard(bool manual)
         {
-            IntPtr instance, clipboard;
-            IntPtr function = Function("IMsRdpClientNonScriptable7", "Clipboard", INVOKEKIND.INVOKE_PROPERTYGET, 1, out instance);
+            const string property = "ManualClipboardSyncEnabled";
+            if (!Extended(property, manual)) return false;
+            // A setter returning success does not prove a live mode change.
+            IntPtr instance = IntPtr.Zero, name = IntPtr.Zero, variant = IntPtr.Zero;
             try
             {
-                Marshal.ThrowExceptionForHR(((GetPointer)Marshal.GetDelegateForFunctionPointer(function, typeof(GetPointer)))(instance, out clipboard));
-                if (clipboard == IntPtr.Zero) throw new NativeFailure("clipboard-unavailable");
-                return clipboard;
+                IntPtr function = Function("IMsRdpExtendedSettings", "Property", INVOKEKIND.INVOKE_PROPERTYGET, 2, out instance);
+                name = Marshal.StringToBSTR(property);
+                int size = IntPtr.Size == 8 ? 24 : 16;
+                variant = Marshal.AllocCoTaskMem(size);
+                for (int i = 0; i < size; i++) Marshal.WriteByte(variant, i, 0);
+                int hr = ((PutVariant)Marshal.GetDelegateForFunctionPointer(function, typeof(PutVariant)))(instance, name, variant);
+                return hr == 0 && Object.Equals(Marshal.GetObjectForNativeVariant(variant), manual);
             }
-            finally { Marshal.Release(instance); }
-        }
-
-        internal bool ClipboardAvailable()
-        {
-            IntPtr clipboard = IntPtr.Zero;
-            try { clipboard = ClipboardPointer(); return true; }
             catch { return false; }
-            finally { if (clipboard != IntPtr.Zero) Marshal.Release(clipboard); }
+            finally
+            {
+                if (variant != IntPtr.Zero) { VariantClear(variant); Marshal.FreeCoTaskMem(variant); }
+                if (name != IntPtr.Zero) Marshal.FreeBSTR(name);
+                if (instance != IntPtr.Zero) Marshal.Release(instance);
+            }
         }
 
-        internal bool SyncClipboard(bool toRemote)
+        internal string PublishLocalClipboard(Func<bool> current)
         {
-            IntPtr clipboard = ClipboardPointer(), instance = IntPtr.Zero;
+            IntPtr clipboard = IntPtr.Zero, instance = IntPtr.Zero;
             try
             {
-                string canSync = toRemote ? "CanSyncLocalClipboardToRemoteSession" : "CanSyncRemoteClipboardToLocalSession";
-                IntPtr function = Function("IMsRdpClipboard", canSync, INVOKEKIND.INVOKE_FUNC, 1, out instance, clipboard);
+                IntPtr getter = Function("IMsRdpClientNonScriptable7", "Clipboard", INVOKEKIND.INVOKE_PROPERTYGET, 1, out instance);
+                int hr = ((GetPointer)Marshal.GetDelegateForFunctionPointer(getter, typeof(GetPointer)))(instance, out clipboard);
+                Marshal.Release(instance); instance = IntPtr.Zero;
+                if (hr != 0 || clipboard == IntPtr.Zero) return "clipboard-controller-unavailable";
+                IntPtr check = Function("IMsRdpClipboard", "CanSyncLocalClipboardToRemoteSession", INVOKEKIND.INVOKE_FUNC, 1, out instance, clipboard);
                 short allowed;
-                try { Marshal.ThrowExceptionForHR(((GetBoolean)Marshal.GetDelegateForFunctionPointer(function, typeof(GetBoolean)))(instance, out allowed)); }
-                finally { Marshal.Release(instance); instance = IntPtr.Zero; }
-                if (allowed == 0) return false;
-                string sync = toRemote ? "SyncLocalClipboardToRemoteSession" : "SyncRemoteClipboardToLocalSession";
-                function = Function("IMsRdpClipboard", sync, INVOKEKIND.INVOKE_FUNC, 0, out instance, clipboard);
-                Marshal.ThrowExceptionForHR(((InvokeNoArguments)Marshal.GetDelegateForFunctionPointer(function, typeof(InvokeNoArguments)))(instance));
-                return true;
+                hr = ((GetBoolean)Marshal.GetDelegateForFunctionPointer(check, typeof(GetBoolean)))(instance, out allowed);
+                Marshal.Release(instance); instance = IntPtr.Zero;
+                if (hr != 0) return "clipboard-query-failed";
+                if (allowed == 0) return "clipboard-manual-unavailable";
+                IntPtr sync = Function("IMsRdpClipboard", "SyncLocalClipboardToRemoteSession", INVOKEKIND.INVOKE_FUNC, 0, out instance, clipboard);
+                if (!current()) return "clipboard-cancelled";
+                hr = ((InvokeNoArguments)Marshal.GetDelegateForFunctionPointer(sync, typeof(InvokeNoArguments)))(instance);
+                return hr == 0 ? null : "clipboard-sync-failed";
             }
-            finally { if (instance != IntPtr.Zero) Marshal.Release(instance); Marshal.Release(clipboard); }
+            catch (NativeFailure) { return "clipboard-interface-unavailable"; }
+            finally
+            {
+                if (instance != IntPtr.Zero) Marshal.Release(instance);
+                if (clipboard != IntPtr.Zero) Marshal.Release(clipboard);
+            }
         }
 
         public void Dispose() { Marshal.ReleaseComObject(library); }
@@ -461,26 +471,27 @@ namespace TermDesk.RdpPrototype
         private readonly uint threadId;
         private readonly RdpControl desktop;
         private readonly HashSet<int> pressedKeys = new HashSet<int>();
-        private readonly HashSet<int> clipboardCopyKeys = new HashSet<int>();
         private readonly Dictionary<int, PressedMouseButton> pressedButtons = new Dictionary<int, PressedMouseButton>();
         private readonly Stopwatch activityClock = Stopwatch.StartNew();
         private readonly System.Windows.Forms.Timer timer;
         private ComVtable native;
-        private NativeFileDropTarget fileDropTarget;
         private volatile bool requestedVisible, locked, closing, clipboardEnabled;
         private bool requestedFocus, connected, warned, inputBlocked, boundsReceived, started, transportReady;
         private bool captureReported, cursorChanged;
         private IntPtr firstDesktopCursor;
-        private bool manualClipboardConfigured, manualClipboardAvailable, localInputReleased, clipboardPasteIntercepted;
+        private bool localInputReleased;
         private int pending, clipboardExportPending;
         private readonly object clipboardExportLock = new object();
         private ClipboardExport activeClipboardExport;
         private volatile int clipboardGeneration;
-        private uint clipboardSourceSequence;
+        private uint clipboardSourceSequence, observedSequence;
+        private readonly ClipboardSync clipboardSync;
+        private FilePaste pendingPaste;
+        private ResumePaste resumePaste;
+        private bool resumeOnFocus;
+        private readonly ClipboardReturn clipboardReturn = new ClipboardReturn();
+        private bool suppressPasteKey;
         private readonly System.Windows.Forms.Timer pasteTimer = new System.Windows.Forms.Timer { Interval = 40 };
-        private TextPaste textPaste;
-        private bool publishingText;
-        private static readonly uint FileGroup = Native.RegisterClipboardFormat("FileGroupDescriptor");
         private static readonly uint FileGroupW = Native.RegisterClipboardFormat("FileGroupDescriptorW");
         private Rectangle requestedBounds;
         private bool startupCovered, shown;
@@ -541,23 +552,14 @@ namespace TermDesk.RdpPrototype
             native.Boolean("IMsRdpClientNonScriptable5", "AllowPromptingForCredentials", false);
             native.Boolean("IMsRdpClientNonScriptable5", "DisableConnectionBar", true);
             native.Parent(parentWindow);
-            // Unselected/paused sessions must not synchronize the process-global
-            // clipboard. Unsupported systems keep clipboard redirection disabled.
-            manualClipboardConfigured = native.Extended("ManualClipboardSyncEnabled", true);
-            if (!manualClipboardConfigured) advanced.RedirectClipboard = false;
+            clipboardSync = new ClipboardSync(native.SetManualClipboard);
+            if (!clipboardSync.Supported) advanced.RedirectClipboard = false;
             bool textProcessing = native.Extended("RedirectTextProcessing", true);
             bool urcp = native.Extended("UseURCP", true), hardware = native.Extended("EnableHardwareMode", true);
             native.Password(Wire.Text(packet, "password", 8192, true));
             packet["password"] = null;
-            fileDropTarget = new NativeFileDropTarget(desktop.Handle, NativeDropAllowed, delegate(string[] paths)
-            {
-                // Explorer may still own foreground during the drag. Only the
-                // user's actual drop activates this already-selected surface.
-                Native.SetForegroundWindow(parentWindow);
-                Wire.Send(new { type = "local-files-dropped", paths = paths });
-            });
             Application.AddMessageFilter(this);
-            pasteTimer.Tick += delegate { AdvanceTextPaste(); };
+            pasteTimer.Tick += delegate { AdvanceFilePaste(); AdvanceResumePaste(); };
             timer = new System.Windows.Forms.Timer { Interval = 250 };
             timer.Tick += delegate
             {
@@ -565,10 +567,17 @@ namespace TermDesk.RdpPrototype
                 // The workspace and the desktop have independent foreground roots.
                 if ((captureReported || pressedKeys.Count != 0 || pressedButtons.Count != 0) && (!DesktopHasFocus() || !ViewIsForeground())) ReleaseInput(false);
                 if (!closing) ApplyVisibility();
+                if (!closing && started && !connected) UpdateClipboard();
+                if (!closing && connected)
+                {
+                    if (!captureReported && CanReceiveInput() && DesktopHasFocus()) ReportCapture();
+                    UpdateClipboard();
+                    ObserveClipboardFiles();
+                }
                 if (!closing && connected && !cursorChanged && CanReceiveInput()) ObserveDesktopCursor();
             };
             timer.Start();
-            Wire.Send(new { type = "metrics", engine = "mstscax", ownedDesktop = true, transport = (string)null, udp = (bool?)null, rttMs = (int?)null, bandwidthKbps = (int?)null, urcpRequested = urcp, hardwareDecodeRequested = hardware, keyboardRedirected = true, textProcessingRequested = textProcessing, nativeFileDrop = fileDropTarget.Available });
+            Wire.Send(new { type = "metrics", engine = "mstscax", ownedDesktop = true, transport = (string)null, udp = (bool?)null, rttMs = (int?)null, bandwidthKbps = (int?)null, urcpRequested = urcp, hardwareDecodeRequested = hardware, keyboardRedirected = true, textProcessingRequested = textProcessing });
             ClipboardCapabilities();
         }
 
@@ -626,6 +635,8 @@ namespace TermDesk.RdpPrototype
         {
             base.OnDeactivate(e);
             if (closing) return;
+            resumeOnFocus = connected && requestedVisible && !localInputReleased && !locked && !inputBlocked;
+            PauseClipboard("focus");
             Wire.Send(new { type = "desktop-focus", focused = false });
             ReleaseInput(false);
         }
@@ -682,7 +693,7 @@ namespace TermDesk.RdpPrototype
                         value.ContainsKey("displayWidth") ? Wire.Integer(value, "displayWidth", 1, 8192) : rectangle.Width,
                         value.ContainsKey("displayHeight") ? Wire.Integer(value, "displayHeight", 1, 8192) : rectangle.Height);
                 }
-                if (!visible || !focus) ReleaseInput();
+                if (!visible || !focus) { resumeOnFocus = false; PauseClipboard("hidden"); ReleaseInput(); }
                 if (closing) return;
                 requestedBounds = rectangle; requestedVisible = visible; requestedFocus = focus; boundsReceived = true;
                 ApplyVisibility();
@@ -690,39 +701,28 @@ namespace TermDesk.RdpPrototype
             else if (type == "input-blocked")
             {
                 inputBlocked = Wire.Boolean(value, "blocked");
-                if (inputBlocked) ReleaseInput(false);
+                if (inputBlocked) { resumeOnFocus = false; PauseClipboard("blocked"); ReleaseInput(false); }
             }
             else if (type == "suspend")
             {
                 locked = Wire.Boolean(value, "locked");
-                if (locked) { clipboardEnabled = false; ReleaseInput(); if (closing) return; requestedFocus = false; PauseDialogs(); }
+                if (locked)
+                {
+                    resumeOnFocus = false;
+                    clipboardEnabled = false;
+                    PauseClipboard("locked");
+                    if (value.ContainsKey("request")) Wire.Send(new { type = "clipboard-paused", request = Request(value) });
+                    ReleaseInput();
+                    if (closing) return;
+                    requestedFocus = false; PauseDialogs();
+                }
                 ApplyVisibility();
             }
             else if (type == "clipboard-enable")
             {
-                clipboardEnabled = Wire.Boolean(value, "enabled");
-                if (locked) clipboardEnabled = false;
-                if (clipboardEnabled) AdvanceTextPaste();
-                else CancelTextPaste();
-            }
-            else if (type == "clipboard-sync")
-            {
-                string request = Request(value), direction = Wire.Text(value, "direction", 16, false);
-                if (direction != "to-remote" && direction != "to-local") throw new InvalidDataException();
-                bool success = false;
-                try { if (ClipboardAllowed()) success = native.SyncClipboard(direction == "to-remote"); } catch { }
-                Wire.Send(new { type = "clipboard-sync", request = request, direction = direction, success = success, code = success ? null : "clipboard-not-ready" });
-                if (success && direction == "to-local")
-                {
-                    clipboardGeneration = clipboardGeneration == Int32.MaxValue ? 1 : clipboardGeneration + 1;
-                    try
-                    {
-                        ClipboardFiles.Description[] files = ClipboardFiles.Describe();
-                        clipboardSourceSequence = Native.GetClipboardSequenceNumber();
-                        Wire.Send(new { type = "clipboard-files", generation = clipboardGeneration, request = request, files = files });
-                    }
-                    catch { clipboardSourceSequence = 0; Wire.Send(new { type = "clipboard-files", generation = clipboardGeneration, request = request, files = new object[0] }); }
-                }
+                clipboardEnabled = Wire.Boolean(value, "enabled") && !locked;
+                if (!clipboardEnabled) CancelResumePaste();
+                UpdateClipboard();
             }
             else if (type == "clipboard-files-list")
             {
@@ -783,18 +783,50 @@ namespace TermDesk.RdpPrototype
             else if (type == "clipboard-set-files")
             {
                 string request = Request(value);
-                bool success = false;
+                StringCollection paths;
+                try { paths = LocalFiles(value); }
+                catch { FileFailure(request, "clipboard-invalid-files"); return; }
+                bool plugin = value.ContainsKey("plugin") && Wire.Boolean(value, "plugin");
+                if (plugin && (paths.Count != 1 || Path.GetFileName(paths[0]) != "TermDeskFiles.exe"))
+                { FileFailure(request, "clipboard-invalid-files"); return; }
+                if (pendingPaste != null || resumePaste != null) { FileFailure(request, "clipboard-busy"); return; }
+                resumeOnFocus = false;
+                UpdateClipboard();
+                if (!clipboardSync.Supported) { FileFailure(request, "clipboard-unsupported"); return; }
+                if (!ClipboardAllowed()) { FileFailure(request, "clipboard-inactive"); return; }
+                // An explicit file send can start in the local file pane.
+                // Only hand it back inside an already foreground workspace.
+                if (!plugin && !localInputReleased)
+                {
+                    if (Native.GetForegroundWindow() == parentWindow) Native.SetForegroundWindow(Handle);
+                    if (Native.GetForegroundWindow() == Handle && !DesktopHasFocus()) desktop.Focus();
+                    if (!ClipboardAllowed()) { FileFailure(request, "clipboard-inactive"); return; }
+                }
                 try
                 {
-                    StringCollection paths = LocalFiles(value);
-                    bool plugin = value.ContainsKey("plugin") && Wire.Boolean(value, "plugin") && paths.Count == 1 &&
-                        Path.GetFileName(paths[0]) == "TermDeskFiles.exe";
-                    if (!(plugin ? connected && manualClipboardAvailable && ParentIsForeground() : ClipboardAllowed())) throw new InvalidOperationException();
-                    Clipboard.SetFileDropList(paths);
-                    success = native.SyncClipboard(true);
+                    var data = new System.Windows.Forms.DataObject();
+                    data.SetFileDropList(paths);
+                    using (var copy = new MemoryStream(BitConverter.GetBytes(1)))
+                    {
+                        data.SetData("Preferred DropEffect", false, copy);
+                        Clipboard.SetDataObject(data, true);
+                    }
                 }
-                catch { }
-                Wire.Send(new { type = "clipboard-set-files", request = request, success = success, code = success ? null : "clipboard-files-unavailable" });
+                catch { FileFailure(request, "clipboard-write-failed"); return; }
+                uint sequence = Native.GetClipboardSequenceNumber();
+                if (!ClipboardAllowed() || sequence == 0 || !Native.IsClipboardFormatAvailable(15))
+                { FileFailure(request, "clipboard-local-changed"); return; }
+                observedSequence = sequence;
+                clipboardReturn.Observe(sequence);
+                Wire.Send(new { type = "clipboard-progress", stage = "file-auto" });
+                if (clipboardSourceSequence != 0)
+                {
+                    clipboardSourceSequence = 0;
+                    clipboardGeneration = clipboardGeneration == Int32.MaxValue ? 1 : clipboardGeneration + 1;
+                    Wire.Send(new { type = "clipboard-files", generation = clipboardGeneration, files = new object[0] });
+                }
+                pendingPaste = new FilePaste(request, plugin, sequence, activityClock.ElapsedMilliseconds);
+                pasteTimer.Start();
             }
             else if (type == "clipboard-drag")
             {
@@ -814,15 +846,26 @@ namespace TermDesk.RdpPrototype
             {
                 string action = Wire.Text(value, "action", 24, false);
                 if (action != "ctrl-alt-del" && action != "paste" && action != "paste-plugin") throw new InvalidDataException();
-                // A command sent immediately before tab switch/lock must not close the session.
-                if (!connected || !(action == "paste-plugin" ? ParentIsForeground() : ViewIsForeground())) return;
-                if (action == "paste" || action == "paste-plugin")
+                if (action != "ctrl-alt-del")
                 {
-                    // SendKeys is atomic and does not combine the sequence
-                    // with the physical Ctrl key held by the local user.
-                    SendPaste();
+                    string request = Request(value);
+                    FilePaste operation = pendingPaste;
+                    pendingPaste = null;
+                    if (resumePaste == null) pasteTimer.Stop();
+                    string code = operation == null || !operation.Offered || operation.Plugin != (action == "paste-plugin")
+                        ? "clipboard-cancelled" : operation.Check(ClipboardAllowed(), Native.GetClipboardSequenceNumber(),
+                            activityClock.ElapsedMilliseconds, FilePasteTargetReady(operation));
+                    if (code == null)
+                    {
+                        try { SendPaste(); }
+                        catch { code = "clipboard-paste-failed"; }
+                    }
+                    Wire.Send(new { type = "clipboard-paste", request = request, success = code == null, code = code });
+                    if (code == null) Activity();
+                    return;
                 }
-                else native.Keys(new[] { 0x001d0001, 0x00380001, 0x01530001, unchecked((int)0xc1530001), unchecked((int)0xc0380001), unchecked((int)0xc01d0001) }, new[] { false, false, false, true, true, true });
+                if (!connected || !ViewIsForeground()) return;
+                native.Keys(new[] { 0x001d0001, 0x00380001, 0x01530001, unchecked((int)0xc1530001), unchecked((int)0xc0380001), unchecked((int)0xc01d0001) }, new[] { false, false, false, true, true, true });
                 Activity();
             }
             else if (type == "release-capture") ReleaseCapture();
@@ -833,6 +876,7 @@ namespace TermDesk.RdpPrototype
                 // Electron may blur merely because focus entered this child HWND.
                 // Only the native foreground root can distinguish that from another app.
                 if (shown) EnsureDesktopOrder();
+                UpdateClipboard();
                 if (!CanReceiveInput() || !DesktopHasFocus()) ReleaseInput(false);
                 else ReportCapture(); // Electron cleared its own capture flag on blur.
             }
@@ -858,16 +902,15 @@ namespace TermDesk.RdpPrototype
                 (root == parentWindow || (root == Handle && requestedVisible && Visible));
         }
 
-        private bool ClipboardAllowed() { return connected && clipboardEnabled && manualClipboardAvailable && ViewIsForeground(); }
+        private bool ClipboardAllowed() { return connected && clipboardEnabled && requestedFocus && clipboardSync.Ready && ViewIsForeground(); }
 
-        private bool NativeDropAllowed()
-        {
-            return connected && manualClipboardAvailable && !closing && !locked && !inputBlocked && requestedVisible && Visible && Native.IsWindowVisible(parentWindow) && Native.IsWindowEnabled(parentWindow) && !Native.IsIconic(parentWindow);
-        }
-
+        private string pauseReason = "waiting";
         private void ClipboardCapabilities()
         {
-            Wire.Send(new { type = "clipboard-capabilities", manualSync = manualClipboardAvailable, text = manualClipboardAvailable, files = manualClipboardAvailable, nativeDrop = manualClipboardAvailable && fileDropTarget != null && fileDropTarget.Available });
+            bool available = clipboardSync.Supported;
+            Wire.Send(new { type = "clipboard-capabilities", nativeSync = available, active = clipboardSync.Active,
+                pausedBy = clipboardSync.Active ? null : pauseReason,
+                text = available, files = available });
         }
 
         private static string Request(Dictionary<string, object> value)
@@ -903,8 +946,8 @@ namespace TermDesk.RdpPrototype
         {
             object raw;
             if (!value.TryGetValue("paths", out raw)) throw new InvalidDataException();
-            object[] list = raw as object[];
-            if (list == null || list.Length == 0 || list.Length > 64) throw new InvalidDataException();
+            System.Collections.IList list = raw as System.Collections.IList;
+            if (list == null || list.Count == 0 || list.Count > 64) throw new InvalidDataException();
             StringCollection paths = new StringCollection();
             foreach (object entry in list)
             {
@@ -927,7 +970,10 @@ namespace TermDesk.RdpPrototype
 
         private void ReleaseCapture()
         {
+            resumeOnFocus = false;
             localInputReleased = true;
+            clipboardEnabled = false;
+            PauseClipboard("released");
             ReleaseInput();
             if (closing) return;
             if (transportReady)
@@ -970,7 +1016,7 @@ namespace TermDesk.RdpPrototype
             if (shown != show)
             {
                 shown = show;
-                if (!show) ReleaseInput();
+                if (!show) { PauseClipboard("hidden"); ReleaseInput(); }
                 if (closing) return;
                 desktop.Enabled = show;
                 Visible = show;
@@ -998,6 +1044,9 @@ namespace TermDesk.RdpPrototype
                     control.DesktopWidth = size.Width; control.DesktopHeight = size.Height;
                     displayResize.Reset(size);
                     Wire.Send(new { type = "metrics", desktopWidth = size.Width, desktopHeight = size.Height, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height });
+                    // Let the control initialize its native clipboard listener
+                    // during negotiation, only with an exclusive foreground grant.
+                    UpdateClipboard();
                     control.Connect();
                 }
                 catch { Fatal("activex-connect-failure"); }
@@ -1022,31 +1071,77 @@ namespace TermDesk.RdpPrototype
         private void ReportCapture()
         {
             captureReported = true;
-            Wire.Send(new { type = "input-captured" });
+            Wire.Send(new { type = "input-captured", desktopFocused = Native.GetAncestor(Native.GetForegroundWindow(), Native.GaRoot) == Handle });
         }
 
-        private bool EnsureClipboard()
+        private void UpdateClipboard()
         {
-            // LoginComplete may arrive before the clipboard interface is ready.
-            if (!manualClipboardAvailable && manualClipboardConfigured && native.ClipboardAvailable())
+            if (!started || !requestedFocus || !ViewIsForeground())
             {
-                manualClipboardAvailable = true;
-                ClipboardCapabilities();
+                if (connected && requestedVisible && requestedFocus && clipboardSync.Active && !locked && !inputBlocked && !localInputReleased)
+                    resumeOnFocus = true;
+                PauseClipboard("focus");
+                return;
             }
-            return manualClipboardAvailable;
+            // The first V can arrive before Electron processes desktop-focus.
+            // An outstanding grant is distinct from an explicit revocation.
+            if (!clipboardEnabled) { if (clipboardSync.Active) PauseClipboard("waiting"); return; }
+            bool wasActive = clipboardSync.Active, supported = clipboardSync.Supported;
+            if (!clipboardSync.Update(true, BeforeAutomaticClipboard)) IsolationFailure();
+            if (supported != clipboardSync.Supported || wasActive != clipboardSync.Active) ClipboardCapabilities();
         }
 
-        private bool SendPaste()
+        private bool BeforeAutomaticClipboard()
         {
-            try { native.Keys(new[] { 0x001d0001, 0x002f0001, unchecked((int)0xc02f0001), unchecked((int)0xc01d0001) }, new[] { false, false, true, true }); return true; }
-            catch { Wire.Send(new { type = "clipboard-error", request = "paste", code = "clipboard-transfer-failed" }); return false; }
+            // We have the lease and the control is still paused. Only catch up
+            // for a return to the same desktop, never for a passive tab switch.
+            bool resume = connected && (resumeOnFocus || resumePaste != null);
+            resumeOnFocus = false;
+            if (!clipboardEnabled || !requestedFocus || !ViewIsForeground()) return false;
+            uint sequence = Native.GetClipboardSequenceNumber();
+            if (resume && pendingPaste == null && !localInputReleased)
+            {
+                string stage = clipboardReturn.Resume(sequence, activityClock.ElapsedMilliseconds, LocalPasteFormat,
+                    () => native.PublishLocalClipboard(() => connected && clipboardEnabled && requestedFocus &&
+                        ViewIsForeground() && Native.GetClipboardSequenceNumber() == sequence));
+                if (stage != null) Wire.Send(new { type = "clipboard-progress", stage = stage });
+            }
+            clipboardReturn.Observe(sequence);
+            return clipboardEnabled && requestedFocus && ViewIsForeground();
         }
 
-        private static bool HasLocalText()
+        private void PauseClipboard(string reason = "waiting")
         {
-            // Format checks don't open the clipboard or materialize delayed data.
-            return Native.IsClipboardFormatAvailable(13) && !Native.IsClipboardFormatAvailable(15) &&
-                !Native.IsClipboardFormatAvailable(FileGroupW) && !Native.IsClipboardFormatAvailable(FileGroup);
+            if (clipboardSync == null) return;
+            CancelResumePaste();
+            bool wasActive = clipboardSync.Active;
+            if (wasActive) pauseReason = reason;
+            if (!clipboardSync.Update(false)) IsolationFailure();
+            CancelFilePaste("clipboard-cancelled");
+            if (wasActive && !closing) ClipboardCapabilities();
+        }
+
+        private static void IsolationFailure()
+        {
+            // An unverified pause must not leave a background clipboard listener.
+            Wire.State("error", "clipboard-isolation-failed");
+            Environment.Exit(2);
+        }
+
+        private void ObserveClipboardFiles()
+        {
+            if (!ClipboardAllowed()) return;
+            uint sequence = Native.GetClipboardSequenceNumber();
+            clipboardReturn.Observe(sequence);
+            if (sequence == observedSequence) return;
+            observedSequence = sequence;
+            // Only discover this control's virtual files for the drag-out UI.
+            // Never read text, enumerate local copies, or trigger a second sync.
+            bool owned = OwnsClipboard();
+            if (owned)
+                Wire.Send(new { type = "clipboard-progress", stage = "remote-update" });
+            if (clipboardSourceSequence != 0 || owned &&
+                (Native.IsClipboardFormatAvailable(FileGroupW) || Native.IsClipboardFormatAvailable(15))) AnnounceRemoteFiles();
         }
 
         private static bool OwnsClipboard()
@@ -1056,62 +1151,107 @@ namespace TermDesk.RdpPrototype
             return owner != IntPtr.Zero && Native.GetWindowThreadProcessId(owner, out process) != 0 && process == Native.GetCurrentProcessId();
         }
 
-        private void BeginTextPaste(bool keyboard)
+        private static void FileFailure(string request, string code)
         {
-            textPaste = new TextPaste(Native.GetClipboardSequenceNumber(), keyboard, activityClock.ElapsedMilliseconds);
-            Wire.Send(new { type = "metrics", textPasteStage = keyboard ? "keyboard" : "context-menu" });
-            pasteTimer.Start();
-            // Right-click needs formats before the remote menu opens. Defer
-            // keyboard handling until we leave the physical key message.
-            if (!keyboard) AdvanceTextPaste();
+            Wire.Send(new { type = "clipboard-set-files", request = request, success = false, code = code });
         }
 
-        private void CancelTextPaste(bool completed = false)
+        private void SendPaste()
         {
-            if (textPaste != null && !completed && !closing) Wire.Send(new { type = "metrics", textPasteStage = "cancelled" });
-            textPaste = null;
-            pasteTimer.Stop();
+            int result;
+            // Include Ctrl explicitly in the control's atomic key sequence.
+            // A held Ctrl is released by its physical up or ReleaseInput.
+            if (pressedKeys.Contains(0x001d0000) || pressedKeys.Contains(0x011d0000))
+                result = native.Keys(new[] { pressedKeys.Contains(0x001d0000) ? 0x001d0001 : 0x011d0001,
+                    0x002f0001, unchecked((int)0xc02f0001) }, new[] { false, false, true });
+            else
+                result = native.Keys(new[] { 0x001d0001, 0x002f0001, unchecked((int)0xc02f0001), unchecked((int)0xc01d0001) }, new[] { false, false, true, true });
+            if (result != 0) throw new InvalidOperationException();
+            Wire.Send(new { type = "clipboard-progress", stage = "paste-sent" });
         }
 
-        private bool PublishText()
+        private void CancelResumePaste()
         {
+            if (resumePaste == null) return;
+            resumePaste = null;
+            if (pendingPaste == null) pasteTimer.Stop();
+        }
+
+        private static bool LocalPasteFormat()
+        {
+            const uint UnicodeText = 13, Text = 1, FileDrop = 15;
+            if (!Native.IsClipboardFormatAvailable(UnicodeText) && !Native.IsClipboardFormatAvailable(Text) &&
+                !Native.IsClipboardFormatAvailable(FileDrop) && !Native.IsClipboardFormatAvailable(FileGroupW)) return false;
+            IntPtr owner = Native.GetClipboardOwner();
+            if (owner == IntPtr.Zero) return true;
+            uint pid;
+            if (Native.GetWindowThreadProcessId(owner, out pid) == 0 || pid == Native.GetCurrentProcessId()) return false;
+            // A sibling RDP helper owns a remote copy, not a missed local copy.
             try
             {
-                return EnsureClipboard() && HasLocalText() && !OwnsClipboard() && ClipboardAllowed() && native.SyncClipboard(true);
+                using (Process source = Process.GetProcessById((int)pid))
+                    return !String.Equals(source.ProcessName, "termdesk-rdp-host", StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }
 
-        private void AdvanceTextPaste()
+        private void AdvanceResumePaste()
         {
-            TextPaste pendingPaste = textPaste;
-            if (pendingPaste == null || publishingText) return;
-            TextPaste.Result result;
-            publishingText = true;
-            try
+            ResumePaste operation = resumePaste;
+            if (operation == null) return;
+            if (!clipboardSync.Active && clipboardEnabled) UpdateClipboard();
+            if (resumePaste != operation) return;
+            uint sequence = Native.GetClipboardSequenceNumber();
+            long now = activityClock.ElapsedMilliseconds;
+            string code = operation.Advance(now, CanReceiveInput() && DesktopHasFocus(),
+                ClipboardAllowed() && !clipboardReturn.Waiting(sequence, now), sequence, SendPaste);
+            if (resumePaste != operation || !operation.Finished) return;
+            CancelResumePaste();
+            if (code == null) Activity();
+            else if (code != "clipboard-cancelled")
+                Wire.Send(new { type = "clipboard-error", requestId = "resume-paste", code = code });
+        }
+
+        private void CancelFilePaste(string code)
+        {
+            FilePaste operation = pendingPaste;
+            if (operation == null) return;
+            pendingPaste = null; pasteTimer.Stop();
+            if (!operation.Offered && !closing) FileFailure(operation.Request, code);
+        }
+
+        private bool FilePasteTargetReady(FilePaste operation)
+        {
+            return operation.Plugin || (CanReceiveInput() && Native.GetForegroundWindow() == Handle &&
+                DesktopHasFocus() && Control.ModifierKeys == Keys.None && pressedKeys.Count == 0 &&
+                pressedButtons.Count == 0 && Control.MouseButtons == MouseButtons.None);
+        }
+
+        private void AdvanceFilePaste()
+        {
+            FilePaste operation = pendingPaste;
+            if (operation == null) return;
+            long now = activityClock.ElapsedMilliseconds;
+            string code = operation.Advance(ClipboardAllowed(), Native.GetClipboardSequenceNumber(), now, FilePasteTargetReady(operation),
+                () => Wire.Send(new { type = "clipboard-set-files", request = operation.Request, success = true }));
+            if (code != null && pendingPaste == operation) CancelFilePaste(code);
+        }
+
+        private void AnnounceRemoteFiles()
+        {
+            clipboardGeneration = clipboardGeneration == Int32.MaxValue ? 1 : clipboardGeneration + 1;
+            clipboardSourceSequence = 0;
+            ClipboardFiles.Description[] files = new ClipboardFiles.Description[0];
+            if (OwnsClipboard() && (Native.IsClipboardFormatAvailable(FileGroupW) || Native.IsClipboardFormatAvailable(15)))
             {
-                result = pendingPaste.Advance(activityClock.ElapsedMilliseconds,
-                    connected && CanReceiveInput() && captureReported, clipboardEnabled && DesktopHasFocus(),
-                    Native.GetClipboardSequenceNumber(), PublishText);
+                try
+                {
+                    ClipboardFiles.Description[] current = ClipboardFiles.Describe();
+                    if (ClipboardAllowed() && OwnsClipboard()) { files = current; observedSequence = clipboardSourceSequence = Native.GetClipboardSequenceNumber(); }
+                }
+                catch { /* The system clipboard can still be pasted into Explorer. */ }
             }
-            finally { publishingText = false; }
-            if (textPaste != pendingPaste || result == TextPaste.Result.Waiting) return;
-            CancelTextPaste(true);
-            string stage = result == TextPaste.Result.Published ? "published" : result == TextPaste.Result.Changed ? "changed" : "cancelled";
-            if (result == TextPaste.Result.Paste && DesktopHasFocus() && CanReceiveInput() && ClipboardAllowed())
-            {
-                stage = SendPaste() ? "keys-sent" : "send-failed";
-                Activity();
-            }
-            else if (result == TextPaste.Result.NotReady || result == TextPaste.Result.Changed)
-            {
-                if (result == TextPaste.Result.NotReady)
-                    stage = !manualClipboardConfigured ? "unsupported" : !clipboardEnabled ? "not-authorized" :
-                        !manualClipboardAvailable ? "interface-unavailable" : "sync-unavailable";
-                Wire.Send(new { type = "clipboard-error", request = "paste", code = result == TextPaste.Result.Changed ?
-                    "clipboard-local-changed" : manualClipboardConfigured ? "clipboard-not-ready" : "clipboard-unsupported" });
-            }
-            Wire.Send(new { type = "metrics", textPasteStage = stage });
+            Wire.Send(new { type = "clipboard-files", generation = clipboardGeneration, files = files });
         }
 
         public bool PreFilterMessage(ref Message message)
@@ -1120,12 +1260,21 @@ namespace TermDesk.RdpPrototype
             int id = message.Msg;
             bool keyboard = id >= 0x100 && id <= 0x109, mouse = id >= 0x200 && id <= 0x20e;
             if (!keyboard && !mouse) return false;
+            bool down = id == 0x100 || id == 0x104;
+            bool v = message.WParam.ToInt64() == (int)Keys.V && (down || id == 0x101 || id == 0x105);
+            if (v && suppressPasteKey)
+            {
+                if (!down) { suppressPasteKey = false; return true; }
+                if ((message.LParam.ToInt64() & 0x40000000) != 0) return true;
+                suppressPasteKey = false; // key-up went to a different window
+            }
             if (mouse && (id == 0x201 || id == 0x204 || id == 0x207) && ViewIsForeground())
             {
+                CancelResumePaste();
                 localInputReleased = false; requestedFocus = true;
                 if (!captureReported || !clipboardEnabled) ReportCapture();
-                CancelTextPaste();
-                if (connected && id == 0x204 && HasLocalText() && !OwnsClipboard()) BeginTextPaste(false);
+                CancelFilePaste("clipboard-cancelled");
+                if (id == 0x204 && clipboardEnabled && !clipboardSync.Active) UpdateClipboard();
             }
             if (!CanReceiveInput()) return true;
             if (keyboard && !captureReported && DesktopHasFocus()) ReportCapture();
@@ -1133,47 +1282,27 @@ namespace TermDesk.RdpPrototype
             {
                 ReleaseCapture(); return true;
             }
-            int virtualKey = unchecked((int)message.WParam.ToInt64());
-            bool controlOnly = (Control.ModifierKeys & (Keys.Control | Keys.Alt | Keys.Shift)) == Keys.Control;
-            if ((id == 0x101 || id == 0x105) && clipboardCopyKeys.Remove(virtualKey)) Wire.Send(new { type = "clipboard-intent", direction = "to-local" });
-            if ((id == 0x101 || id == 0x105) && virtualKey == (int)Keys.V && clipboardPasteIntercepted) { clipboardPasteIntercepted = false; return true; }
-            if ((id == 0x100 || id == 0x104) && virtualKey != (int)Keys.V && textPaste != null) CancelTextPaste();
-            if (connected && controlOnly && (id == 0x100 || id == 0x104) && DesktopHasFocus() &&
-                (virtualKey == (int)Keys.C || virtualKey == (int)Keys.X || virtualKey == (int)Keys.V))
+            if (down) CancelFilePaste("clipboard-cancelled");
+            if (v && id == 0x100 && Control.ModifierKeys == Keys.Control && connected)
             {
-                // Ctrl+V can precede clipboard-enable after Alt+Tab. Reassert
-                // capture before sending the intent on the same ordered pipe.
-                if (!clipboardEnabled) ReportCapture();
-                if (virtualKey == (int)Keys.V && HasLocalText())
+                if (!clipboardSync.Supported)
                 {
-                    // A remote copy that already belongs to this control should
-                    // use the editor's own clipboard without a reverse transfer.
-                    if (OwnsClipboard()) return false;
-                    if (!clipboardPasteIntercepted || (message.LParam.ToInt64() & 0x40000000) == 0)
-                    {
-                        clipboardPasteIntercepted = true;
-                        BeginTextPaste(true);
-                    }
+                    Wire.Send(new { type = "clipboard-error", requestId = "resume-paste", code = "clipboard-unsupported" });
+                    return false;
+                }
+                uint sequence = Native.GetClipboardSequenceNumber();
+                if (resumePaste != null && resumePaste.Sequence != sequence) CancelResumePaste();
+                if (resumePaste != null || !ClipboardAllowed() || clipboardReturn.Waiting(sequence, activityClock.ElapsedMilliseconds))
+                {
+                    suppressPasteKey = true;
+                    if (resumePaste == null) resumePaste = new ResumePaste(sequence, activityClock.ElapsedMilliseconds);
+                    Wire.Send(new { type = "clipboard-progress", stage = "paste-pending" });
+                    pasteTimer.Start();
                     return true;
                 }
-                if (!EnsureClipboard())
-                {
-                    if (virtualKey == (int)Keys.V && (message.LParam.ToInt64() & 0x40000000) == 0)
-                        Wire.Send(new { type = "clipboard-error", request = "keyboard", code = "clipboard-unsupported" });
-                    return false; // Preserve remote-only editing.
-                }
-                if (virtualKey != (int)Keys.V) clipboardCopyKeys.Add(virtualKey);
-                else
-                {
-                    // Swallow the physical V until the authorized sync succeeds.
-                    if (!clipboardPasteIntercepted || (message.LParam.ToInt64() & 0x40000000) == 0)
-                    {
-                        clipboardPasteIntercepted = true;
-                        Wire.Send(new { type = "clipboard-intent", direction = "to-remote" });
-                    }
-                    return true;
-                }
+                Wire.Send(new { type = "clipboard-progress", stage = "native-paste" });
             }
+            if (down) CancelResumePaste();
             if (id == 0x100 || id == 0x104) pressedKeys.Add(unchecked((int)message.LParam.ToInt64()) & 0x01ff0000);
             else if (id == 0x101 || id == 0x105) pressedKeys.Remove(unchecked((int)message.LParam.ToInt64()) & 0x01ff0000);
             if (mouse)
@@ -1221,6 +1350,7 @@ namespace TermDesk.RdpPrototype
 
         private void ReleaseInput(bool clearFocus = true)
         {
+            CancelResumePaste();
             if (captureReported) { captureReported = false; Wire.Send(new { type = "input-capture-lost" }); }
             bool released = true;
             if (transportReady && native != null)
@@ -1238,7 +1368,6 @@ namespace TermDesk.RdpPrototype
                 catch { released = false; }
             }
             pressedKeys.Clear();
-            clipboardCopyKeys.Clear(); clipboardPasteIntercepted = false; CancelTextPaste();
             List<PressedMouseButton> buttons = new List<PressedMouseButton>(pressedButtons.Values);
             pressedButtons.Clear();
             foreach (PressedMouseButton button in buttons) if (Native.IsWindow(button.Window)) Native.SendMessage(button.Window, button.UpMessage, button.ReleaseFlags, Native.ClientCursorPosition(button.Window, button.Position));
@@ -1284,7 +1413,7 @@ namespace TermDesk.RdpPrototype
 
         internal void ConnectionStarting() { if (!closing) Wire.State("connecting", "connecting"); }
         internal void TransportConnected() { if (!closing) { transportReady = true; Wire.State("connecting", "authenticating"); } }
-        internal void LoginComplete() { if (!closing) { connected = true; manualClipboardAvailable = manualClipboardConfigured && native.ClipboardAvailable(); ClipboardCapabilities(); Wire.State("connected", "login-complete"); } }
+        internal void LoginComplete() { if (!closing) { connected = true; ClipboardCapabilities(); Wire.State("connected", "login-complete"); } }
         internal void CertificateWarning() { if (!closing) { warned = true; Wire.State("connecting", "certificate-confirmation"); if (locked) PauseDialogs(); else if (boundsReceived && !requestedVisible) CancelDialogs(); } }
         internal void Network(uint quality, int bandwidth, int rtt)
         {
@@ -1301,14 +1430,13 @@ namespace TermDesk.RdpPrototype
         internal void Shutdown(string code)
         {
             if (closing) return;
-            closing = true; if (timer != null) timer.Stop(); ReleaseInput(); CancelDialogs(); Visible = false;
+            closing = true; if (timer != null) timer.Stop(); PauseClipboard(); ReleaseInput(); CancelDialogs(); Visible = false;
             try { dynamic control = desktop.Ocx; if (control.Connected != 0) control.Disconnect(); } catch { }
             try { if (native != null) native.Password(""); } catch { }
             Application.RemoveMessageFilter(this);
             pasteTimer.Dispose();
             clipboardEnabled = false;
-            if (fileDropTarget != null) { fileDropTarget.Dispose(); fileDropTarget = null; }
-            desktop.Dispose(); if (native != null) { native.Dispose(); native = null; }
+            desktop.Dispose(); if (clipboardSync != null) clipboardSync.Dispose(); if (native != null) { native.Dispose(); native = null; }
             if (code != null) Wire.State("closed", code);
             Dispose(); Application.ExitThread();
         }

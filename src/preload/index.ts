@@ -11,14 +11,34 @@ const api: DesktopApi = {
   } : undefined,
   vmrack:{
     recharge:(revision,account,network,amount)=>ipcRenderer.invoke('vmrack:recharge',revision,account,network,amount),
-    rechargeHistory:(revision,account)=>ipcRenderer.invoke('vmrack:recharge-history',revision,account),
     connection:()=>ipcRenderer.invoke('vmrack:connection'),list:(revision,account)=>ipcRenderer.invoke('vmrack:list',revision,account),
+    metalDetail:(revision,account,id)=>ipcRenderer.invoke('vmrack:metal-detail',revision,account,id),
+    metalIps:(revision,account,id)=>ipcRenderer.invoke('vmrack:metal-ips',revision,account,id),
+    metalLogs:(revision,account,id)=>ipcRenderer.invoke('vmrack:metal-logs',revision,account,id),
+    metalCommand:(revision,account,id,command)=>ipcRenderer.invoke('vmrack:metal-command',revision,account,id,command),
+    metalReinstall:(revision,account,id,input)=>ipcRenderer.invoke('vmrack:metal-reinstall',revision,account,id,input),
+    metalWeb:(revision,account,id,action)=>ipcRenderer.invoke('vmrack:metal-web',revision,account,id,action),
+    metalOpen:(revision,account,id,page)=>ipcRenderer.invoke('vmrack:metal-open',revision,account,id,page),
+    metalLimits:(revision,account,id)=>ipcRenderer.invoke('vmrack:metal-limits',revision,account,id),
+    detail:(revision,account,id)=>ipcRenderer.invoke('vmrack:detail',revision,account,id),
+    serverRows:(revision,account,id,kind)=>ipcRenderer.invoke('vmrack:server-rows',revision,account,id,kind),
+    serverCommand:(revision,account,id,command)=>ipcRenderer.invoke('vmrack:server-command',revision,account,id,command),
+    enablePrivateIp:(revision,account,id)=>ipcRenderer.invoke('vmrack:enable-private-ip',revision,account,id),
+    serverWeb:(revision,account,id,page)=>ipcRenderer.invoke('vmrack:server-web',revision,account,id,page),
+    snapshotCommand:(revision,account,id,command)=>ipcRenderer.invoke('vmrack:snapshot-command',revision,account,id,command),
+    backupCommand:(revision,account,id,command)=>ipcRenderer.invoke('vmrack:backup-command',revision,account,id,command),
+    diskCommand:(revision,account,id,command)=>ipcRenderer.invoke('vmrack:disk-command',revision,account,id,command),
+    renewalQuotes:(revision,account,id,resource)=>ipcRenderer.invoke(resource==='metal'?'vmrack:metal-renewal-quotes':resource==='disk'?'vmrack:disk-renewal-quotes':'vmrack:renewal-quotes',revision,account,id),
+    reinstall:(revision,account,id,input)=>ipcRenderer.invoke('vmrack:reinstall',revision,account,id,input),
     quote:(revision,account,kind,values)=>ipcRenderer.invoke('vmrack:quote',revision,account,kind,values),
     purchaseWithPassword:(revision,account,ticket,password)=>ipcRenderer.invoke('vmrack:purchase-with-password',revision,account,ticket,password),
     purchase:(revision,account,ticket)=>ipcRenderer.invoke('vmrack:purchase',revision,account,ticket),
     order:(revision,account,id)=>ipcRenderer.invoke('vmrack:order',revision,account,id),
-    orderHistory:(revision,account)=>ipcRenderer.invoke('vmrack:order-history',revision,account),
+    orders:(revision,account,offset,limit)=>ipcRenderer.invoke('vmrack:orders',revision,account,offset,limit),
     catalog:(revision,account,which)=>ipcRenderer.invoke('vmrack:catalog',revision,account,which),
+    firewallDetail:(revision,account,id)=>ipcRenderer.invoke('vmrack:firewall-detail',revision,account,id),
+    firewallBindings:(revision,account,id)=>ipcRenderer.invoke('vmrack:firewall-bindings',revision,account,id),
+    firewallCommand:(revision,account,id,command)=>ipcRenderer.invoke('vmrack:firewall-command',revision,account,id,command),
     resources:(revision,account,kind,relatedId)=>ipcRenderer.invoke('vmrack:resources',revision,account,kind,relatedId),
     createResource:(revision,account,kind,input)=>ipcRenderer.invoke('vmrack:create-resource',revision,account,kind,input),
     editResource:(revision,account,kind,id,edit)=>ipcRenderer.invoke('vmrack:edit-resource',revision,account,kind,id,edit),
@@ -26,7 +46,7 @@ const api: DesktopApi = {
     transferToken:(revision,id)=>ipcRenderer.invoke('vmrack:transfer-token',revision,id),
     userInfo:(revision,account)=>ipcRenderer.invoke('vmrack:user-info',revision,account),
     rename:(revision,id,alias)=>ipcRenderer.invoke('vmrack:rename',revision,id,alias),
-    disconnect:(revision,id)=>ipcRenderer.invoke('vmrack:disconnect',revision,id),developer:()=>ipcRenderer.invoke('vmrack:developer'),
+    disconnect:(revision,id)=>ipcRenderer.invoke('vmrack:disconnect',revision,id),developer:region=>ipcRenderer.invoke('vmrack:developer',region),
     onChange:callback=>{const listener=()=>callback();ipcRenderer.on('vmrack:changed',listener);return()=>ipcRenderer.removeListener('vmrack:changed',listener)}
   },
   serial: {
@@ -40,7 +60,11 @@ const api: DesktopApi = {
       return () => ipcRenderer.removeListener('serial:event', listener)
     }
   },
-  fido:{removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),manage:request=>ipcRenderer.invoke('fido:manage',request)},
+  fido:{
+    removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),
+    manage:action=>ipcRenderer.invoke('fido:manage',action),
+    submitPin:(id,request)=>ipcRenderer.invoke('fido:pin',id,request),
+  },
   rdp:{
     portScript:(id,port,delivery)=>ipcRenderer.invoke('rdp:port-script',{id,port,delivery}),
     info:()=>ipcRenderer.invoke('rdp:info'),connect:input=>ipcRenderer.invoke('rdp:connect',input),
@@ -98,7 +122,8 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener('vault:changed',listener)
   },
   snippets:{list:()=>ipcRenderer.invoke('snippets:list'),save:input=>ipcRenderer.invoke('snippets:save',input),remove:(id,updatedAt)=>ipcRenderer.invoke('snippets:remove',id,updatedAt)},
-  vault:{exportCredential:(id,revision,password)=>ipcRenderer.invoke('vault:export-credential',id,revision,password),revealRootPassword:hostId=>ipcRenderer.invoke('vault:reveal-root',hostId),unbind:hostId=>ipcRenderer.invoke('vault:unbind',hostId),available:()=>ipcRenderer.invoke('vault:available'),list:includeFido=>ipcRenderer.invoke('vault:list',includeFido),save:input=>ipcRenderer.invoke('vault:save',input),update:(id,input)=>ipcRenderer.invoke('vault:update',id,input),generate:(name,passphrase,username)=>ipcRenderer.invoke('vault:generate',name,passphrase,username),rename:(id,name)=>ipcRenderer.invoke('vault:rename',id,name),remove:(id,revision)=>ipcRenderer.invoke('vault:remove',id,revision),publicKey:id=>ipcRenderer.invoke('vault:public',id),forHost:host=>ipcRenderer.invoke('vault:host',host),bind:(host,id,expectedId,alternates)=>ipcRenderer.invoke('vault:bind',host,id,expectedId,alternates)},
+  vault:{yubiKeyHostIds:()=>ipcRenderer.invoke('vault:yubikey-hosts'),
+    exportCredential:(id,revision,password)=>ipcRenderer.invoke('vault:export-credential',id,revision,password),revealRootPassword:hostId=>ipcRenderer.invoke('vault:reveal-root',hostId),unbind:hostId=>ipcRenderer.invoke('vault:unbind',hostId),available:()=>ipcRenderer.invoke('vault:available'),list:includeFido=>ipcRenderer.invoke('vault:list',includeFido),save:input=>ipcRenderer.invoke('vault:save',input),update:(id,input)=>ipcRenderer.invoke('vault:update',id,input),generate:(name,passphrase,username)=>ipcRenderer.invoke('vault:generate',name,passphrase,username),rename:(id,name)=>ipcRenderer.invoke('vault:rename',id,name),remove:(id,revision)=>ipcRenderer.invoke('vault:remove',id,revision),publicKey:id=>ipcRenderer.invoke('vault:public',id),forHost:host=>ipcRenderer.invoke('vault:host',host),bind:(host,id,expectedId,alternates)=>ipcRenderer.invoke('vault:bind',host,id,expectedId,alternates)},
   files: {
     defaultLocal:()=>ipcRenderer.invoke('files:default-local'),
     chooseLocal:()=>ipcRenderer.invoke('files:choose'),localList:(root,path)=>ipcRenderer.invoke('files:local',root,path),localAncestor:(root,levels)=>ipcRenderer.invoke('files:local-ancestor',root,levels),remoteList:(session,path)=>ipcRenderer.invoke('files:remote',session,path),

@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch, onDeactivated, onBeforeUnmount } from 'vue'
 import { ChevronDown, Info, Fingerprint, KeyRound, LockKeyhole, Plus, Upload, Download, Copy, Pencil, Trash2, ShieldCheck, Search, X, LayoutGrid, List, RotateCw } from '@lucide/vue'
 import CredentialExportDialog from './CredentialExportDialog.vue'
-import FidoCredentialDialog from './FidoCredentialDialog.vue'
+import { isPresentedKeyError } from '../../../shared/security'
 import type { ResidentCredential } from '../../../shared/fido'
 import { isFidoKey, type CredentialMeta } from '../../../shared/vault'
 import Button from './ui/Button.vue'
@@ -72,9 +72,19 @@ const localActions = [
  {id:'import',label:'导入私钥',icon:Upload,run:()=>open('import')},
  {id:'generate',label:'生成密钥',icon:Plus,run:()=>open('generate')},
 ]
+async function manageFido(action:'read'|'create'){
+ if(fidoAction.value||!window.termdesk?.fido||securityState.locked)return
+ fidoAction.value=action
+ try{
+  await window.termdesk.fido.manage(action)
+  if(!disposed&&!securityState.locked)await refresh()
+ }catch(error){
+  if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(message(error),'error')
+ }finally{fidoAction.value=undefined}
+}
 const hardwareActions = [
- {id:'read',label:'读取钥匙',icon:Fingerprint,run:()=>{fidoAction.value='read'}},
- {id:'create',label:'新增 FIDO2',icon:Plus,run:()=>{fidoAction.value='create'}},
+ {id:'read',label:'读取钥匙',icon:Fingerprint,run:()=>manageFido('read')},
+ {id:'create',label:'新增 FIDO2',icon:Plus,run:()=>manageFido('create')},
 ]
 const createGroups = computed(() => {
  const disabled = busy.value || !available.value || loading.value
@@ -280,7 +290,6 @@ onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})
   </dl>
  </Dialog>
  <CredentialExportDialog v-if="exportItem" :key="exportItem.id" :item="exportItem" @close="exportItem=undefined" @close-auto-focus="restoreEditorFocus"/>
- <FidoCredentialDialog v-if="fidoAction" :action="fidoAction" @saved="refresh" @close="fidoAction=undefined"/>
  <Dialog v-model:open="modal" :title="titles[mode]" :busy="busy" @close-auto-focus="restoreEditorFocus">
   <form id="vault-form" class="host-form" @submit.prevent="save">
    <label>名称（可选）<Input v-model="name" label="凭据名称" placeholder="未填写时显示账号" maxlength="120" :disabled="busy"/></label>

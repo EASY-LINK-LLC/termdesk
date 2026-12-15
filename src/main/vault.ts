@@ -242,6 +242,15 @@ export class Vault {
    throw new Error('该主机没有保存的 root 密码')
   })
  }
+ // Match the saved endpoint just as forHost does, without exposing credential metadata to the library.
+ yubiKeyHostIds(hosts:Host[]){return this.serial(async()=>{
+  const {bindings,entries}=await this.read()
+  const hardware=new Set(entries.filter(isFidoKey).map(entry=>entry.id))
+  const endpoints=new Map(bindings.filter(b=>isFidoReference(b.credential)||hardware.has(b.credential))
+    .map(b=>[b.hostId,b.endpoint]))
+  return hosts.filter(host=>isSshHost(host)&&host.auth==='key'&&endpoints.has(host.id)&&endpoints.get(host.id)===endpoint(host))
+    .map(host=>host.id)
+ })}
  forHost(host:Host){return this.serial(async()=>{
   if(host.protocol==='serial')return null
   const data=await this.read()

@@ -71,7 +71,7 @@ describe('VMRack account-scoped read',()=>{
     const servers=await listVmrack(keys,signal,send)
     expect(new URL(String(send.mock.calls[1][0])).searchParams.get('offset')).toBe('1')
     expect(send.mock.calls[0][1]?.redirect).toBe('error')
-    expect(servers[0]).toEqual({id:expect.any(String),name:'backend',address:'203.0.113.6',imageId:'1999999999999999997',status:1})
+    expect(servers[0]).toEqual({id:expect.any(String),serverId:row.id,name:'backend',address:'203.0.113.6',additionalAddresses:['203.0.113.5','203.0.113.2'],imageId:'1999999999999999997',status:1})
     expect(servers[1].address).toBe('2001:db8::1')
     expect(servers[1].id).not.toBe(servers[0].id)
     const host=platformHost(servers[0],'production'),index=indexPlatformHosts([host])
@@ -79,6 +79,16 @@ describe('VMRack account-scoped read',()=>{
     expect(index.find({...servers[0],id:'other'})).toBe(host)
     expect(platformHost(servers[1],'','rdp')).toMatchObject({protocol:'rdp',port:3389,username:'Administrator'})
     expect(()=>platformHost({...servers[1],address:''},'')).toThrow('公网 IP')
+  })
+  it('retains only distinct additional public IPs and imports the primary address',async()=>{
+    const [server,single,empty]=await listVmrack(keys,signal,async()=>page([
+      {...row,network:{...row.network,private_ips:[{address:'10.0.0.1'}]},public_ips:['','203.0.113.5','203.0.113.6',' 2001:db8::1 ','2001:db8::1']},
+      {id:'23',public_ips:['203.0.113.1']},{id:'24',public_ips:['','bad'],private_ips:['10.0.0.1']}
+    ],3))
+    expect(server.additionalAddresses).toEqual(['203.0.113.5','2001:db8::1'])
+    expect(platformHost(server,'').address).toBe('203.0.113.6')
+    expect(single).toMatchObject({address:'203.0.113.1',additionalAddresses:[]})
+    expect(empty).toMatchObject({address:'',additionalAddresses:[]})
   })
   it('reads the documented top-level result, preserving numeric image IDs and optional totals',async()=>{
     const body='{"list":[{"id":"10","name":"web","image_id":2013000000000000001,"public_ips":["203.0.113.10"],"status":"7"}]}'

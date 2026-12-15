@@ -1,22 +1,36 @@
 import {createHash,createHmac,randomUUID} from 'node:crypto'
-import {validRecharge,type RechargeRecord} from '../shared/vmrackRecharge'
 import {isIP} from 'node:net'
-import type {VmrackKeys,VmrackServer,VmrackUserInfo,VmrackAccountSummary} from '../shared/vmrack'
+import {vmrackDev,type VmrackRegion,type VmrackKeys,type VmrackServer,type VmrackUserInfo,type VmrackAccountSummary} from '../shared/vmrack'
 
 export const vmrackDocument='vmrack-v1.json'
-const endpoint='https://openapi-la.vmrack.net'
+const production={openapi:'https://openapi-la.vmrack.net',api:'https://api.vmrack.net',sso:'https://sso.vmrack.net',console:'https://console.vmrack.net',website:'https://www.vmrack.net'}
+export function vmrackSites(region:VmrackRegion){
+  if(region==='la')return production
+  if(vmrackDev&&region==='la-test')return {
+    openapi:'http://openapi-la.global.test.com',api:'http://api.global.test.com',sso:'http://sso.global.test.com',
+    console:'http://console.global.test.com',website:'http://www.global.test.com'
+  }
+  throw new Error('当前版本不支持该 VMRack 环境')
+}
+export const vmrackAccountKey=({region,accessKey}:VmrackKeys)=>region+'/'+accessKey
 const listPath='/v1/cloud/servers'
 const limit=100
 const sha256=(value:string)=>createHash('sha256').update(value).digest('hex')
 const hmac=(key:Buffer|string,value:string)=>createHmac('sha256',key).update(value).digest()
 
 export function parseVmrackKeys(value:unknown):VmrackKeys {
+  const keys=storedKeys(value)
+  vmrackSites(keys.region)
+  return keys
+}
+// Retain hidden profiles on a production save without authorizing their use.
+function storedKeys(value:unknown):VmrackKeys {
   const keys=value as Partial<VmrackKeys>|null
-  if(keys?.region!=='la'||typeof keys.accessKey!=='string'||!/^[-A-Za-z0-9_]{1,128}$/.test(keys.accessKey)
+  if((keys?.region!=='la'&&keys?.region!=='la-test')||typeof keys.accessKey!=='string'||!/^[-A-Za-z0-9_]{1,128}$/.test(keys.accessKey)
     ||typeof keys.secretKey!=='string'||!/^\S{1,512}$/.test(keys.secretKey))throw new Error('请检查地域、Access Key ID 和 Secret Key')
   return {region:keys.region,accessKey:keys.accessKey,secretKey:keys.secretKey}
 }
-interface Profile extends VmrackKeys { revision:string; alias?:string; summary?:VmrackAccountSummary; transferToken?:string; purchaseOrderIds?:string[]; recharges?:RechargeRecord[] }
+interface Profile extends VmrackKeys { revision:string; alias?:string; summary?:VmrackAccountSummary; transferToken?:string }
 // Newly saved credentials are returned first after a successful connection.
 interface SavedAccounts { version:2; revision:string; accounts:Profile[] }
 const validRevision=(value:unknown):value is string=>typeof value==='string'&&/^[-a-f0-9]{36}$/.test(value)
@@ -36,11 +50,9 @@ export function newAccountCache({email,balanceCents,transferToken}:VmrackUserInf
 }
 function readProfile(value:Profile):Profile {
   if(!validRevision(value?.revision))throw new Error('VMRack 连接记录无效')
-  const {purchaseOrderIds,transferToken,recharges}=value
-  if(recharges!==undefined&&(!Array.isArray(recharges)||recharges.length>50||!recharges.every(validRecharge)))throw new Error('充值记录无效')
-  if(purchaseOrderIds!==undefined&&(!Array.isArray(purchaseOrderIds)||purchaseOrderIds.length>50||!purchaseOrderIds.every(id=>typeof id==='string'&&/^[1-9]\d{0,19}$/.test(id))))throw new Error('VMRack 订单记录无效')
+  const {transferToken}=value
   if(transferToken!==undefined&&typeof transferToken!=='string')throw new Error('VMRack 账号缓存无效')
-  return {...(recharges?{recharges}:{}),...(purchaseOrderIds?{purchaseOrderIds}:{}),...(transferToken!==undefined?{transferToken}:{}),...parseVmrackKeys(value),alias:aliasOf(value.alias),revision:value.revision,...(value.summary!==undefined?{summary:cachedSummary(value.summary)}:{})}
+  return {...(transferToken!==undefined?{transferToken}:{}),...storedKeys(value),alias:aliasOf(value.alias),revision:value.revision,...(value.summary!==undefined?{summary:cachedSummary(value.summary)}:{})}
 }
 export function readVmrackRecord(text:string|undefined):SavedAccounts {
   const value=text===undefined?null:JSON.parse(text)
@@ -51,7 +63,7 @@ export function readVmrackRecord(text:string|undefined):SavedAccounts {
   }
   if(value.version!==2||!validRevision(value.revision)||!Array.isArray(value.accounts))throw new Error('VMRack 账号列表无效')
   const accounts:Profile[]=value.accounts.map(readProfile)
-  if(new Set(accounts.map(a=>a.revision)).size!==accounts.length||new Set(accounts.map(a=>a.accessKey)).size!==accounts.length)
+  if(new Set(accounts.map(a=>a.revision)).size!==accounts.length||new Set(accounts.map(vmrackAccountKey)).size!==accounts.length)
     throw new Error('VMRack 账号记录重复')
   return {version:2,revision:value.revision,accounts}
 }
@@ -59,11 +71,11 @@ export function makeProfile(input:unknown,saved:SavedAccounts):Profile {
   const keys=parseVmrackKeys(input)
   const previous=saved.accounts.find(a=>a.region===keys.region&&a.accessKey===keys.accessKey)
   const alias=aliasOf((input as Profile).alias)||previous?.alias
-  return {...(previous?.recharges?{recharges:previous.recharges}:{}),...(previous?.purchaseOrderIds?{purchaseOrderIds:previous.purchaseOrderIds}:{}),...keys,alias,revision:previous?.revision??randomUUID()}
+  return {...keys,alias,revision:previous?.revision??randomUUID()}
 }
 export function savedProfile(saved:SavedAccounts,id:unknown):Profile {
   const profile=saved.accounts.find(account=>account.revision===id)
-  if(!profile)throw new Error('找不到已保存的 VMRack 账号')
+  if(!profile||(!vmrackDev&&profile.region!=='la'))throw new Error('找不到已保存的 VMRack 账号')
   return profile
 }
 export function saveAccount(saved:SavedAccounts,profile:Profile):SavedAccounts {
@@ -84,38 +96,48 @@ export function connectionInfo(profile:Profile) {
   return {...(profile.summary?{summary:cachedSummary(profile.summary)}:{}),revision:profile.revision,region:profile.region,alias:profile.alias??'',maskedAccessKey:masked,account:profile.alias?profile.alias+' · '+masked:masked}
 }
 export function accountInfo(saved:SavedAccounts) {
-  return {revision:saved.revision,accounts:saved.accounts.map(connectionInfo)}
+  return {revision:saved.revision,accounts:saved.accounts.filter(a=>vmrackDev||a.region==='la').map(connectionInfo)}
 }
 export function signList(keys:VmrackKeys,offset:number,now=new Date()) {
-  const url=new URL(listPath,endpoint)
+  const url=new URL(listPath,vmrackSites(keys.region).openapi)
   url.search=new URLSearchParams({limit:String(limit),offset:String(offset),order:'asc',sort:'created_at'}).toString()
   return signRequest(keys,url,now)
 }
-function signRequest(keys:VmrackKeys,url:URL,now=new Date(),method:"GET"|"PUT"|"POST"="GET",body=""){
+function signRequest(keys:VmrackKeys,url:URL,now=new Date(),method:"GET"|"PUT"|"POST"|"DELETE"="GET",body=""){
   const date=now.toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'')
-  const day=date.slice(0,8), scope=[day,keys.region,'v3','vm4_request'].join('/')
+  // Both LA endpoints use the same signing region. The host is signed separately.
+  const signingRegion='la'
+  const day=date.slice(0,8), scope=[day,signingRegion,'v3','vm4_request'].join('/')
   const payloadHash=sha256(body), signed='host;x-vm-content-sha256;x-vm-date'
   const canonical=[method,url.pathname,url.search.slice(1),'host:'+url.host,'x-vm-content-sha256:'+payloadHash,'x-vm-date:'+date,'',signed,payloadHash].join('\n')
-  const key=hmac(hmac(hmac(hmac('VM4'+keys.secretKey,day),keys.region),'v3'),'vm4_request')
+  const key=hmac(hmac(hmac(hmac('VM4'+keys.secretKey,day),signingRegion),'v3'),'vm4_request')
   const signature=hmac(key,['VM4-HMAC-SHA256',date,scope,sha256(canonical)].join('\n')).toString('hex')
   return {url,headers:{'x-vm-date':date,'x-vm-content-sha256':payloadHash,Authorization:'VM4-HMAC-SHA256 Credential='+keys.accessKey+'/'+scope+', SignedHeaders='+signed+', Signature='+signature}}
 }
 const record=(value:unknown):Record<string,unknown>=>typeof value==='object'&&value!==null&&!Array.isArray(value)?value as Record<string,unknown>:{}
 const label=(value:unknown)=>typeof value==='string'?value.trim().slice(0,256):''
-function normalize(value:unknown):VmrackServer {
+export function normalizeServer(value:unknown,region:VmrackRegion='la'):VmrackServer {
   const row=record(value), raw=row.id
   if(!(typeof raw==='string'&&raw.trim()!=='')&&!(typeof raw==='number'&&Number.isSafeInteger(raw)&&raw>0))
     throw new Error('平台实例 ID 无效，大整数 ID 需以字符串返回')
   const network=record(row.network)
-  const entries=Array.isArray(network.public_ips)?network.public_ips.map(record).filter(ip=>isIP(label(ip.address))):[]
-  const main=entries.find(ip=>ip.is_main===true)
-  const addresses=Array.isArray(row.public_ips)?row.public_ips.map(label):[]
-  const address=label(main?.address)||addresses.find(ip=>isIP(ip))||label(entries[0]?.address)
+  function publicIps(raw:unknown){
+    if(!Array.isArray(raw))return []
+    return raw.map(item=>{
+      const ip=record(item)
+      return {address:label(ip.address??item),main:ip.is_main===true}
+    }).filter(ip=>isIP(ip.address))
+  }
+  const entries=publicIps(network.public_ips),legacy=publicIps(row.public_ips)
+  const ips=[...entries,...legacy]
+  const address=ips.find(ip=>ip.main)?.address||legacy[0]?.address||entries[0]?.address||''
+  const additionalAddresses=[...new Set(ips.map(ip=>ip.address))].filter(ip=>ip!==address)
   // Deterministic local UUID keeps a refreshed or concurrently imported instance linked.
-  const hex=sha256('vmrack/la/'+raw)
+  const hex=sha256('vmrack/'+region+'/'+raw)
   const id=[hex.slice(0,8),hex.slice(8,12),'8'+hex.slice(13,16),'a'+hex.slice(17,20),hex.slice(20,32)].join('-')
-  return {id,name:label(row.name)||String(raw),address,
-    imageId:label(row.image_id),status:Number(row.status)||0}
+  return {id,serverId:String(raw),name:label(row.name)||String(raw),address,additionalAddresses,
+    ...(label(row.region_name)?{regionName:label(row.region_name)}:{}),...(label(row.os_name)?{osName:label(row.os_name)}:{}),
+    imageId:label(row.image_id),status:Number(row.status)||0,...(row.region_id?{regionId:String(row.region_id)}:{})}
 }
 // Only expose the provider's short explanation, never the full response body.
 export class VmrackResponseError extends Error {}
@@ -155,7 +177,7 @@ async function readResult(response:Response,kind:'servers'|'account'|'resource'|
   try{
     // Some responses encode 64-bit image IDs as JSON numbers. Preserve the wire digits.
     parsed=JSON.parse(body,(key,value,context?:{source:string})=>
-      (key==='image_id'||((kind==='resource'||kind==='purchase'||kind==='quote')&&(key==='id'||key.endsWith('_id')))||((kind==='purchase'||kind==='quote')&&(['amount','total','subtotal','discount'].includes(key)||!Number.isSafeInteger(value))))&&typeof value==='number'?context?.source??(Number.isSafeInteger(value)?String(value):''):value)
+      (key==='image_id'||key==='region_id'||((kind==='resource'||kind==='purchase'||kind==='quote')&&(key==='id'||key.endsWith('_id')))||((kind==='purchase'||kind==='quote')&&(['amount','total','subtotal','discount'].includes(key)||!Number.isSafeInteger(value))))&&typeof value==='number'?context?.source??(Number.isSafeInteger(value)?String(value):''):value)
   }catch{throw responseError()}
   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw responseError()
   const envelope=record(parsed)
@@ -170,13 +192,13 @@ async function readResult(response:Response,kind:'servers'|'account'|'resource'|
   if(kind==='account'){
     // All three fields are optional. Never forward raw account responses in errors.
     if(Object.keys(fields).length&&!['email','balance','transfer_token'].some(key=>Object.hasOwn(fields,key)))throw responseError()
-  }else if(kind!=='edit'&&kind!=='purchase'&&kind!=='quote'&&!wrapped&&!Array.isArray(fields.list)&&!Object.hasOwn(fields,'total'))throw responseError()
+  }else if(kind!=='edit'&&kind!=='purchase'&&kind!=='quote'&&!wrapped&&!(kind==='resource'&&(fields.server||fields.security_group||fields.disk))&&!Array.isArray(fields.list)&&!Object.hasOwn(fields,'total'))throw responseError()
   if(kind==='edit'&&Object.keys(fields).length&&!['security_group','key_pair','snapshot','rule'].some(k=>Object.hasOwn(fields,k)))throw responseError()
   return fields
 }
-async function request({url,headers}:ReturnType<typeof signRequest>,signal:AbortSignal,send:typeof fetch,body?:string,method:"PUT"|"POST"="PUT"){
+async function request({url,headers}:ReturnType<typeof signRequest>,signal:AbortSignal,send:typeof fetch,body?:string,method:"PUT"|"POST"|"DELETE"="PUT"){
   signal.throwIfAborted()
-  try{return await send(url,{...(body===undefined?{headers}:{method,body,headers:{...headers,'content-type':'application/json'}}),redirect:'error',signal})}
+  try{return await send(url,{...(method==='DELETE'?{method,headers}:body===undefined?{headers}:{method,body,headers:{...headers,'content-type':'application/json'}}),redirect:'error',signal})}
   catch(error){
     signal.throwIfAborted()
     if(error instanceof Error&&error.cause instanceof Error)throw new Error(error.message+' · '+error.cause.message)
@@ -184,7 +206,7 @@ async function request({url,headers}:ReturnType<typeof signRequest>,signal:Abort
   }
 }
 export async function getVmrackUserInfo(keys:VmrackKeys,signal:AbortSignal,send:typeof fetch=fetch):Promise<VmrackUserInfo>{
-  const signed=signRequest(keys,new URL('/v1/cloud/user/info',endpoint))
+  const signed=signRequest(keys,new URL('/v1/cloud/user/info',vmrackSites(keys.region).openapi))
   const data=await readResult(await request(signed,signal,send),'account',keys)
   function field(key:string){
     const value=data[key]
@@ -200,37 +222,38 @@ export async function listVmrack(keys:VmrackKeys,signal:AbortSignal,send:typeof 
   return collectPages(async offset=>{
     const signed=signList(keys,offset)
     return readResult(await request(signed,signal,send),'servers',keys)
-  },normalize)
+  },item=>normalizeServer(item,keys.region))
 }
 export async function purchaseRequest(keys:VmrackKeys,path:string,signal:AbortSignal,send:typeof fetch,fields?:Record<string,unknown>){
   const body=fields===undefined?undefined:JSON.stringify(fields)
-  const signed=signRequest(keys,new URL(path,endpoint),new Date(),body===undefined?'GET':'POST',body)
+  const signed=signRequest(keys,new URL(path,vmrackSites(keys.region).openapi),new Date(),body===undefined?'GET':'POST',body)
   return readResult(await request(signed,signal,send,body,'POST'),path.startsWith('/v1/cloud/quotes/')?'quote':'purchase',keys,fields?.password)
 }
 // The storefront is public and hosted separately from the signed account API.
-export async function storefrontCatalog(which:'vpsProducts'|'metalProducts'|'lines',signal:AbortSignal,send:typeof fetch){
+export async function storefrontCatalog(keys:VmrackKeys,which:'vpsProducts'|'metalProducts'|'lines',signal:AbortSignal,send:typeof fetch){
   const path={vpsProducts:'/v1/product/product/compute/list?offset=0&limit=500',metalProducts:'/v1/product/product/baremetal/list?offset=0&limit=500',lines:'/v1/bandwidth_type/list'}[which]
-  const data=await storefrontRead(path,signal,send)
+  const data=await storefrontRead(keys,path,signal,send)
   return Array.isArray(data?.list)?data.list.map(record):[]
 }
-async function storefrontRead(path:string,signal:AbortSignal,send:typeof fetch){
+async function storefrontRead(keys:VmrackKeys,path:string,signal:AbortSignal,send:typeof fetch){
   const deadline=AbortSignal.any([signal,AbortSignal.timeout(6000)])
-  try{return await readResult(await send('https://api.vmrack.net'+path,{method:'GET',credentials:'omit',redirect:'error',signal:deadline}),'resource')}
+  try{return await readResult(await send(vmrackSites(keys.region).api+path,{method:'GET',credentials:'omit',redirect:'error',signal:deadline}),'resource')}
   catch{signal.throwIfAborted();return undefined}
 }
-export async function storefrontTrafficSteps(region:string,id:string,signal:AbortSignal,send:typeof fetch){
+export async function storefrontTrafficSteps(keys:VmrackKeys,region:string,id:string,signal:AbortSignal,send:typeof fetch){
   const params=new URLSearchParams({region_id:region,bandwidth_type_id:id})
-  const data=await storefrontRead('/v1/product/product/bandwidth?'+params,signal,send)
+  const data=await storefrontRead(keys,'/v1/product/product/bandwidth?'+params,signal,send)
   const info=record(data?.info)
   if(info.region_id!==region||info.bandwidth_type_id!==id||!Array.isArray(info.traffic_steps))return []
   const steps=info.traffic_steps.map(record).map(s=>({traffic:Number(s.traffic),bandwidth:Number(s.bandwidth)}))
   return steps.every(s=>Number.isSafeInteger(s.traffic)&&s.traffic>0&&Number.isSafeInteger(s.bandwidth)&&s.bandwidth>0)
     ?steps.sort((a,b)=>a.traffic-b.traffic):[]
 }
-export async function resourceRequest(keys:VmrackKeys,path:string,signal:AbortSignal,send:typeof fetch,body?:string,method:"PUT"|"POST"="PUT"){
-  const url=new URL(path,endpoint)
-  const signed=signRequest(keys,url,new Date(),body===undefined?'GET':method,body)
-  return readResult(await request(signed,signal,send,body,method),body===undefined?'resource':'edit',keys)
+export async function resourceRequest(keys:VmrackKeys,path:string,signal:AbortSignal,send:typeof fetch,body?:string,method:"PUT"|"POST"|"DELETE"="PUT",password?:string){
+  const url=new URL(path,vmrackSites(keys.region).openapi)
+  const read=body===undefined&&method!=='DELETE'
+  const signed=signRequest(keys,url,new Date(),read?'GET':method,body)
+  return readResult(await request(signed,signal,send,body,method),read?'resource':'edit',keys,password)
 }
 export async function collectPages<T extends {id:string}>(page:(offset:number)=>Promise<Record<string,unknown>>,normalize:(row:unknown)=>T){
   const servers=new Map<string,T>()

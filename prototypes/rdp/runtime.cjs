@@ -44,25 +44,47 @@ function restoreSessionWindow() {
 function inputFocused(session) {
   return !session.modal && active(session) && session.state === 'connected' && (process.platform === 'win32' ? session.inputCaptured === true : session.focused && window.isFocused())
 }
+function nativeClipboardAllowed(session) {
+  return controls && !session.localInputReleased && !session.inputBlocked && !session.modal &&
+    (session.state === 'connecting' || session.state === 'connected') && active(session) && workspaceFocused(session)
+}
 function refreshInputRouting() {
   const session = sessions.get(selectedSessionId)
   const captured = Boolean(session && inputFocused(session))
   if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.setIgnoreMenuShortcuts?.(captured)
-  const explicit = session && session.dropAuthorized === true && active(session) && window.isFocused()
-  clipboardController?.activate(captured || explicit ? session : null)
+  const explicit = session && explicitClipboardAllowed(session)
+  const clipboardActive = session && (explicit || (controls ? nativeClipboardAllowed(session) : captured))
+  clipboardController?.activate(clipboardActive ? session : null)
 }
-function clipboardNotice(session, code) {
-  const message = {
+function explicitClipboardAllowed(session) {
+  return session.dropAuthorized === true && active(session) && !session.inputBlocked && workspaceFocused(session)
+}
+function clipboardMessage(code) {
+  return {
+    'clipboard-inactive': '远程桌面未在前台，请回到当前会话后重试。',
+    'clipboard-cancelled': '剪贴板操作已取消，请回到当前会话后重试。',
+    'clipboard-busy': '上一次剪贴板操作还未结束，请稍后重试。',
+    'clipboard-invalid-files': '无法读取所选文件，请检查文件名、路径、访问权限和符号链接。',
+    'clipboard-files-unavailable': 'Windows 未能同步文件，请检查远程桌面是否允许文件和剪贴板重定向。',
+    'clipboard-write-failed': '无法写入本机剪贴板，请关闭占用剪贴板的程序后重试。',
+    'clipboard-interface-unavailable': 'Windows 远程桌面控件的剪贴板接口不可用，请重新连接。',
+    'clipboard-sync-failed': 'Windows 远程桌面控件同步剪贴板失败，请重新连接并检查剪贴板重定向策略。',
+    'clipboard-focus-required': '远程桌面未获得键盘焦点或仍有按键按下。请松开按键，在远端目标文件夹按 Ctrl+V。',
+    'clipboard-paste-failed': 'Windows 控件未能发送 Ctrl+V，请在远端目标窗口手动粘贴。',
     'clipboard-local-changed': '本机剪贴板已变化，已取消本次操作并保留新内容，请重试。',
     'clipboard-too-large': '文件清单或大小超过本次传输限制。',
     'clipboard-generation-changed': '远端复制内容已变化，请重新复制后重试。',
     'clipboard-not-ready': 'Windows 剪贴板同步未就绪，请检查远程桌面是否允许剪贴板重定向后重试。',
-    'clipboard-unsupported': '当前系统或远端策略不支持这项剪贴板操作。',
+    'clipboard-grant-timeout': '未能取得前台剪贴板授权，请点击远程桌面后重试。',
+    'clipboard-unsupported': controls ? '无法安全切换 Windows 原生剪贴板，已禁用此会话的剪贴板重定向。' : '当前系统或远端策略不支持这项剪贴板操作。',
     'clipboard-timeout': '剪贴板或文件传输超时，请检查连接后重试。'
   }[code] || '剪贴板或文件传输未完成，请检查连接后重试。'
-  emit({ id: session.id, type: 'clipboard-status', state: 'error', message })
+}
+function clipboardNotice(session, code) {
+  emit({ id: session.id, type: 'clipboard-status', state: 'error', message: clipboardMessage(code) })
 }
 const messages = {
+  'clipboard-isolation-failed': '无法确认已暂停 Windows 剪贴板同步，已断开此会话以保护本机剪贴板。',
   'backend-unavailable': '尚未构建当前平台的原生 RDP 后端。',
   'certificate-required': '服务器证书需要验证，连接未继续。',
   'certificate-confirmation': '请在系统证书窗口中确认服务器身份。',
@@ -170,7 +192,7 @@ function abort(session, code) {
   session.files?.cancel(); session.fileSave?.abort(); clipboardController?.disposeSession(session); fileDrags?.cancelSession(session.id)
   session.closing = true
   session.certAbort?.abort()
-  clearTimeout(session.connectTimer); clearTimeout(session.frameTimer)
+  clearTimeout(session.connectTimer); clearTimeout(session.frameTimer); clearTimeout(session.pauseTimer)
   sessions.delete(session.id)
   if (selectedSessionId === session.id) selectedSessionId = null
   session.child.stdin.destroy()
@@ -192,6 +214,9 @@ function ack(session, seq) {
   send(session, { type: 'frame-ack', seq })
 }
 function hide(session) {
+  session.dropAuthorized = false
+  session.finishDropFocus?.()
+  session.cancelClipboardWait?.()
   keepDrawing(session, false)
   session.desktopFocused = false
   controls?.hide(session.id)
@@ -211,7 +236,7 @@ function stop(session, announce = true) {
   send(session, { type: 'disconnect' })
   session.closing = true
   session.certAbort?.abort()
-  clearTimeout(session.connectTimer); clearTimeout(session.frameTimer)
+  clearTimeout(session.connectTimer); clearTimeout(session.frameTimer); clearTimeout(session.pauseTimer)
   session.child.stdin.end()
   session.killTimer = setTimeout(() => session.child.kill('SIGKILL'), 2000)
   session.killTimer.unref()
@@ -235,6 +260,9 @@ function applyBounds(session) {
   // permission without programmatically stealing focus from local toolbar buttons.
   const visible = displayed(session)
   keepDrawing(session, visible)
+  // The first focused bounds starts Connect synchronously in the helper.
+  // Deliver the foreground grant first so CLIPRDR starts in automatic mode.
+  if (controls && visible && session.state === 'connecting') refreshInputRouting()
   const focused = visible && (process.platform === 'win32' || !obstructed && session.focused && window.isFocused())
   sendBounds(session, visible, focused)
   syncControls(session)
@@ -289,23 +317,54 @@ async function confirmPendingCertificate() {
 }
 function nativeEvent(session, event) {
   if (!event || typeof event !== 'object' || session.closing) return
+  if (controls && event.type === 'clipboard-paused') {
+    if (session.pauseRequest && session.pauseRequest === event.request) {
+      clearTimeout(session.pauseTimer)
+      session.pauseRequest = null
+    }
+    return
+  }
   if (controls && event.type === 'desktop-focus') {
     session.desktopFocused = event.focused === true && active(session) && !session.inputBlocked
     if (!session.desktopFocused) session.inputCaptured = false
+    else session.finishDropFocus?.()
     refreshInputRouting()
     return
   }
   if (event.type === 'file-channel') { session.files?.observe(event.packet); return }
   if (event.type === 'input-released' || event.type === 'input-captured' || event.type === 'input-capture-lost') {
     session.inputCaptured = event.type === 'input-captured' && !session.inputBlocked && active(session)
+    // Activation can precede selection or be missed while restoring an owned
+    // HWND. Trust only a fresh foreground check by the selected helper.
+    if (session.inputCaptured && event.desktopFocused === true) session.desktopFocused = true
+    if (event.type === 'input-released') session.localInputReleased = true
+    if (session.inputCaptured) session.localInputReleased = false
     if (!session.inputCaptured) session.focused = false
     if (event.type === 'input-released') emit({ id: session.id, type: event.type })
     refreshInputRouting()
-  } else if (event.type === 'local-files-dropped') {
-    if (active(session) && !suspended) void dropFiles(session, event.paths).catch(() => clipboardNotice(session))
+  } else if (controls && event.type === 'clipboard-progress') {
+    const stages = {
+      published: '本机格式已提交给控件',
+      'file-auto': '文件清单已写入，等待自动同步',
+      'remote-update': '控件已更新本机剪贴板',
+      'paste-pending': '等待前台授权或格式同步',
+      'native-paste': 'Ctrl+V 交由系统控件处理',
+      'paste-sent': 'Ctrl+V 已提交给控件',
+      'clipboard-interface-unavailable': '无手动接口，使用自动同步',
+      'clipboard-controller-unavailable': '未取得剪贴板控制器，使用自动同步',
+      'clipboard-query-failed': '手动同步查询失败，使用自动同步',
+      'clipboard-manual-unavailable': '手动补发不可用，使用自动同步',
+      'clipboard-sync-failed': '手动补发失败，使用自动同步',
+      'clipboard-cancelled': '同步已取消'
+    }
+    if (typeof event.stage === 'string' && Object.hasOwn(stages, event.stage))
+      emit({ id: session.id, type: 'metrics', metrics: { clipboardProgress: stages[event.stage] } })
   } else if (event.type === 'clipboard-capabilities') {
-    session.clipboardCapabilities = { text: event.text === true, files: event.files === true, manualSync: event.manualSync === true, nativeDrop: event.nativeDrop === true }
-    emit({ id: session.id, type: 'metrics', metrics: { clipboardText: event.text === true, clipboardFiles: event.files === true, manualClipboardSync: event.manualSync === true, nativeFileDrop: event.nativeDrop === true } })
+    session.clipboardCapabilities = { text: event.text === true, files: event.files === true, active: event.active === true, nativeSync: event.nativeSync === true }
+    const pauses = { focus:'窗口失焦', hidden:'会话隐藏', blocked:'弹窗打开', locked:'工作区锁定', released:'已释放输入', waiting:'等待前台授权' }
+    const clipboardPause = !event.active && typeof event.pausedBy === 'string' && Object.hasOwn(pauses, event.pausedBy) ? pauses[event.pausedBy] : null
+    emit({ id: session.id, type: 'metrics', metrics: { clipboardText: event.text === true, clipboardFiles: event.files === true, nativeClipboard: event.nativeSync === true, clipboardActive: event.active === true, clipboardPause } })
+    session.checkClipboard?.()
   } else if (typeof event.type === 'string' && event.type.startsWith('clipboard-')) {
     void Promise.resolve(clipboardController?.observe(session, event)).catch(() => clipboardNotice(session))
   } else if (event.type === 'frame') {
@@ -335,8 +394,20 @@ function setSuspended(value) {
   if (suspended === value) return
   if (value) restoreSessionWindow()
   suspended = value
+  if (value && controls) refreshInputRouting()
   for (const session of sessions.values()) {
-    send(session, { type: 'suspend', locked: value })
+    // A hung STA (for example delayed file rendering) must not silently
+    // keep its system clipboard subscription after the workspace locks.
+    if (value && controls && (session.state === 'connecting' || session.state === 'connected')) {
+      const request = randomUUID()
+      clearTimeout(session.pauseTimer)
+      session.pauseRequest = request
+      session.pauseTimer = setTimeout(() => {
+        if (session.pauseRequest === request) abort(session, 'clipboard-isolation-failed')
+      }, 2000)
+      session.pauseTimer.unref?.()
+      send(session, { type: 'suspend', locked: true, request })
+    } else send(session, { type: 'suspend', locked: value })
     if (value) { session.certAbort?.abort('locked'); hide(session) }
     applyBounds(session)
   }
@@ -345,18 +416,57 @@ function setSuspended(value) {
   if (value) { fileDrags?.dispose(); for (const session of sessions.values()) { session.files?.cancel(); session.fileSave?.abort(); clipboardController?.cancelPending?.(session) } }
   refreshInputRouting()
 }
-async function dropFiles(session, paths) {
-  if (!active(session) || suspended) throw new Error('inactive-session')
+function waitForClipboard(session, visibleOnly = false) {
+  return new Promise((resolve, reject) => {
+    const finish = code => {
+      clearTimeout(timer)
+      session.checkClipboard = session.cancelClipboardWait = null
+      if (code) reject(Object.assign(new Error(code), { code }))
+      else resolve()
+    }
+    const timer = setTimeout(() => finish('clipboard-grant-timeout'), 2000)
+    session.cancelClipboardWait = () => finish('clipboard-cancelled')
+    session.checkClipboard = () => {
+      if (selectedSessionId !== session.id || session.closing || suspended || obstructed) return finish('clipboard-inactive')
+      if (visibleOnly) { if (active(session)) finish(); return }
+      if (!explicitClipboardAllowed(session)) return finish('clipboard-inactive')
+      if (session.clipboardCapabilities?.nativeSync === false) return finish('clipboard-unsupported')
+      if (session.clipboardCapabilities?.active) finish()
+    }
+    session.checkClipboard()
+  })
+}
+async function dropFiles(session, paths, plugin = false) {
+  if (!active(session) || session.state !== 'connected' || session.inputBlocked) throw Object.assign(new Error('inactive-session'), { code: 'clipboard-inactive' })
+  if (session.dropAuthorized || session.checkClipboard) throw Object.assign(new Error('clipboard-busy'), { code: 'clipboard-busy' })
   // A native/DOM drop is an explicit per-session user gesture even while the
   // source file manager still owns OS keyboard focus.
   session.dropAuthorized = true
-  window.focus?.()
-  clipboardController.activate(session)
   try {
-    await clipboardController.toRemote(session, paths)
-    if (!active(session) || suspended || session.closing) throw new Error('inactive-session')
-    if (!send(session, { type: 'key', action: 'paste' })) throw new Error('paste-failed')
-    emit({ id: session.id, type: 'clipboard-status', state: 'ready', message: '文件已交给远端当前窗口粘贴。' })
+    if (controls) emit({ id: session.id, type: 'metrics', metrics: { clipboardProgress: '已收到文件，等待前台授权' } })
+    if (!workspaceFocused(session) && !plugin) window.focus?.()
+    if (controls && !plugin && !workspaceFocused(session)) {
+      // OLE can finish before the window manager delivers activation.
+      await new Promise(resolve => {
+        const finish = () => {
+          clearTimeout(timeout)
+          window.removeListener('focus', finish)
+          session.finishDropFocus = null
+          resolve()
+        }
+        const timeout = setTimeout(finish, 750)
+        session.finishDropFocus = finish
+        window.once('focus', finish)
+      })
+    }
+    if (!explicitClipboardAllowed(session)) throw Object.assign(new Error('inactive-session'), { code: 'clipboard-inactive' })
+    clipboardController.activate(session)
+    if (controls) await waitForClipboard(session)
+    if (plugin) await clipboardController.offerPlugin(session, paths[0])
+    else await clipboardController.toRemote(session, paths)
+    if (!explicitClipboardAllowed(session) || session.closing) throw Object.assign(new Error('inactive-session'), { code: 'clipboard-inactive' })
+    await clipboardController.pasteFiles(session, plugin)
+    if (!plugin) emit({ id: session.id, type: 'clipboard-status', state: 'ready', message: controls ? '已发送 Ctrl+V，请在远端目标文件夹确认。' : '已提交文件粘贴指令。' })
   } finally { session.dropAuthorized = false; refreshInputRouting() }
 }
 const handlers = new Map(), listeners = []
@@ -370,7 +480,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   }
   clipboardController = createClipboardController({
     clipboard, filesNative, send, platform: process.platform, stagingRoot: join(dataPath, 'clipboard-files'),
-    isAllowed: session => !session.closing && (inputFocused(session) || session.dropAuthorized === true && active(session) && window.isFocused()),
+    isAllowed: session => !session.closing && ((controls ? nativeClipboardAllowed(session) : inputFocused(session)) || explicitClipboardAllowed(session)),
     emit(event) {
       const session = sessions.get(event.id)
       if (!session) return
@@ -388,7 +498,8 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   
   listen(window, 'blur', () => {
     for (const session of sessions.values()) {
-      session.inputCaptured = false
+      // A late Chromium blur must not revoke an already focused native desktop.
+      if (!controls || !session.desktopFocused) session.inputCaptured = false
       if (controls) {
         if (active(session)) send(session, { type: 'sync-focus' })
       } else {
@@ -543,6 +654,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
       startupCovered, controls: floating, modal })
     applyBounds(session)
     refreshInputRouting()
+    session.checkClipboard?.()
   }, true)
   register('close', id => { if (sessions.has(id)) stop(sessions.get(id)) }, true)
   register('suspend', value => { if (typeof value?.locked !== 'boolean') throw new Error('invalid-suspend'); setSuspended(value.locked) }, true)
@@ -573,7 +685,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   register('release-input', id => { if (sessions.has(id)) { const session = sessions.get(id); session.inputCaptured = false; session.focused = false; send(session, { type: 'release-input' }); refreshInputRouting() } }, true)
   register('clipboard', async value => {
     const session = find(value?.id)
-    if (!['copy-intent', 'to-remote', 'to-local'].includes(value.action)) throw new Error('invalid-clipboard-action')
+    if (controls || !['copy-intent', 'to-remote', 'to-local'].includes(value.action)) throw new Error('invalid-clipboard-action')
     if (!active(session) || session.state !== 'connected') throw new Error('inactive-session')
     session.dropAuthorized = true
     clipboardController.activate(session)
@@ -628,21 +740,40 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     if (session.state !== 'connected' || session.closing) throw new Error('远程桌面连接已关闭')
     const canSend = () => !disposed && !suspended && !obstructed && !window.isDestroyed() && window.isFocused() &&
       session.state === 'connected' && !session.closing && ![...sessions.values()].some(active)
-    if (!canSend()) throw new Error('请在文件栏中发送插件')
-    if (session.clipboardCapabilities?.files === false) throw new Error('此会话未启用文件剪贴板')
+    if (!controls && !canSend()) throw new Error('请在文件栏中发送插件')
+    if (!controls && session.clipboardCapabilities?.files === false) throw new Error('此会话未启用文件剪贴板')
     if (session.sendingPlugin) throw new Error('正在发送插件')
     session.sendingPlugin = true
     try {
+      if (controls) {
+        if (selectedSessionId !== session.id || !workspaceFocused(session) || session.checkClipboard || session.dropAuthorized) throw new Error('请先打开对应的远程桌面')
+        if (!active(session)) await waitForClipboard(session, true)
+        return await dropFiles(session, [value.path], true)
+      }
       await clipboardController.offerPlugin(session, value.path)
-      if (!canSend() || !send(session, { type: 'key', action: 'paste-plugin' })) throw new Error('插件粘贴已取消')
+      if (!canSend()) throw new Error('插件粘贴已取消')
+      await clipboardController.pasteFiles(session, true)
+    } catch (error) {
+      if (error.code === 'clipboard-invalid-files') throw new Error('无法读取本机随附的 TermDeskFiles.exe，请检查安装文件或重新安装 TermDesk。')
+      if (error.code) throw new Error(clipboardMessage(error.code))
+      throw error
     } finally { session.sendingPlugin = false }
   })
-  register('drop-files', value => dropFiles(find(value?.id), value.paths))
+  register('drop-files', value => {
+    if (controls) throw new Error('Windows 远程桌面已禁用拖入，请使用 Ctrl+C 和 Ctrl+V。')
+    return sendLocalFiles(value)
+  })
+  // This internal method is only called by main-process file actions.
+  register('send-local-files', sendLocalFiles)
+  async function sendLocalFiles(value) {
+    try { await dropFiles(find(value?.id), value.paths) }
+    catch (error) { throw new Error(clipboardMessage(error.code)) }
+  }
   function startFileDrag(id) {
     try {
       const session = find(id)
       if (!active(session) || session.state !== 'connected' || suspended) throw new Error('inactive-session')
-      if (process.platform === 'win32') send(session, { type: 'clipboard-drag' })
+      if (process.platform === 'win32') send(session, { type: 'clipboard-drag', request: randomUUID() })
       else {
         session.dropAuthorized = true
         clipboardController.activate(session)

@@ -231,6 +231,75 @@ def match_ssh(ctap, request, serial=None):
     raise UserError("当前 YubiKey 未匹配这台主机的登录钥匙")
 
 
+def check_management(ctap):
+    if not CredentialManagement.is_supported(ctap.info):
+        raise UserError("此钥匙不支持列出驻留凭据")
+    if not ctap.info.options.get("clientPin"):
+        raise UserError("请先在 Yubico Authenticator 中设置 FIDO2 PIN")
+
+
+def management_devices(devices):
+    # A single key may be visible via both PC/SC and HID. Prefer the first
+    # usable connection and keep that handle for the entire operation.
+    available = {}
+    failure = None
+    for device in devices:
+        try:
+            serial = device_serial(device)
+            if not serial:
+                raise UserError("无法读取 YubiKey 序列号，请检查设备接口后重新读取")
+            if serial not in available:
+                ctap = Ctap2(device)
+                check_management(ctap)
+                available[serial] = (device, ctap)
+        except UserError as error:
+            failure = error
+        except Exception:
+            failure = UserError("无法访问 YubiKey，请检查设备和 FIDO2 接口后重新读取")
+    if not available:
+        raise failure or UserError("未检测到可用的 YubiKey")
+    return available
+
+
+def send_devices(available):
+    if not available:
+        raise UserError("YubiKey 已断开，请重新插入后再试")
+    sys.stdout.buffer.write(json.dumps({"serials": sorted(available)}).encode("ascii") + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def wait_for_pin(available):
+    """Only authenticate the exact device chosen in this prompt."""
+    send_devices(available)
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            raise UserError("已取消 YubiKey 操作")
+        fields = json.loads(line)
+        if fields.get("check"):
+            before = len(available)
+            for serial, (_, ctap) in list(available.items()):
+                try:
+                    ctap.get_info()
+                except Exception:
+                    del available[serial]
+            if len(available) != before:
+                send_devices(available)
+            continue
+        serial = fields.get("serial")
+        if type(serial) is not int or serial not in available:
+            raise UserError("所选 YubiKey 已不可用，请重新读取钥匙")
+        device, ctap = available[serial]
+        try:
+            if device_serial(device) != serial:
+                raise UserError("YubiKey 已更换，请重新读取钥匙")
+        except UserError:
+            raise
+        except Exception:
+            raise UserError("YubiKey 已断开，请重新插入后再试")
+        return ctap, serial, fields
+
+
 def manage(ctap, request, serial=None):
     if request["action"] == "match":
         return match_ssh(ctap, request, serial)
@@ -238,10 +307,7 @@ def manage(ctap, request, serial=None):
         return {"deviceReady": True}
     if request["action"] == "sign":
         return sign_ssh(ctap, request)
-    if not CredentialManagement.is_supported(ctap.info):
-        raise UserError("此钥匙不支持列出驻留凭据")
-    if not ctap.info.options.get("clientPin"):
-        raise UserError("请先在 Yubico Authenticator 中设置 FIDO2 PIN")
+    check_management(ctap)
     client = ClientPin(ctap)
     pin = request["pin"]
 
@@ -278,40 +344,53 @@ def manage(ctap, request, serial=None):
         raise UserError("凭据已创建，请重新读取 YubiKey 查看")
 
 
-def open_device(stack):
+def open_devices(stack, multiple=False):
+    if sys.platform == "win32":
+        # Isolated Python (-I) excludes the script directory from sys.path.
+        import runpy
+        module = runpy.run_path(os.path.join(os.path.dirname(__file__), "windows_reader.py"))
+        last = None
+
+        def progress(stage):
+            nonlocal last
+            if last != stage:
+                print(stage, file=sys.stderr, flush=True)
+                last = stage
+
+        return module["open_windows_devices"](stack, progress, UserError, multiple)
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
-        # Windows reserves USB HID FIDO access for elevated processes. Newer
-        # YubiKeys also expose CTAP over the OS smart card interface.
         devices = []
-        if sys.platform == "win32":
-            from fido2.pcsc import CtapPcscDevice
-            devices = list(CtapPcscDevice.list_devices("Yubico"))
-        if not devices:
-            for device in CtapHidDevice.list_devices():
-                if device.descriptor.vid == 0x1050:
-                    devices.append(device)
-                else:
-                    device.close()
-        for device in devices:
-            stack.callback(device.close)
-        if len(devices) > 1:
+        for device in CtapHidDevice.list_devices():
+            if device.descriptor.vid == 0x1050:
+                stack.callback(device.close)
+                devices.append(device)
+            else:
+                device.close()
+        if not multiple and len(devices) > 1:
             raise UserError("请只插入本次要操作的一把 YubiKey")
         if devices:
-            return devices[0]
+            return devices
         time.sleep(0.4)
     raise UserError("未检测到可用的 YubiKey，请检查连接和 FIDO2 接口")
 
 
 def main():
-    request = json.load(sys.stdin.buffer)
     try:
+        request = json.loads(sys.stdin.buffer.readline())
         with ExitStack() as stack:
-            device = open_device(stack)
-            read_serial = request["action"] in ("read", "create") or (
-                request["action"] == "match" and any(item.get("deviceSerial") for item in request["candidates"]))
-            serial = device_serial(device) if read_serial else None
-            result = manage(Ctap2(device), request, serial)
+            management = request["action"] in ("read", "create")
+            devices = open_devices(stack, multiple=management)
+            if management:
+                ctap, serial, fields = wait_for_pin(management_devices(devices))
+                request = {**fields, "action": request["action"]}
+                print("reading", file=sys.stderr, flush=True)
+            else:
+                read_serial = request["action"] == "match" and any(
+                    item.get("deviceSerial") for item in request["candidates"])
+                serial = device_serial(devices[0]) if read_serial else None
+                ctap = Ctap2(devices[0])
+            result = manage(ctap, request, serial)
         reply = {"result": result}
     except UserError as error:
         reply = {"error": str(error)}

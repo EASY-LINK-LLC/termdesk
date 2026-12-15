@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ActionTip from './ui/ActionTip.vue'
 import {metalHardware,otherMetalFields} from '../../../shared/vmrackMetalHardware'
 import {computed,ref,watch} from 'vue'
 import {TooltipContent,TooltipPortal,TooltipProvider,TooltipRoot,TooltipTrigger} from 'reka-ui'
@@ -8,7 +9,7 @@ import VmrackBandwidth from './VmrackBandwidth.vue'
 import {trafficBandwidth,trafficRange} from '../../../shared/vmrackBandwidth'
 import Button from './ui/Button.vue'
 import {compatibleMemory,type CatalogOption} from '../../../shared/vmrackPurchase'
-const props=defineProps<{values:Record<string,string>;metal?:boolean;products?:CatalogOption[];lines?:CatalogOption[];disabled:boolean;catalogError:string;lineError?:string;section:'compute'|'network'|'system'}>()
+const props=defineProps<{values:Record<string,string>;metal?:boolean;backupSize?:number;products?:CatalogOption[];lines?:CatalogOption[];disabled:boolean;catalogError:string;lineError?:string;section:'compute'|'network'|'system'}>()
 const emit=defineEmits<{change:[key:string,value:string];retry:[];refreshNetwork:[];compute:[];valid:[ok:boolean,reason:string,section:'compute'|'network']}>()
 const v=computed(()=>props.values)
 function set(key:string,x:string){if(v.value[key]!==x)emit('change',key,x)}
@@ -78,7 +79,7 @@ const networkIssue=computed(()=>{
   return ''
 })
 function selectRegional(id:string){set('bandwidth_type_id',id);if(!props.metal)set('billing_mode','1');set('bandwidth','')}
-const diskMin=computed(()=>Math.max(20,vps.value?.minimumDisk??20))
+const diskMin=computed(()=>Math.max(20,props.backupSize||0,vps.value?.minimumDisk??20))
 watch(()=>props.products,products=>{
   if(products&&!products.some(p=>p.value===v.value.product_id&&(!p.disabled||p.soldOut)))set('product_id',(products.find(p=>!p.disabled&&!p.soldOut)??products.find(p=>p.soldOut))?.value??'')
 },{immediate:true})
@@ -139,7 +140,7 @@ watch(issue,s=>emit('valid',!s,s,/线路|带宽|流量|IPv4/.test(s)&&!!spec.val
         <div class="row"><b>内存 · GB</b><div class="chips"><button v-for="m in vps.memory" :key="m" type="button" :aria-label="m+' GB'" :disabled="disabled||!compatibleMemory(v.cpu,m)" :aria-pressed="m===v.memory" @click="set('memory',m)">{{m}}</button></div></div>
       </div>
       <h3>磁盘</h3><div class="group"><div class="row"><b>系统盘</b><label class="quantity"><input aria-label="系统盘容量" type="number" :disabled="disabled" :min="diskMin" max="1024" :value="v.system_disk_gb" @input="set('system_disk_gb',($event.target as HTMLInputElement).value)"/><span>GB</span></label></div>
-        <div class="row" v-for="(d,i) in disks" :key="i"><b>数据盘 {{i+1}}</b><div class="inline"><label class="quantity"><input :aria-label="'数据盘 '+(i+1)+' 容量'" type="number" min="50" max="32768" :disabled="disabled" :value="d" @change="resizeDisk(i,($event.target as HTMLInputElement).value||'50')"/><span>GB</span></label><Button size="icon-sm" variant="ghost" :disabled="disabled" :aria-label="'移除数据盘 '+(i+1)" @click="set('data_disk_gb',disks.filter((_,n)=>n!==i).join(','))"><X/></Button></div></div>
+        <div class="row" v-for="(d,i) in disks" :key="i"><b>数据盘 {{i+1}}</b><div class="inline"><label class="quantity"><input :aria-label="'数据盘 '+(i+1)+' 容量'" type="number" min="50" max="32768" :disabled="disabled" :value="d" @change="resizeDisk(i,($event.target as HTMLInputElement).value||'50')"/><span>GB</span></label><ActionTip label="移除数据盘"><Button size="icon-sm" variant="ghost" :disabled="disabled" :aria-label="'移除数据盘 '+(i+1)" @click="set('data_disk_gb',disks.filter((_,n)=>n!==i).join(','))"><X/></Button></ActionTip></div></div>
         <div class="row"><b>附加数据盘</b><Button variant="ghost" size="sm" class="link" :disabled="disabled" @click="set('data_disk_gb',[...disks,'50'].join(','))"><Plus/>添加数据盘</Button></div>
       </div>
     </template>

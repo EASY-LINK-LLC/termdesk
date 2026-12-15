@@ -3,6 +3,7 @@ import base64
 import subprocess
 import hashlib
 import tempfile
+from contextlib import ExitStack
 from types import SimpleNamespace
 from cryptography.hazmat.primitives import hashes
 from fido2.webauthn import AuthenticatorData
@@ -34,6 +35,19 @@ class DeviceCredentialsTest(unittest.TestCase):
 
     def stock(self, used, remaining):
         self.reader.get_metadata.return_value = {fido.R.EXISTING_CRED_COUNT: used, fido.R.MAX_REMAINING_COUNT: remaining}
+
+    def test_management_keeps_both_usb_keys_until_selection(self):
+        first, second, unrelated = MagicMock(), MagicMock(), MagicMock()
+        first.descriptor.vid = second.descriptor.vid = 0x1050
+        unrelated.descriptor.vid = 0x1234
+        with patch.object(sys, 'platform', 'darwin'), patch.object(fido.CtapHidDevice, 'list_devices',
+                return_value=[first, unrelated, second]), ExitStack() as stack:
+            self.assertEqual(fido.open_devices(stack, multiple=True), [first, second])
+            unrelated.close.assert_called_once()
+            first.close.assert_not_called()
+            second.close.assert_not_called()
+        first.close.assert_called_once()
+        second.close.assert_called_once()
 
     def test_list_site_and_ssh(self):
         self.stock(2, 98)

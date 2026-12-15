@@ -218,40 +218,26 @@ test('generation changes and session disposal cancel pending downloads; late dat
   await assert.rejects(f.controller.localFiles(f.session), /clipboard-cancelled/)
 })
 
-test('Windows uses explicit manual sync and pastes only after the remote clipboard ACK', async t => {
+test('Windows leaves clipboard formats and ordinary paste entirely to ActiveX', async t => {
   const f = await fixture(t, 'win32')
   await f.controller.poll()
+  await f.controller.observe(f.session,{type:'clipboard-intent',direction:'to-remote'})
+  await assert.rejects(f.controller.toRemote(f.session), /clipboard-unsupported/)
+  await assert.rejects(f.controller.toLocal(f.session), /clipboard-unsupported/)
   assert.equal(f.reads(), 0)
-  await f.controller.observe(f.session, { type: 'clipboard-intent', direction: 'to-remote' })
-  const sync = await packet(f, 'clipboard-sync')
-  assert.equal(sync.direction, 'to-remote')
-  assert.equal(f.sent.some(value => value.type === 'key'), false)
-  await f.controller.observe(f.session, { type: 'clipboard-sync', direction: sync.direction, request: sync.request, success: true })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(f.sent.at(-1), { owner: f.session.id, type: 'key', action: 'paste' })
-  const before = f.sent.length
-  await f.controller.observe(f.session, { type: 'clipboard-intent', direction: 'to-local' })
-  f.setAllowed(false)
-  await new Promise(resolve => setTimeout(resolve, 125))
-  assert.equal(f.sent.length, before)
+  assert.equal(f.sent.some(p=>p.type!=='clipboard-enable'),false)
 })
 
-test('Windows drops a stale paste ACK even when focus returns to the same desktop', async t => {
+test('Windows cannot resume an old file paste after an intervening user switch', async t => {
   const f = await fixture(t, 'win32')
-  await f.controller.observe(f.session, {type:'clipboard-intent',direction:'to-remote'})
-  const pending = await packet(f,'clipboard-sync')
+  const paste = f.controller.pasteFiles(f.session)
+  const pending = await packet(f, 'key')
+  const rejected = assert.rejects(paste,/clipboard-cancelled/)
   f.controller.activate(null)
   f.controller.activate(f.session)
-  await f.controller.observe(f.session,{...pending,success:true})
-  await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(f.sent.some(packet=>packet.type==='key'),false)
-  const since=f.sent.length
-  await f.controller.observe(f.session,{type:'clipboard-intent',direction:'to-remote'})
-  const retry=await packet(f,'clipboard-sync',since)
-  await f.controller.observe(f.session,{...retry,success:false,code:'clipboard-not-ready'})
-  await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(f.sent.some(packet=>packet.type==='key'),false)
-  assert.equal(f.events.at(-1).code,'clipboard-not-ready')
+  await f.controller.observe(f.session,{type:'clipboard-paste',request:pending.request,success:true})
+  await rejected
+  assert.equal(f.sent.filter(p=>p.type==='key').length,1)
 })
 
 test('Windows explicit file import and materialization use correlated, path-contained requests', async t => {

@@ -1,0 +1,27 @@
+td .link {
+  max-width: 100%;
+  padding: 0;
+  color: var(--primary);
+  text-align: left;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+td .link:is(:hover, :focus-visible) { text-decoration: underline }
+
+th.action-column { width: 76px; text-align: center }
+td .actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: max-content;
+}
+/* Keep the trailing disk actions aligned when a row cannot be attached or detached. */
+:is(.disk-list, .disks):has(.actions > button + button) td .actions {
+  justify-content: flex-end;
+}
+td .actions .button.icon-sm {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+}

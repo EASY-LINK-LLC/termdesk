@@ -342,3 +342,16 @@ test('a late activation cannot invalidate presentation after the surface is disp
  await f.connect();await settled();f.model.dispose();release();await settled()
  assert.equal(invalidations,0)
 })
+
+test('Windows reports a submitted file paste once as information on the active desktop', async () => {
+  const notices = []
+  const {model, connect, emit} = fixture({onNotice:(message, tone)=>notices.push([message, tone])})
+  await connect()
+  emit({id:'session-1', type:'state', state:'connected'})
+  const submitted = {id:'session-1', type:'clipboard-status', state:'ready', message:'已提交文件粘贴指令。'}
+  emit(submitted)
+  await connect()
+  emit(submitted)
+  assert.deepEqual(notices, [[submitted.message, 'info']])
+  model.dispose()
+})

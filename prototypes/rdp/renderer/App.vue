@@ -36,7 +36,7 @@ const model = createPrototypeModel(api, {
     if (rect && rect.width >= 320 && rect.height >= 200) return { width: Math.floor(rect.width), height: Math.floor(rect.height) }
   },
   onChange() { triggerRef(state); scheduleBounds() },
-  onNotice(message) { if (message) notify(message, 'error') },
+  onNotice(message, tone = 'error') { if (message) notify(message, tone) },
   onFrame: receiveFrame,
   onPresentationInvalidated: invalidateBounds,
   onDeactivate(id) { clearQueuedInput(id); pointerButtons.delete(id); if (viewportFocus.value && state.value.tabs.find(tab => tab.key === viewportFocus.value)?.id === id) viewportFocus.value = '' },
@@ -130,18 +130,13 @@ const diagnosticRows = computed(() => {
   const rows: [string, string][] = [['平台', info?.platform || '—'], ['后端', info?.backend || '—'], ['绘制', info ? info.rendering === 'frames' ? 'Canvas RGBA 脏区（软件）' : '原生视图' : '—']]
   if (info?.versions) rows.push(...Object.entries(info.versions).map(([key, value]) => [key, value] as [string, string]))
   if (tab) {
-    const { textPasteStage, desktopCursorChanged, ownedDesktop, ...other } = tab.metrics
+    const { nativeClipboard, clipboardActive, clipboardPause, clipboardProgress, desktopCursorChanged, ownedDesktop, ...other } = tab.metrics
     rows.push(['状态', stateNames[tab.state]], ['远程地址', `${tab.host}:${tab.port}`])
     if (info?.platform === 'win32') {
-      const stages: Record<string, string> = {
-        keyboard: '已收到 Ctrl+V', 'context-menu': '已收到右键操作', published: '已提交右键同步请求',
-        'keys-sent': '已发送 Ctrl+V', 'send-failed': '发送 Ctrl+V 失败', cancelled: '已取消',
-        changed: '本机剪贴板已变化', unsupported: '不支持手动同步', 'not-authorized': '未取得会话授权',
-        'interface-unavailable': '同步接口不可用', 'sync-unavailable': '同步未就绪或被策略限制'
-      }
       rows.push(['桌面宿主', ownedDesktop === true ? '独立原生窗口' : '等待系统确认'])
       rows.push(['桌面指针', desktopCursorChanged === true ? '已检测到指针变化' : desktopCursorChanged === false ? '尚未检测到指针变化' : '等待鼠标移入远程桌面'])
-      rows.push(['文本粘贴', stages[String(textPasteStage)] || '未收到本机文本粘贴操作'])
+      rows.push(['Windows 剪贴板', nativeClipboard === false ? '无法安全切换，已禁用' : clipboardActive ? '自动同步已开启' : clipboardPause ? '已暂停（' + clipboardPause + '）' : '已暂停'])
+      rows.push(['最近同步', typeof clipboardProgress === 'string' ? clipboardProgress : '暂无主动同步记录'])
     }
     rows.push(...Object.entries(other).map(([key, value]) => [key, value === null ? '—' : String(value)] as [string, string]))
   }
@@ -317,14 +312,18 @@ async function pasteFromKeyboard(tab: PrototypeTab) {
   try { await queueInput(tab, () => bridge.clipboard({ id: tab.id, action: 'to-remote' }), '剪贴板操作未完成，请检查连接状态。') }
   finally { clipboardPending.delete(tab.id) }
 }
-function dragOver(tab: PrototypeTab, event: DragEvent) { if (!event.dataTransfer?.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = api?.dropFiles && canUseClipboard(tab) ? 'copy' : 'none' }
+function dragOver(tab: PrototypeTab, event: DragEvent) { if (!event.dataTransfer?.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = renderingFrames.value && api?.dropFiles && canUseClipboard(tab) ? 'copy' : 'none' }
 async function dropFiles(tab: PrototypeTab, event: DragEvent) {
   event.preventDefault()
+  if (!renderingFrames.value) return
   const files = Array.from(event.dataTransfer?.files || [])
   if (!files.length || !api?.dropFiles || !canUseClipboard(tab)) return
   leaveViewport(); clipboardPending.add(tab.id)
   try { await api.dropFiles(tab.id, files) }
-  catch { if (existing(tab.id)) model.notify('文件未能粘贴到远端，请检查连接和目标窗口。') }
+  catch (error) {
+    const message = error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : ''
+    if (existing(tab.id)) model.notify(message || '文件未能粘贴到远端，请检查连接和目标窗口。')
+  }
   finally { clipboardPending.delete(tab.id) }
 }
 function startFileDrag(tab: PrototypeTab, event: DragEvent) { event.preventDefault(); if (!api?.startFileDrag || !canUseClipboard(tab) || !tab.clipboardFiles.length) return; leaveViewport(); try { api.startFileDrag(tab.id) } catch { if (existing(tab.id)) model.notify('无法开始拖出远程文件。') } }

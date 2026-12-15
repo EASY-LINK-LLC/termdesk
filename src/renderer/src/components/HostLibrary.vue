@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import type { GroupRow } from '../../../shared/hostGroups'
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from 'vue'
-import { ChevronRight, Copy, KeyRound, Folder, FolderInput, FolderSync, Pencil, PanelsTopLeft, Plug, Search, Terminal, Trash2 } from '@lucide/vue'
+import { ChevronRight, Copy, Fingerprint, KeyRound, LockKeyhole, Folder, FolderInput, FolderSync, Pencil, PanelsTopLeft, Plug, Search, Terminal, Trash2 } from '@lucide/vue'
 import { isSshHost, type Host } from '../../../shared/model'
 import { isPresentedKeyError } from '../../../shared/security'
+import { TooltipProvider } from 'reka-ui'
+import ActionTip from './ui/ActionTip.vue'
 import Dialog from './ui/Dialog.vue'
 import CredentialSecretField from './CredentialSecretField.vue'
 import { securityState } from '../security'
@@ -13,7 +15,7 @@ import Button from './ui/Button.vue'
 import DropdownMenu from './ui/DropdownMenu.vue'
 
 const props=withDefaults(defineProps<{
- searching:boolean;hosts:Host[];groups:GroupRow[];trail:Pick<GroupRow, 'id' | 'name'>[];selected:string;layout:'grid'|'list';connectedHostIds:string[];canOpenWindow:boolean;readonly?:boolean
+ yubiKeyHosts:ReadonlySet<string>;searching:boolean;hosts:Host[];groups:GroupRow[];trail:Pick<GroupRow, 'id' | 'name'>[];selected:string;layout:'grid'|'list';connectedHostIds:string[];canOpenWindow:boolean;readonly?:boolean
 }>(),{readonly:false})
 const emit=defineEmits<{
  clearSearch:[];selectGroup:[id:string];select:[id:string];connect:[id:string];newWindow:[id:string];sftp:[id:string];edit:[id:string];move:[id:string,group:string];copy:[id:string,group:string];duplicate:[id:string];copyLink:[id:string];remove:[id:string]
@@ -24,6 +26,14 @@ const destinations = computed(() => [{id:'', path:'未分组'}, ...props.groups]
 const menuOutside=ref(false),skipMenuFocus=ref(false)
 const cards=new Map<string,HTMLElement>()
 let focusIndex=0
+const loginMethods={
+ password:{icon:LockKeyhole,label:'密码登录'},
+ key:{icon:KeyRound,label:'SSH 密钥登录'},
+ yubikey:{icon:Fingerprint,label:'YubiKey FIDO2 登录'}
+}
+function loginMethod(host:Host){
+ return loginMethods[host.auth==='key'&&props.yubiKeyHosts.has(host.id)?'yubikey':host.auth]
+}
 function hostTitle(host: Host) { return host.name?.trim() || host.address }
 function currentHost(id:string){return props.hosts.find(host=>host.id===id)}
 function registerCard(id:string,value:unknown){if(value instanceof HTMLElement)cards.set(id,value);else cards.delete(id)}
@@ -141,19 +151,27 @@ defineExpose({focusHost})
    </li>
   </ol>
  </nav>
- <div v-if="hosts.length" class="host-library-grid" :class="{'host-library-list':layout==='list'}" role="list">
+ <TooltipProvider v-if="hosts.length" :delay-duration="150" disable-hoverable-content>
+ <div class="host-library-grid" :class="{'host-library-list':layout==='list'}" role="list">
   <DropdownMenu v-for="host in hosts" :key="host.id" context appearance="hosts" :items="menuItems(host)" @select="action(host.id,$event)" @open-change="openMenu(host.id,$event)" @interact-outside="interactOutside" @close-auto-focus="closeMenu">
-   <article :ref="value=>registerCard(host.id,value)" class="host-library-card" :class="{chosen:selected===host.id,'menu-open':menuHost===host.id}" role="listitem" tabindex="0" :aria-label="`${hostTitle(host)}，${host.protocol==='serial'?'串口 '+host.address:host.username}，${connectedHostIds.includes(host.id)?'已连接':'未连接'}${selected===host.id?'，已选中':''}`" aria-description="双击或按 Enter 连接，按 E 编辑，右键或 Shift+F10 打开菜单" aria-keyshortcuts="Enter E Shift+F10" @click="selectHost(host.id)" @dblclick="emit('connect',host.id)" @contextmenu="selectHost(host.id)" @keydown="cardKey($event,host.id)">
+   <article :ref="value=>registerCard(host.id,value)" class="host-library-card" :class="{chosen:selected===host.id,'menu-open':menuHost===host.id}" role="listitem" tabindex="0" :aria-label="`${hostTitle(host)}，${host.protocol==='serial'?'串口 '+host.address:host.username+'，'+loginMethod(host).label}，${connectedHostIds.includes(host.id)?'已连接':'未连接'}${selected===host.id?'，已选中':''}`" aria-description="双击或按 Enter 连接，按 E 编辑，右键或 Shift+F10 打开菜单" aria-keyshortcuts="Enter E Shift+F10" @click="selectHost(host.id)" @dblclick="emit('connect',host.id)" @contextmenu="selectHost(host.id)" @keydown="cardKey($event,host.id)">
     <HostSystemIcon :host="host" :tags="host.tags"/>
     <div class="host-library-identity">
      <h2 :title="hostTitle(host)">{{hostTitle(host)}}</h2>
      <p v-if="host.protocol==='serial'" :title="host.address">{{host.address}} · {{host.serial?.baudRate}} baud</p>
-     <p v-else-if="host.username" :title="host.username">{{host.username}}</p>
+     <p v-else-if="host.username" class="host-account">
+      <ActionTip :label="loginMethod(host).label">
+       <span class="host-auth" role="img" :aria-label="loginMethod(host).label"><component :is="loginMethod(host).icon" aria-hidden="true"/></span>
+      </ActionTip>
+      <span aria-hidden="true">·</span>
+      <span class="host-username" :title="host.username">{{host.username}}</span>
+     </p>
     </div>
     <Button variant="ghost" size="icon-sm" class="host-library-edit" :disabled="readonly" :aria-label="`编辑 ${hostTitle(host)}`" title="编辑主机" @click.stop="emit('edit',host.id)" @dblclick.stop @keydown.stop><Pencil/></Button>
    </article>
   </DropdownMenu>
  </div>
+ </TooltipProvider>
  <div v-else class="empty-state host-library-empty"><Search/><h2>{{ searching ? '当前分组没有匹配的主机' : '没有可显示的主机' }}</h2>
   <Button v-if="searching" size="sm" @click="emit('clearSearch')">清空搜索</Button></div>
  <Dialog v-if="rootPassword" :open="true" title="root 密码" appearance="credential" :title-icon="KeyRound" :description="currentHost(passwordHost)?.address+' · SSH '+currentHost(passwordHost)?.port" @update:open="!$event && clearPassword()">
@@ -187,6 +205,11 @@ defineExpose({focusHost})
 .host-library-identity{flex:1;min-width:0}
 .host-library-identity h2{margin:0;font-size:13px;line-height:19px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .host-library-identity p{margin:0;font-size:11px;line-height:15px;font-weight:400;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.host-account{display:flex;align-items:center;gap:4px}
+.host-auth{display:inline-flex;flex:none;align-items:center;height:15px}
+.host-auth svg{width:13px;height:13px;stroke-width:1.9}
+.host-auth:hover{color:var(--foreground)}
+.host-username{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .host-library-card>.host-library-edit{flex-shrink:0;width:30px;height:30px;min-height:30px;padding:0;border:0;background:transparent;color:var(--foreground);opacity:0;pointer-events:none;transition:opacity .15s,background-color .15s}
 .host-library-edit>svg{width:16px;height:16px}
 .host-library-card:hover>.host-library-edit,:global(:root[data-input-method=keyboard] .host-library-card:focus-within>.host-library-edit){opacity:1;pointer-events:auto}

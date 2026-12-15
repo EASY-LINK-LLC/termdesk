@@ -6,7 +6,7 @@
 
 ## 构建与部署
 
-在 Windows 10 1803+ / Windows 11 x64，使用系统 Windows PowerShell 执行（手动剪贴板接口要求 1803+）：
+在 Windows 10 1803+ / Windows 11 x64，使用系统 Windows PowerShell 执行：
 
 ```powershell
 .\build.ps1
@@ -38,7 +38,14 @@ npm run rdp:prototype
 4. 展开/收起工具栏和诊断、最大化/全屏；在 100%/125%/150% 及不同缩放显示器间移动，检查桌面区域与鼠标命中一致。
 5. 断开、关闭标签及退出原型后，确认对应 `termdesk-rdp-host.exe` 结束；失败时记录界面诊断中的受控错误码。实际弱网/UDP/硬解仍须独立实测，不能由请求标志推断。
 
-文本/文件双向复制粘贴、`Ctrl+Alt+Shift` 释放到本机、文件条拖出及原生 OLE 拖入须按 [输入与文件互通](../../../../docs/RDP_INTERACTION.md) 逐项验收。已有用户复制粘贴反馈来自 Mac 原型，不能作为 Windows 客户端原生验收。
+Windows 0.2.11 实机已确认文字与文件 Ctrl+C / Ctrl+V 可用。0.2.13 移除原生 OLE 拖入目标，同时禁用画面和工具栏的 DOM 文件投放。保留原生剪贴板、文件条拖出、插件及内部文件发送功能。见 [输入与文件互通](../../../../docs/RDP_INTERACTION.md)。
+
+### Windows 首次粘贴验收
+
+1. 打开远端记事本，先复制一个旧标记。切回本机记事本复制不同的中文文本，切回远端立即按一次 Ctrl+V。检查只出现一次新内容。换新标记并等几秒再粘贴，结果应一致。
+2. 在本机资源管理器复制一个新文件和一个子目录，切回远端已打开的可写目录，先检查右键菜单，确认可以粘贴。换一组样本立即按一次 Ctrl+V。验证拖到画面和工具栏均不写剪贴板、不发送粘贴键。再验证远端复制到本机。核对名称、文件数和哈希。失败时查看「诊断」里的「Windows 剪贴板」「最近同步」。
+3. 同时打开两个远程会话。粘贴等待期间切换会话、锁定工作区或重新复制，确认两个远端都没有迟到的粘贴。解锁后再从本机复制新样本测试。
+4. 运行 `tests/run-display-size.ps1` 可复测原生状态转换。测试替身不自动补发失焦期间的变化，覆盖先按键、后授权和先授权、后按键两种顺序。
 
 ## 窗口与焦点
 
@@ -63,7 +70,7 @@ Electron **主进程直接启动 exe**，不经过 PowerShell/Shell，`windowsHi
 ```json
 {"type":"bounds","rect":{"x":0,"y":48,"width":1200,"height":700},"visible":true,"focused":true}
 {"type":"key","action":"ctrl-alt-del"}
-{"type":"key","action":"paste"}
+{"type":"clipboard-enable","enabled":true}
 {"type":"release-capture"}
 {"type":"release-input"}
 {"type":"sync-focus"}
@@ -78,14 +85,14 @@ Electron **主进程直接启动 exe**，不经过 PowerShell/Shell，`windowsHi
 - `ctrl-alt-del` 通过非脚本 `SendKeys` 发送一组控件内的原子扫描码序列，不使用系统全局 SendInput；远端实际效果仍待 Windows 验收。
 - `release-input` 幂等释放已跟踪按键/鼠标，不改变正常会话连接状态；用于窗口失焦、隐藏或证书对话引起的焦点切换。若控件拒绝释放，沿用 `input-release-failed` 明确断开，避免遗留修饰键。
 - 本地工具栏与诊断的指针按下主动释放远端输入；helper 另复用 250ms 定时器检查实际桌面 HWND/后代的焦点，释放已按输入。鼠标跟踪包括左/右/中键双击及两个侧键，释放保留当前客户区坐标（查询失败退回末次位置）与侧键身份，不统一向 `(0,0)` 释放。该原生路径尚待上述真机场景验证。
-- 剪贴板使用 `ManualClipboardSyncEnabled` / `IMsRdpClipboard` 按当前会话的复制粘贴动作同步文本与文件，能力缺失明确失败，不回退后台自动同步；磁盘、打印、智能卡、串口、设备及音频重定向仍关闭。主进程只把经用户操作取得和验证的文件清单交给固定命令，不提供任意执行入口。
+- 当前前台会话使用 Windows 控件自动同步剪贴板。通过 `ManualClipboardSyncEnabled` 的读写验证和进程间互斥锁隔离其他会话。首次可见布局前授权，建立连接时若已有独占授权则直接启用原生自动同步。锁屏时助手暂停同步并回复匹配的 `clipboard-paused`。切回原桌面后仅在恢复自动模式前尝试一次手动补发。手动补发不可用时继续自动同步，插件发送保留自动同步。首次 Ctrl+V 若早于授权则延迟一次，粘贴前复核焦点和剪贴板变化计数。其他复制粘贴快捷键由系统控件处理。显式文件发送和插件使用变化计数保护的单次粘贴。磁盘、打印、智能卡、串口、设备及音频重定向仍关闭。主进程只把经用户操作取得和验证的文件清单交给固定命令，不提供任意执行入口。
 - `KeyboardHookMode=1`、Windows 键和加速键设置优先发送远端；`Ctrl+Alt+Shift` 释放输入到本机，不因普通 bounds 更新自动重捕获。保留原生 IME，Windows 11 23H2+ 额外请求 `RedirectTextProcessing`；旧系统依赖控件自身 IME，尚无原生验收证据。
-- 文件剪贴板支持 CF_HDROP 与虚拟 `FileGroupDescriptorW` / `FileContents`，描述符只读元数据，明确导出时才在独立 STA 分块落盘。原生 OLE 拖出保留系统 IDataObject 的按需读取；原生拖入只在注册成功后声明能力，不覆盖已有目标。详细操作、限额、平台限制见 [输入与文件互通](../../../../docs/RDP_INTERACTION.md)。
+- 文件剪贴板支持 CF_HDROP 与虚拟 `FileGroupDescriptorW` / `FileContents`，描述符只读元数据，明确导出时才在独立 STA 分块落盘。原生 OLE 拖出保留系统 IDataObject 的按需读取；不注册拖入目标。详细操作、限额、平台限制见 [输入与文件互通](../../../../docs/RDP_INTERACTION.md)。
 - 每行最多 32Ki 字符，待处理命令最多 32 条；初始分辨率每边 200–8192、总像素不超过 16Mi。stdin EOF 不等待 stdout 或 UI 线程，立即终止整个 helper，即使原生对话阻塞；因此 EOF 不保证再输出 closed 包，由主进程观察子进程退出。父 HWND 消失也关闭会话。主进程另须在关闭标签、窗口销毁、崩溃及退出时终止对应子进程，不能只移除 DOM。
 
 ## 状态、证书与诊断
 
-stdout 仅为受控 JSONL，包括 `state`、`activity`、`metrics`、输入捕获/释放状态、`clipboard-*` 和 `local-files-dropped`；不输出异常原文、连接 host、username、domain、密码或原始命令。剪贴板数据仅按会话互通协议传递。收到 `OnLoginComplete` 才报告 `connected`。退出码 0 为正常结束，2 为受控失败；认证对象只经 stdin 进入内存，传入 COM 后清除引用，BSTR 副本用 `ZeroFreeBSTR` 释放。托管字符串和控件内部内存不承诺全部擦除。
+stdout 仅为受控 JSONL，包括 `state`、`activity`、`metrics`、输入捕获/释放状态和 `clipboard-*`；不输出异常原文、连接 host、username、domain、密码或原始命令。剪贴板数据仅按会话互通协议传递。收到 `OnLoginComplete` 才报告 `connected`。退出码 0 为正常结束，2 为受控失败；认证对象只经 stdin 进入内存，传入 COM 后清除引用，BSTR 副本用 `ZeroFreeBSTR` 释放。托管字符串和控件内部内存不承诺全部擦除。
 
 主进程保留白名单内的 COM、父窗口、DPI、证书等错误码，以及有界的 `rdp-disconnected-数字` / `activex-fatal-数字`；中文消息由主进程生成，不转发任意原生错误原文。`qualityLevel`、`rttRaw`、`bandwidthRaw` 和布尔请求结果经受控白名单原样传到诊断，原始值不转换为未经确认的单位或协商结果。相关内存桥接测试通过，仍未执行 Windows 原生编译/运行。
 

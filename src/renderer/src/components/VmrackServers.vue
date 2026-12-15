@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import {TooltipProvider} from 'reka-ui'
+import ActionTip from './ui/ActionTip.vue'
 import {computed,onMounted,onDeactivated,onBeforeUnmount,ref,watch} from 'vue'
 import {ArrowRight,KeyRound,Copy,Pencil,MapPin,Cloud,RotateCw,Trash2,Search,Plus,Check,ExternalLink} from '@lucide/vue'
-import {formatVmrackBalance,indexPlatformHosts,type VmrackAccounts,type VmrackAccountSummary,type VmrackServer} from '../../../shared/vmrack'
+import {vmrackDev,vmrackRegionLabel,type VmrackRegion,serverStates as labels,formatVmrackBalance,indexPlatformHosts,type VmrackAccounts,type VmrackAccountSummary,type VmrackServer} from '../../../shared/vmrack'
 import type {Host} from '../../../shared/model'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 import Select from './ui/Select.vue'
 import Input from './ui/Input.vue'
+import VmrackVpsAddresses from './VmrackVpsAddresses.vue'
 import VmrackConsole from './VmrackConsole.vue'
 import type {ResourceSection} from '../../../shared/vmrackResources'
 import HostSystemIcon from './HostSystemIcon.vue'
@@ -99,7 +102,12 @@ async function saveAlias(){
   finally{if(request===epoch)busy.value=false}
 }
 const protocol=ref<'ssh'|'rdp'>('ssh')
-const labels=['未指定','运行中','创建中','重启中','关机中','已关机','开机中','待回收']
+function updateServer(server:VmrackServer){
+  const current=servers.value.find(s=>s.id===server.id)
+  if(!current)return
+  if(current.address!==server.address)selection.value=selection.value.filter(id=>id!==server.id)
+  Object.assign(current,server)
+}
 const groupsById=computed(()=>new Map(props.groups.map(g=>[g.value,g.label])))
 const rows=computed(()=>{
   const index=indexPlatformHosts(props.hosts)
@@ -108,7 +116,11 @@ const rows=computed(()=>{
     return {server,added:host?(groupsById.value.get(host.group)??'未分组'):'',selectable:!host&&!!server.address}
   })
 })
-const visible=computed(()=>{const q=query.value.trim().toLowerCase();return rows.value.filter(({server})=>[server.name,server.address].some(v=>v.toLowerCase().includes(q)))})
+const visible=computed(()=>{
+  const q=query.value.trim().toLowerCase()
+  return rows.value.filter(({server})=>!q||server.name.toLowerCase().includes(q)||server.address.toLowerCase().includes(q)||
+    server.additionalAddresses?.some(ip=>ip.toLowerCase().includes(q)))
+})
 const candidates=computed(()=>visible.value.filter(row=>row.selectable).map(row=>row.server.id))
 const chosen=computed(()=>new Set(selection.value))
 const picked=computed(()=>rows.value.filter(row=>row.selectable&&chosen.value.has(row.server.id)).map(row=>row.server))
@@ -119,7 +131,16 @@ function toggleAll(){
   for(const id of candidates.value){if(all.value)next.delete(id);else next.add(id)}
   selection.value=[...next]
 }
-function openSetup(){alias.value='';access.value='';secret.value='';setup.value=true}
+const region=ref<VmrackRegion>('la')
+const regions=[{value:'la',label:'洛杉矶（la）'}]
+if(vmrackDev)regions.push({value:'la-test',label:'测试环境（la）'})
+const environmentNotice=vmrackDev?'测试环境使用 HTTP，请仅使用测试账号和测试密钥。':''
+function changeRegion(value:string){
+  if(region.value===value||busy.value||!vmrackDev||(value!=='la'&&value!=='la-test'))return
+  region.value=value
+  access.value='';secret.value=''
+}
+function openSetup(){region.value='la';alias.value='';access.value='';secret.value='';setup.value=true}
 watch(setup,open=>{if(!open){secret.value='';access.value=''}})
 watch(groupsById,groups=>{if(!groups.has(group.value))group.value=''})
 async function connect(){
@@ -127,7 +148,7 @@ async function connect(){
   const request=++epoch
   busy.value=true
   try{
-    const {revision,accounts}=await api.userInfo(saved.value.revision,{region:'la',alias:alias.value.trim(),accessKey:access.value.trim(),secretKey:secret.value})
+    const {revision,accounts}=await api.userInfo(saved.value.revision,{region:region.value,alias:alias.value.trim(),accessKey:access.value.trim(),secretKey:secret.value})
     if(request!==epoch)return
     saved.value={revision,accounts}
     restoreCards(saved.value)
@@ -206,6 +227,7 @@ onDeactivated(()=>{clearInfo();setup.value=false})
 onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=''})
 </script>
 <template>
+<TooltipProvider :delay-duration="150" disable-hoverable-content ignore-non-keyboard-focus>
 <section class="vm-page" :class="{'vm-account-page':!profile}">
 <header v-if="!profile" class="library-toolbar library-actions">
   <Button :disabled="busy||!api" @click="openSetup"><Plus aria-hidden="true"/>添加账号</Button>
@@ -219,7 +241,7 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
         <span class="vm-cloud"><Cloud aria-hidden="true"/></span>
         <div class="vm-card-tools">
           <Button size="sm" variant="ghost" :disabled="busy" @click="editAccount(account.revision)"><Pencil aria-hidden="true"/>编辑备注</Button>
-          <Button size="icon-sm" variant="ghost" :disabled="busy||summary?.loading" :aria-label="'刷新 '+account.account+' 的邮箱和余额'" title="刷新邮箱和余额" @click="readCard(account.revision,cardEpoch,true)"><RotateCw/></Button>
+          <ActionTip label="刷新邮箱和余额"><Button size="icon-sm" variant="ghost" :disabled="busy||summary?.loading" :aria-label="'刷新 '+account.account+' 的邮箱和余额'" @click="readCard(account.revision,cardEpoch,true)"><RotateCw/></Button></ActionTip>
         </div>
       </div>
       <h2 :title="account.alias||'VMRack 账号'">{{account.alias||'VMRack 账号'}}</h2>
@@ -239,7 +261,7 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
         <Button size="sm" variant="ghost" class="vm-remove" :disabled="busy" @click="confirmRemoval(account.revision)"><Trash2 aria-hidden="true"/>移除账号</Button>
       </div>
       <div class="vm-card-foot">
-        <span><MapPin aria-hidden="true"/>洛杉矶</span>
+        <span><MapPin aria-hidden="true"/>{{vmrackRegionLabel(account.region)}}</span>
         <button type="button" :disabled="busy" :aria-label="'进入 '+account.account+' 的控制台'" @click="selectAccount(account.revision)">进入控制台<ArrowRight aria-hidden="true"/></button>
       </div>
     </li>
@@ -247,19 +269,20 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
   <div v-else-if="busy" class="vm-empty" role="status">正在读取已保存账号…</div>
   <div v-else-if="!error" class="feature-empty"><div class="feature-icon"><Cloud/></div><h2>暂无已保存账号</h2></div>
 </section>
-<VmrackConsole v-else-if="api&&profile" :account="profile" :revision="saved.revision" :api="api" :section="section" @update:section="changeSection" @back="showAccounts">
+<VmrackConsole v-else-if="api&&profile" :servers="servers" :account="profile" :revision="saved.revision" :api="api" :section="section" @update:section="changeSection" @back="showAccounts" @updated="updateServer">
 <template #refresh><Button size="sm" :disabled="busy" @click="load"><RotateCw/>刷新服务器</Button></template>
+<template #default="{openDetails}">
 <p v-if="error" class="op-error" role="alert">{{error}}</p>
 <div v-if="busy&&!loaded" class="feature-empty" role="status">正在读取服务器…</div>
 <div v-else-if="loaded" class="vm-list">
 <div class="vm-filter"><label class="vm-search"><Search/><input v-model="query" aria-label="搜索服务器名称或公网 IP" placeholder="搜索服务器名称或公网 IP"/></label><span>{{visible.length}} 台服务器</span></div>
 <div class="vm-table"><table><thead><tr><th class="tick"><input type="checkbox" aria-label="选择当前筛选结果" :indeterminate="some&&!all" :checked="all" :disabled="busy||!candidates.length" @change="toggleAll"/></th><th>服务器名称</th><th>公网 IP</th><th>镜像 ID</th><th>状态</th><th>本地主机库</th></tr></thead><tbody>
 <tr v-for="{server,added,selectable} in visible" :key="server.id" :class="{chosen:selectable&&chosen.has(server.id)}"><td class="tick"><input v-model="selection" type="checkbox" :aria-label="'选择 '+server.name" :value="server.id" :disabled="!selectable||busy" :title="added?'已加入主机库':!server.address?'没有可连接的公网 IP':''"/></td>
-<td><div class="vm-name"><HostSystemIcon/><strong :title="server.name">{{server.name}}</strong></div></td><td class="ip">{{server.address||'无公网 IP'}}</td><td>{{server.imageId||'—'}}</td><td><span class="state"><i :class="{off:server.status!==1}"/>{{labels[server.status]??'状态未知'}}</span></td><td><span v-if="added" class="added"><Check/>{{added}}</span><span v-else class="subtle">未添加</span></td>
+<td><button type="button" class="vm-name" :aria-label="'查看服务器详情 '+server.name" :disabled="busy" @click="openDetails(server)"><HostSystemIcon/><strong :title="server.name">{{server.name}}</strong></button></td><td class="ip"><VmrackVpsAddresses :server="server" :query="query"/></td><td>{{server.imageId||'—'}}</td><td><span class="state"><i :class="{off:server.status!==1}"/>{{labels[server.status]??'状态未知'}}</span></td><td><span v-if="added" class="added"><Check/>{{added}}</span><span v-else class="subtle">未添加</span></td>
 </tr></tbody></table></div>
 <p v-if="!visible.length" class="vm-empty">{{query?'没有匹配的服务器':'此账户在当前地域没有服务器'}}</p>
 <footer class="vm-foot"><span>已选 <b>{{picked.length}}</b> 台服务器</span><div><label>连接方式</label><Select :model-value="protocol" label="导入连接方式" :options="[{value:'ssh',label:'SSH'},{value:'rdp',label:'RDP'}]" :disabled="busy" @update:model-value="protocol=$event==='rdp'?'rdp':'ssh'"/><label>目标分组</label><Select v-model="group" label="目标分组" :disabled="busy" :options="groups"/><Button variant="primary" size="sm" :disabled="busy||readonly||!!error||!picked.length" @click="add"><Plus/>加入主机库</Button></div></footer>
-</div></VmrackConsole></section>
+</div></template></VmrackConsole></section>
 <Dialog :open="!!tokenAccount" title="资源转移 Token" description="他人向此账号转移资源时使用。关闭后将从当前页面清除。" @update:open="!$event&&clearInfo()">
 <p v-if="infoError" class="op-error" role="alert">{{infoError}}</p><code v-else-if="tokenValue" class="vm-token">{{tokenValue}}</code><p v-else-if="tokenValue===null">本地尚未保存 Token，请关闭弹窗并刷新此账号。</p><p v-else-if="tokenValue===''">上次获取账号信息时，VMRack 未提供 Token。</p><p v-else role="status">正在读取本地记录…</p>
 <template #footer><Button :disabled="!tokenValue" @click="copyToken"><Copy aria-hidden="true"/>复制 Token</Button></template>
@@ -272,10 +295,12 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
 <template #footer><Button :disabled="busy" @click="editId=''">取消</Button><Button variant="primary" type="submit" form="vmrack-edit-alias" :disabled="busy||editAlias.trim()===editing?.alias">保存备注</Button></template>
 </Dialog>
 <Dialog v-model:open="setup" :busy="busy" title="添加 VMRack 账号" description="读取账号信息成功后，账号密钥将加密保存在工作区数据库中。">
-<form id="vmrack-connection" class="host-form vm-form" @submit.prevent="connect"><label>账号备注（可选）<Input v-model="alias" label="账号备注" placeholder="例如：生产环境" maxlength="64" :disabled="busy"/></label><label>地域<Select model-value="la" label="地域" :disabled="busy" :options="[{value:'la',label:'洛杉矶（la）'}]"/></label>
+<form id="vmrack-connection" class="host-form vm-form" @submit.prevent="connect"><label>账号备注（可选）<Input v-model="alias" label="账号备注" placeholder="例如：生产环境" maxlength="64" :disabled="busy"/></label>
+<label>地域<Select :model-value="region" label="地域" :disabled="busy" :options="regions" @update:model-value="changeRegion"/></label>
+<small v-if="vmrackDev&&region!=='la'" class="op-error">{{environmentNotice}}</small>
 <label>Access Key ID<Input v-model="access" label="Access Key ID" placeholder="输入 Access Key ID" autocomplete="off" maxlength="128" :disabled="busy" required/></label>
 <label>Secret Key<Input v-model="secret" label="Secret Key" placeholder="输入 Secret Key" type="password" autocomplete="new-password" maxlength="512" :disabled="busy" required/></label>
-<button class="vm-help" type="button" @click="api?.developer()"><ExternalLink/>VMRack 开发者中心</button>
+<button class="vm-help" type="button" @click="api?.developer(region)"><ExternalLink/>VMRack 开发者中心</button>
 </form>
 <template #footer><Button :disabled="busy" @click="setup=false">取消</Button><Button variant="primary" type="submit" form="vmrack-connection" :disabled="!access.trim()||!secret||busy">{{busy?'正在读取…':'连接并保存'}}</Button></template>
 </Dialog>
@@ -283,6 +308,7 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
 
 <template #footer><Button :disabled="busy" @click="removing=false">取消</Button><Button variant="destructive" :disabled="busy" @click="disconnect">移除账号</Button></template>
 </Dialog>
+</TooltipProvider>
 </template>
 
 <style scoped>
@@ -300,7 +326,7 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
 .vm-list th{height:35px;color:var(--muted-foreground);font-size:12px}
 .vm-list .tick{width:42px;padding-left:16px;padding-right:4px}
 .vm-list tr.chosen{background:color-mix(in srgb,var(--primary) 9%,var(--card))}
-.vm-name{gap:10px}.vm-name strong{font-weight:550}.vm-name :deep(.system-icon){width:30px;height:30px;border-radius:8px}.vm-name :deep(img){width:19px;height:19px}
+.vm-name{gap:10px;color:var(--primary);max-width:100%;border-radius:4px}.vm-name:hover strong{text-decoration:underline}.vm-name:focus-visible{outline:2px solid var(--primary)}.vm-name strong{font-weight:550}.vm-name :deep(.system-icon){width:30px;height:30px;border-radius:8px}.vm-name :deep(img){width:19px;height:19px}
 .ip{font-family:'Source Code Pro',ui-monospace,monospace;font-variant-numeric:tabular-nums}
 .state{gap:7px}.state i{width:6px;height:6px;background:var(--success);border-radius:50%}.state i.off{background:var(--muted-foreground)}.subtle,.added{color:var(--muted-foreground)}.added svg{width:14px;height:14px}
 .vm-foot{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:14px 16px;border-top:1px solid var(--toolbar-divider);font-size:12px}.vm-foot b{font-weight:600}.vm-foot label{color:var(--muted-foreground)}.vm-foot :deep(.termdesk-select-trigger){width:112px;height:32px;font-size:12px}

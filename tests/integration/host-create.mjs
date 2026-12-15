@@ -41,6 +41,7 @@ try {
     await button('保存主机').click()
     const card = page.locator('.host-library-card').filter({hasText:address})
     await card.waitFor()
+    assert.equal(await card.getByRole('img',{name:'密码登录'}).count(),Number(protocol!=='serial'))
     await card.press('e')
     await page.getByRole('dialog',{name:'编辑主机',exact:true}).waitFor()
     assert.equal(await field(protocol==='serial'?'串口设备':'主机地址').inputValue(),address)
@@ -69,6 +70,7 @@ try {
   await page.getByRole('option',{name:'SSH 密钥',exact:true}).click()
   await button('保存主机').click()
   await page.getByRole('dialog').waitFor({state:'hidden'})
+  await sshCard.getByRole('img',{name:'SSH 密钥登录'}).waitFor()
   await sshCard.press('e')
   assert.equal((await field('认证方式').innerText()).trim(),'SSH 密钥')
   await button('取消').click()
@@ -94,8 +96,49 @@ try {
     await groupNav.locator('.group-select').filter({hasText:'实验室'}).click()
     await button('VMRack 服务器').click()
   }
+  // Only host IDs cross the bridge for the YubiKey indicator.
+  await page.addInitScript(()=>{
+    const state=async()=>({configured:true,locked:false,lockMinutes:5})
+    const base={username:'devops',protocol:'ssh',auth:'key',address:'127.0.0.1',port:22,group:'',tags:[],note:'',favorite:false}
+    const data={version:1,groups:[],demo:false,theme:'dark',hosts:[
+      {...base,id:'a',name:'Debian',tags:['Debian'],auth:'password'},
+      {...base,id:'b',name:'Ubuntu',tags:['Ubuntu']},
+      {...base,id:'c',name:'Rocky',tags:['Rocky Linux']},
+      {...base,id:'d',name:'Windows',auth:'password',protocol:'rdp',port:3389,username:'administrator'}
+    ]}
+    window.hardware=['c']
+    window.termdesk={
+      security:{status:state,setup:state,unlock:state,lock:state,setLockMinutes:state,changePassword:state,activity:async()=>{},onChange:()=>()=>{},onYubiKeyPrompt:()=>()=>{}},
+      snapshot:async()=>({revision:1,data}),onWorkspaceChange:()=>()=>{},
+      onVaultChange:listener=>{window.bindingChanged=listener;return ()=>{}},
+      vault:{yubiKeyHostIds:async()=>window.hardware}
+    }
+  })
+  await page.reload()
+  const library=page.locator('.host-library-grid')
+  const indicator=(host,name)=>library.locator('article').filter({hasText:host}).getByRole('img',{name,exact:true})
+  for(const layout of ['卡片视图','列表视图']){
+    await button(layout).click()
+    for(const [host,name] of [['Debian','密码登录'],['Ubuntu','SSH 密钥登录'],['Rocky','YubiKey FIDO2 登录'],['Windows','密码登录']]){
+      const icon=indicator(host,name)
+      await icon.hover()
+      await page.locator('.action-tip').filter({hasText:name}).waitFor()
+      assert.ok(await icon.evaluate(el=>{
+        const dot=el.nextElementSibling,username=dot.nextElementSibling
+        const left=dot.getBoundingClientRect().left-el.getBoundingClientRect().right
+        const right=username.getBoundingClientRect().left-dot.getBoundingClientRect().right
+        return dot.textContent==='·' && username.classList.contains('host-username') && left>0 && left===right
+      }))
+    }
+    await button(layout).hover()
+    await page.locator('.action-tip').waitFor({state:'hidden'})
+    if(process.env.TERMDESK_HOST_PREVIEW)await library.screenshot({path:process.env.TERMDESK_HOST_PREVIEW+'-'+layout+'.png'})
+  }
+  await page.evaluate(()=>{window.hardware=['b'];window.bindingChanged()})
+  await indicator('Ubuntu','YubiKey FIDO2 登录').waitFor()
+  await indicator('Rocky','SSH 密钥登录').waitFor()
   assert.deepEqual(errors,[])
-  console.log('PASS: three separate create dialogs, defaults, save, edit, cancel and persisted hosts')
+  console.log('PASS: host creation and editing, authentication icons, tooltips and binding updates in grid and list views')
 } finally {
   await browser?.close()
   await server.close()

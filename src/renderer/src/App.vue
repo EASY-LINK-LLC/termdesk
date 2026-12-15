@@ -57,6 +57,23 @@ const hostSearch=ref<InstanceType<typeof HostSearchConnect>>()
 const hostLibraryView=ref<{focusHost(id?:string):boolean}>()
 const fileManagerView=ref<{retireSession(id:string):void;selectRemote(side:FilePaneId,id:string,path?:string,fileTarget?:SftpFileTarget):void;selectLocal(side:FilePaneId):Promise<void>|undefined;prepareConnection(side:FilePaneId):void}>()
 const vaultRevision=ref(0)
+const yubiKeyHosts=ref(new Set<string>())
+watch([()=>workspace.value.hosts,vaultRevision,()=>securityState.locked],async([hosts,,locked],_,onCleanup)=>{
+  let current=true
+  onCleanup(()=>{current=false})
+  const vault=window.termdesk?.vault
+  if(locked||!vault?.yubiKeyHostIds||!hosts.some(host=>isSshHost(host)&&host.auth==='key')){
+    yubiKeyHosts.value.clear()
+    return
+  }
+  try{
+    const ids=await vault.yubiKeyHostIds()
+    if(current)yubiKeyHosts.value=new Set(ids)
+  }catch{
+    // The host's configured authentication type remains available if the vault is unavailable.
+    if(current)yubiKeyHosts.value.clear()
+  }
+})
 const sessionStates = reactive<Record<string,SessionState>>({})
 const sessionIds=reactive<Record<string,string>>({})
 const unreadOutput=reactive<Record<string,boolean>>({})
@@ -126,6 +143,36 @@ const paneRdp=computed(()=>{
  }
  return {left:target('left'),right:target('right')}
 })
+// ActiveX needs a visible HWND to start the login and host certificate prompts.
+// Return to the requesting pane only if the user stayed on this connection.
+function recordRdpSession(tabId:string,session:string){
+ const fresh=sessionIds[tabId]!==session
+ recordSession(tabId,session)
+ if(!fresh||window.termdesk?.window?.platform!=='win32'||!rdpSetupTarget(tabId))return
+ activateTab(tabId,false)
+ const stop=watch(()=>[activeTab.value,securityState.locked,sessionIds[tabId],sessionStates[tabId]] as const,([selected,locked,id,state])=>{
+  if(locked||selected!==tabId||id!==session||state==='error'||state==='closed'){stop();return}
+  if(state==='connected'){
+   stop()
+   if(filePaneIds.some(side=>paneRdp.value[side]?.session===session))navigate('sftp')
+  }
+ })
+}
+async function prepareWindowsPlugin(session:string){
+ const target=filePaneIds.map(side=>paneRdp.value[side]).find(pane=>pane?.session===session)
+ const bridge=window.termdesk?.rdp
+ if(!target||!session||!bridge||securityState.locked||activeTab.value||page.value!=='sftp')return
+ activateTab(target.tabId,false)
+ await nextTick()
+ const current=()=>!securityState.locked&&activeTab.value===target.tabId&&sessionIds[target.tabId]===session
+ if(!current())return
+ try{
+  await bridge.sendFilePlugin(session)
+  if(current())notify('已提交插件粘贴指令。请在远端打开 TermDeskFiles.exe，再返回 SFTP。','info')
+ }catch(error){
+  if(current())notify(error instanceof Error?error.message.replace(/^Error invoking remote method '[^']+': Error: /,''):'插件发送失败','error')
+ }
+}
 function rdpSetupTarget(id:string){
  if(activeTab.value||page.value!=='sftp'||securityState.locked||rdpObstructed.value)return null
  const side=filePaneIds.find(s=>paneRdp.value[s]?.tabId===id&&!paneRdp.value[s]?.session)
@@ -772,7 +819,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
        <section v-for="tab in tabs" v-show="visibleTabIds.includes(tab.id)" :id="'terminal-pane-'+tab.id" :key="tab.id" class="terminal-pane" :class="{focused:activeTab===tab.id}" :style="paneStyle(tab.id)" :aria-label="terminalTabName(tab)">
         <header v-if="visibleTabIds.includes(tab.id)&&visibleTabIds.length>1" class="terminal-pane-header"><button class="terminal-pane-title" @click="activateTab(tab.id)">{{terminalTabName(tab)}}</button><Button variant="ghost" size="icon-sm" :aria-label="'将 '+terminalTabName(tab)+' 恢复为单终端视图'" title="恢复单终端视图" @click="singleTerminal(tab.id)"><Square/></Button><Button variant="ghost" size="icon-sm" :aria-label="'关闭 '+terminalTabName(tab)" title="关闭此终端" @click="closeConnection(tab.id)"><X/></Button></header>
         <SerialConnectionView v-if="tab.host.protocol==='serial'" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" @state="recordState(tab.id,$event)" @output="recordOutput(tab.id)"/>
-        <RdpConnectionView v-else-if="tab.host.protocol==='rdp'" :setup-target="rdpSetupTarget(tab.id)" :save-connection="!loadFailed?((host,credentialId)=>saveConnectionHost(tab.id,host,credentialId)):undefined" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&!rdpObstructed&&activeTab===tab.id" @session="recordSession(tab.id,$event)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/><ConnectionView v-else :firewall-templates="workspace.firewallTemplates??[]" @directory="openOpsPath(tab.id,$event)" @file="openOpsPath(tab.id,$event,'select')" @config-file="openOpsPath(tab.id,$event,'preview')" :initial-credential-id="tab.initialCredentialId" @open-account="openTerminal" @initialized="initializedConnectionHost(tab.id,$event)" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&visibleTabIds.includes(tab.id)" :vault-revision="vaultRevision" :groups="rows" :save-connection="!loadFailed?((host,credentialId,keys)=>saveConnectionHost(tab.id,host,credentialId,keys)):undefined" @protocol="switchConnectionProtocol(tab.id,$event)" @host="updateConnectionHost(tab.id,$event)" @focus="focusPane(tab.id)" @session="recordSession(tab.id,$event)" @output="recordOutput(tab.id)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/>
+        <RdpConnectionView v-else-if="tab.host.protocol==='rdp'" :setup-target="rdpSetupTarget(tab.id)" :save-connection="!loadFailed?((host,credentialId)=>saveConnectionHost(tab.id,host,credentialId)):undefined" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&!rdpObstructed&&activeTab===tab.id" @session="recordRdpSession(tab.id,$event)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/><ConnectionView v-else :firewall-templates="workspace.firewallTemplates??[]" @directory="openOpsPath(tab.id,$event)" @file="openOpsPath(tab.id,$event,'select')" @config-file="openOpsPath(tab.id,$event,'preview')" :initial-credential-id="tab.initialCredentialId" @open-account="openTerminal" @initialized="initializedConnectionHost(tab.id,$event)" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&visibleTabIds.includes(tab.id)" :vault-revision="vaultRevision" :groups="rows" :save-connection="!loadFailed?((host,credentialId,keys)=>saveConnectionHost(tab.id,host,credentialId,keys)):undefined" @protocol="switchConnectionProtocol(tab.id,$event)" @host="updateConnectionHost(tab.id,$event)" @focus="focusPane(tab.id)" @session="recordSession(tab.id,$event)" @output="recordOutput(tab.id)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/>
        </section>
        <div v-for="(id,index) in visibleTabIds.slice(0,-1)" :key="'separator-'+id" class="terminal-split-separator" :style="{top:separatorTop(index)}" role="separator" aria-orientation="horizontal" :aria-label="'调整第 '+(index+1)+' 与 '+(index+2)+' 个终端高度'" :aria-controls="'terminal-pane-'+id+' terminal-pane-'+visibleTabIds[index+1]" :aria-valuenow="Math.round((activeSplit?.weights[index]||0)*100)" aria-valuemin="0" aria-valuemax="100" tabindex="0" @pointerdown="startSplitResize($event,index)" @keydown="splitKey($event,index)"/>
       </div>
@@ -786,7 +833,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
           <div class="host-create-actions" role="group" aria-label="新增连接">
             <Button v-for="item in createHostDialogs" :key="item.value" :disabled="loadFailed" aria-haspopup="dialog" @click="openHost(item.value)"><Plus aria-hidden="true"/>{{ item.title }}</Button>
           </div><div class="view-switch" aria-label="显示方式"><button :class="{ active: layout === 'grid' }" aria-label="卡片视图" :aria-pressed="layout === 'grid'" @click="layout = 'grid'"><LayoutGrid /></button><button :class="{ active: layout === 'list' }" aria-label="列表视图" :aria-pressed="layout === 'list'" @click="layout = 'list'"><List /></button></div></div></div>
-        <div class="hosts-body"><HostLibrary ref="hostLibraryView" :searching="Boolean(query.trim())" @clear-search="hostSearch?.clear()" :hosts="filtered" :groups="rows" :trail="groupTrail" @select-group="selectGroup" :selected="selected" :layout="layout==='list'?'list':'grid'" :connected-host-ids="[...connectedHosts]" :can-open-window="isDesktop" :readonly="loadFailed" @select="selected=$event" @connect="connectLibraryHost" @new-window="openLibraryWindow" @sftp="connectSftpHost" @edit="editLibraryHost" @move="moveLibraryHost" @copy="copyLibraryHost" @duplicate="copyLibraryHost($event)" @copy-link="copyHostLink" @remove="askRemoveHost"/></div>
+        <div class="hosts-body"><HostLibrary ref="hostLibraryView" :yubi-key-hosts="yubiKeyHosts" :searching="Boolean(query.trim())" @clear-search="hostSearch?.clear()" :hosts="filtered" :groups="rows" :trail="groupTrail" @select-group="selectGroup" :selected="selected" :layout="layout==='list'?'list':'grid'" :connected-host-ids="[...connectedHosts]" :can-open-window="isDesktop" :readonly="loadFailed" @select="selected=$event" @connect="connectLibraryHost" @new-window="openLibraryWindow" @sftp="connectSftpHost" @edit="editLibraryHost" @move="moveLibraryHost" @copy="copyLibraryHost" @duplicate="copyLibraryHost($event)" @copy-link="copyHostLink" @remove="askRemoveHost"/></div>
       </template>
       <KeepAlive v-if="!securityState.locked && (libraryPage==='keys' || libraryPage==='firewall-templates')" :key="libraryPage">
         <FirewallTemplates v-if="!active && page==='firewall-templates'" :templates="workspace.firewallTemplates??[]" :commit="commitFirewallTemplate"/>
@@ -794,7 +841,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
       </KeepAlive>
 
       <section v-else-if="!active && page==='settings'" class="secondary-page settings-page"><h1>设置</h1><SecuritySettings/><AppearanceSettings/><div class="setting-card"><div><h2>关于 TermDesk</h2><p>{{ appVersion }} · SSH、SFTP、RDP、串口与加密凭据库。</p></div><Terminal /></div></section>
-      <FileManager ref="fileManagerView" v-show="!active && page==='sftp'" :active="!securityState.locked&&!active&&page==='sftp'" :sessions="fileSessions" :hosts="fileHosts" :rdp-panes="paneRdp" :groups="rows" :connecting="sftpConnecting" @connection-target="setSftpConnectionTarget" @release-session="releaseFileSession" @select-session="selectSftpSession" @local="selectSftpLocal" @close-target="clearSftpTarget" @connect-host="connectSftpHost"/>
+      <FileManager ref="fileManagerView" @prepare-plugin="prepareWindowsPlugin" v-show="!active && page==='sftp'" :active="!securityState.locked&&!active&&page==='sftp'" :sessions="fileSessions" :hosts="fileHosts" :rdp-panes="paneRdp" :groups="rows" :connecting="sftpConnecting" @connection-target="setSftpConnectionTarget" @release-session="releaseFileSession" @select-session="selectSftpSession" @local="selectSftpLocal" @close-target="clearSftpTarget" @connect-host="connectSftpHost"/>
     </main>
   </div>
   <Tips :status="workspaceTip"/>

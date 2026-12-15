@@ -5,7 +5,7 @@ const { randomUUID, createHash } = require('node:crypto')
 
 const MAX_TEXT = 4096, MAX_ROOTS = 64, MAX_ENTRIES = 512, MAX_DEPTH = 16
 const MAX_BYTES = 8 * 1024 * 1024 * 1024
-const errorCodes = new Set(['clipboard-not-ready', 'clipboard-unsupported', 'clipboard-invalid-data', 'clipboard-read-failed', 'clipboard-write-failed', 'clipboard-transfer-failed', 'clipboard-too-large', 'clipboard-generation-changed', 'clipboard-timeout', 'clipboard-cancelled', 'clipboard-local-changed'])
+const errorCodes = new Set(['clipboard-not-ready', 'clipboard-inactive', 'clipboard-invalid-files', 'clipboard-files-unavailable', 'clipboard-interface-unavailable', 'clipboard-sync-failed', 'clipboard-paste-failed', 'clipboard-focus-required', 'clipboard-busy', 'clipboard-unsupported', 'clipboard-invalid-data', 'clipboard-read-failed', 'clipboard-write-failed', 'clipboard-transfer-failed', 'clipboard-too-large', 'clipboard-generation-changed', 'clipboard-timeout', 'clipboard-cancelled', 'clipboard-local-changed'])
 const failure = code => Object.assign(new Error(code), { code })
 const validText = value => typeof value === 'string' && value.length <= MAX_TEXT && !value.includes('\0') && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u.test(value)
 const validGeneration = value => Number.isSafeInteger(value) && value > 0 && value <= 0xffffffff
@@ -31,7 +31,7 @@ function createClipboardController(options) {
     if (!session || typeof session.id !== 'string' || !session.id) throw failure('clipboard-invalid-session')
     let entry = records.get(session.id)
     if (!entry) {
-      entry = { session, retired: false, paused: false, revision: 0, enabled: false, generation: 0, localGeneration: 0, remote: null, ready: null, materializing: null, pending: new Map(), cancellations: new Map(), localStamp: null, explicitFileIdentity: null, publishQueue: Promise.resolve(), sessionDirectory: null, intentTimer: null, copyIntent: null, copyJob: null }
+      entry = { session, retired: false, paused: false, revision: 0, enabled: false, generation: 0, localGeneration: 0, remote: null, ready: null, materializing: null, pending: new Map(), cancellations: new Map(), localStamp: null, explicitFileIdentity: null, publishQueue: Promise.resolve(), sessionDirectory: null, copyIntent: null, copyJob: null }
       records.set(session.id, entry)
     }
     if (entry.session !== session || entry.retired || disposed) throw failure('clipboard-cancelled')
@@ -221,10 +221,13 @@ function createClipboardController(options) {
     localWrites = task.catch(() => {})
     return task
   }
-  async function windowsSync(entry, direction) {
-    requireAllowed(entry)
-    const request = randomUUID(), item = pending(entry, request, 'sync', { direction })
-    try { transmit(entry, { type: 'clipboard-sync', direction, request }) }
+  async function pasteFiles(session, plugin = false) {
+    const entry = record(session)
+    if (!plugin || platform === 'win32') requireAllowed(entry)
+    const action = plugin ? 'paste-plugin' : 'paste'
+    if (platform !== 'win32') return transmit(entry, { type: 'key', action })
+    const request = randomUUID(), item = pending(entry, request, 'paste', {}, 5000)
+    try { transmit(entry, { type: 'key', action, request }) }
     catch (error) { complete(entry, request, error) }
     return item.promise
   }
@@ -238,14 +241,14 @@ function createClipboardController(options) {
     } catch (error) { complete(entry, key, error) }
     return item.promise
   }
-  // Only the main process supplies this bundled file. No OS clipboard polling
-  // or desktop input ownership is activated for a background file pane.
+  // The main process supplies the fixed plugin. Windows requires the visible target.
   async function offerPlugin(session, filename) {
     const entry = record(session), revision = entry.revision
     const files = await validateFiles([filename])
     current(entry, revision)
     if (files[0].name !== 'TermDeskFiles.exe') throw failure('clipboard-invalid-files')
     if (platform === 'win32') {
+      requireAllowed(entry)
       const request = randomUUID(), item = pending(entry, request, 'set-files')
       try { transmit(entry, { type: 'clipboard-set-files', plugin: true, request, paths: [files[0].path] }) }
       catch (error) { complete(entry, request, error) }
@@ -259,14 +262,13 @@ function createClipboardController(options) {
     if (platform === 'win32') {
       if (paths !== undefined) {
         const files = await validateFiles(paths)
-        current(entry, revision)
+        current(entry, revision); requireAllowed(entry)
         const request = randomUUID(), item = pending(entry, request, 'set-files')
         try { transmit(entry, { type: 'clipboard-set-files', request, paths: files.map(file => file.path) }) }
         catch (error) { complete(entry, request, error) }
         return item.promise
       }
-      await windowsSync(entry, 'to-remote')
-      return { kind: 'clipboard' }
+      throw failure('clipboard-unsupported')
     }
     return publishLocal(entry, revision, paths)
   }
@@ -372,7 +374,7 @@ function createClipboardController(options) {
   }
   async function toLocal(session) {
     const entry = record(session); requireAllowed(entry)
-    if (platform === 'win32') { await windowsSync(entry, 'to-local'); requireAllowed(entry); return { kind: 'clipboard' } }
+    if (platform === 'win32') throw failure('clipboard-unsupported')
     if (entry.remote?.kind === 'files') {
       if (!filesNative?.writeFiles) throw failure('clipboard-unsupported')
       const paths = await materialize(session)
@@ -412,21 +414,12 @@ function createClipboardController(options) {
         if (!validGeneration(event.generation)) throw failure('clipboard-invalid-data')
         const key = 'publish:' + event.generation, item = entry.pending.get(key)
         if (item?.type === 'publish') complete(entry, key, event.success === true ? null : failure('clipboard-transfer-failed'), { kind: item.kind, count: item.count, generation: item.generation })
-      } else if (event.type === 'clipboard-sync' || event.type === 'clipboard-set-files') {
+      } else if (['clipboard-set-files', 'clipboard-paste'].includes(event.type)) {
         const item = entry.pending.get(event.request)
-        if (item && (event.type === 'clipboard-sync' && item.type === 'sync' && item.direction === event.direction || event.type === 'clipboard-set-files' && item.type === 'set-files')) complete(entry, event.request, event.success === true ? null : failure(event.code === 'clipboard-not-ready' ? event.code : 'clipboard-transfer-failed'), { kind: event.type === 'clipboard-set-files' ? 'files' : 'clipboard' })
-      } else if (event.type === 'clipboard-intent' && platform === 'win32') {
-        if (!['to-local', 'to-remote'].includes(event.direction) || !permitted(entry)) return true
-        clearTimeout(entry.intentTimer)
-        const owner = activation
-        entry.intentTimer = setTimeout(() => {
-          entry.intentTimer = null
-          const active = () => owner === activation && permitted(entry)
-          if (active()) void windowsSync(entry, event.direction).then(() => {
-            if (event.direction === 'to-remote' && active()) transmit(entry, { type: 'key', action: 'paste' })
-          }).catch(error => { if (active()) report(entry, error.code) })
-        }, event.direction === 'to-local' ? 100 : 0)
-        entry.intentTimer.unref?.()
+        if (item && event.type === 'clipboard-' + item.type) {
+          const code = errorCodes.has(event.code) ? event.code : 'clipboard-transfer-failed'
+          complete(entry, event.request, event.success === true ? null : failure(code), { kind: item.type === 'set-files' ? 'files' : 'clipboard' })
+        }
       } else if (event.type === 'clipboard-text') {
         if (!validGeneration(event.generation) || !validText(event.text)) throw failure('clipboard-invalid-data')
         const intent = consumeCopyIntent(entry, event.generation)
@@ -481,7 +474,15 @@ function createClipboardController(options) {
     const previous = selected, next = session ? record(session) : null
     if (previous !== next) {
       activation++
-      if (previous) { clearTimeout(previous.intentTimer); previous.intentTimer = null; enabled(previous, false) }
+      if (previous) {
+        enabled(previous, false)
+        if (platform === 'win32') {
+          previous.revision++
+          for (const [key, item] of previous.pending) {
+            if (item.type === 'set-files' || item.type === 'paste') complete(previous, key, failure('clipboard-cancelled'))
+          }
+        }
+      }
       selected = next
     }
     if (next) { next.paused = false; enabled(next, permitted(next)) }
@@ -506,7 +507,6 @@ function createClipboardController(options) {
     entry.localStamp = null
     entry.explicitFileIdentity = null
     enabled(entry, false)
-    clearTimeout(entry.intentTimer); entry.intentTimer = null
     for (const key of entry.pending.keys()) complete(entry, key, failure('clipboard-cancelled'))
     entry.materializing = null
   }
@@ -520,7 +520,7 @@ function createClipboardController(options) {
     await Promise.all([...ownedDirectories].map(directory => fs.rm(directory, { recursive: true, force: true }).catch(() => {})))
     ownedDirectories.clear(); records.clear()
   }
-  return { activate, observe, offerPlugin, toRemote, toLocal, copyIntent, materialize, prepareFiles: materialize, localFiles, poll, cancelPending, disposeSession, dispose }
+  return { activate, observe, offerPlugin, pasteFiles, toRemote, toLocal, copyIntent, materialize, prepareFiles: materialize, localFiles, poll, cancelPending, disposeSession, dispose }
 }
 
 module.exports = { createClipboardController }

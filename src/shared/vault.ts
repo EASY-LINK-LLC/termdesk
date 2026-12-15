@@ -7,6 +7,7 @@ export interface VaultApi {
  revealRootPassword(hostId:string):Promise<string>
  available():Promise<boolean>
  list(includeFido?:boolean):Promise<CredentialMeta[]>
+ yubiKeyHostIds():Promise<string[]>
  save(input:VaultInput):Promise<CredentialMeta>
  update(id:string,input:VaultUpdateInput):Promise<CredentialMeta>
  generate(name:string,passphrase:string,username?:string):Promise<CredentialMeta>

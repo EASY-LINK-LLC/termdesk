@@ -48,6 +48,13 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Set up Go for the Windows YubiKey service
+        if: runner.os == 'Windows'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: native/fido2/service/go.mod
+          cache-dependency-path: native/fido2/service/go.sum
+
       - name: Build macOS native components and application ZIP
         if: runner.os == 'macOS'
         shell: bash
@@ -62,6 +69,7 @@ jobs:
         shell: pwsh
         run: |
           ./prototypes/rdp/native/windows/build.ps1
+          ./prototypes/rdp/native/windows/tests/run-display-size.ps1
           npm run package:win
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
@@ -84,6 +92,11 @@ jobs:
       contents: write
     concurrency: release-${{ github.ref }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+
       - uses: actions/download-artifact@v8
         with:
           pattern: TermDesk-*.zip
@@ -112,7 +125,9 @@ jobs:
               exit 0
             fi
           else
-            gh release create "$tag" --verify-tag --draft --title "TermDesk $tag" --generate-notes
+            notes=(--generate-notes)
+            if [[ -f "docs/releases/$tag.md" ]]; then notes=(--notes-file "docs/releases/$tag.md"); fi
+            gh release create "$tag" --verify-tag --draft --title "TermDesk $tag" "${notes[@]}"
           fi
           gh release upload "$tag" "${files[@]}" --clobber
           gh release edit "$tag" --draft=false

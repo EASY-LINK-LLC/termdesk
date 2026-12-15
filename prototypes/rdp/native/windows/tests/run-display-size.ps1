@@ -9,9 +9,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Display fixture compilation failed.' }
     & $output
     if ($LASTEXITCODE -ne 0) { throw 'Display fixture failed.' }
-    $paste = Join-Path $temporary 'text-paste-fixture.exe'
-    & $compiler '/nologo' '/target:exe' '/platform:x64' ('/out:' + $paste) (Join-Path $PSScriptRoot '..\TextPaste.cs') (Join-Path $PSScriptRoot 'TextPasteTest.cs')
-    if ($LASTEXITCODE -ne 0) { throw 'Text paste fixture compilation failed.' }
+    $paste = Join-Path $temporary 'clipboard-sync-fixture.exe'
+    & $compiler '/nologo' '/target:exe' '/platform:x64' ('/out:' + $paste) (Join-Path $PSScriptRoot '..\ClipboardSync.cs') (Join-Path $PSScriptRoot 'ClipboardSyncTest.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'Clipboard sync fixture compilation failed.' }
     & $paste
-    if ($LASTEXITCODE -ne 0) { throw 'Text paste fixture failed.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Clipboard sync fixture failed.' }
 } finally { Remove-Item -LiteralPath $temporary -Recurse -Force }

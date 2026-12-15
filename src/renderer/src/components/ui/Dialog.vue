@@ -10,6 +10,7 @@ import {
 } from "reka-ui";
 import { computed, ref, watch, onActivated, onDeactivated, onBeforeUnmount, type Component } from "vue";
 import { X } from "@lucide/vue";
+import ActionTip from "./ActionTip.vue";
 import { securityState, securityPreview } from '../../security';
 const props = defineProps<{
   open: boolean;
@@ -82,9 +83,9 @@ onBeforeUnmount(hideScrollbar);
               description
             }}</DialogDescription>
           </div>
-          <DialogClose class="dialog-close" :disabled="busy" aria-label="关闭弹窗"
-            ><X aria-hidden="true"
-          /></DialogClose>
+          <ActionTip label="关闭弹窗">
+            <DialogClose class="dialog-close" :disabled="busy" aria-label="关闭弹窗"><X aria-hidden="true" /></DialogClose>
+          </ActionTip>
         </header>
         <div
           class="dialog-body"

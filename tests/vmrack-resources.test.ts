@@ -1,6 +1,6 @@
 import {describe,expect,it,vi} from 'vitest'
 import {createHash} from 'node:crypto'
-import {createResource,editResource,listResources} from '../src/main/vmrackResources'
+import {diskCommand,createResource,editResource,listResources} from '../src/main/vmrackResources'
 import {displayResourceField,resourceTypes,type ResourceKind} from '../src/shared/vmrackResources'
 import type {VmrackKeys} from '../src/shared/vmrack'
 const keys:VmrackKeys={region:'la',accessKey:'FIXTURE',secretKey:'fixture-key'}
@@ -8,7 +8,7 @@ const signal=new AbortController().signal
 const kinds=Object.keys(resourceTypes) as ResourceKind[]
 describe('VMRack resource APIs',()=>{
   it.each(kinds)('loads %s pages by offset and projects only its public fields',async kind=>{
-    const row={name:'web',remark:'backup',fingerprint:'SHA256:test',created_at:1,size_gb:20,status:1,public_ips:['203.0.113.5'],disk:{name:'system'},secret_key:'never-forward',private_key:'never-forward'}
+    const row={name:'web',remark:'backup',fingerprint:'SHA256:test',created_at:1,size_gb:20,status:1,public_ips:['',' 203.0.113.5 ',null,'203.0.113.5','  '],disk:{name:'system'},secret_key:'never-forward',private_key:'never-forward'}
     const send=vi.fn<typeof fetch>().mockImplementation(async url=>{
       const parsed=new URL(String(url))
       expect(parsed.pathname).toBe('/v1/cloud/'+resourceTypes[kind].path)
@@ -31,6 +31,38 @@ describe('VMRack resource APIs',()=>{
     expect(init?.method).toBe('PUT')
     expect(JSON.parse(String(init?.body))).toEqual(kind==='firewall'?{name:'web-1',description:'用途'}:kind==='backup'?{remark:'web-1'}:{name:'web-1'})
     expect(init?.headers).toMatchObject({'x-vm-content-sha256':createHash('sha256').update(String(init?.body)).digest('hex')})
+  })
+  it('keeps disk metadata and sends only the requested operation against the refreshed disk',async()=>{
+    const id='2013000000000000001',serverId='2013000000000000002'
+    const disk={id,server_id:'0',region_id:'10',disk_type:2,status:2,auto_renew:false}
+    const send=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({list:[disk]}))
+    const [row]=await listResources(keys,'disk',undefined,signal,send)
+    expect(row.values).toMatchObject({server_id:'0',disk_type:'2',auto_renew:'false',region_id:'10'})
+    for(const cmd of [{type:'attach',serverId},{type:'detach',serverId},{type:'autoRenew',enabled:true}]){
+      send.mockResolvedValueOnce(Response.json({disk})).mockResolvedValueOnce(new Response(null,{status:204}))
+      await diskCommand(keys,id,cmd,signal,send)
+      disk.server_id=serverId;disk.status=4
+    }
+    const base='/v1/cloud/disks/'+id
+    expect(send.mock.calls.slice(1).map(([url,r])=>[new URL(String(url)).pathname,r?.method??'GET',r?.body])).toEqual([
+      [base,'GET',undefined],[base+'/attach','POST',JSON.stringify({server_id:serverId})],
+      [base,'GET',undefined],[base+'/attachment','DELETE',undefined],
+      [base,'GET',undefined],[base+'/auto-renew','PUT','{"auto_renew":true}']
+    ])
+  })
+  it('rejects unsafe disk operations when the type, state, account or attachment changed',async()=>{
+    const send=vi.fn<typeof fetch>(),disk={id:'91',disk_type:2,status:4,server_id:'81'}
+    const detach={type:'detach',serverId:'81'}
+    for(const cmd of [{type:'attach',serverId:'../1'},{type:'autoRenew',enabled:'false'},{type:'delete'}])
+      await expect(diskCommand(keys,'91',cmd,signal,send)).rejects.toThrow()
+    expect(send).not.toHaveBeenCalled()
+    for(const change of [{id:'92'},{disk_type:1},{status:6},{server_id:'82'}]){
+      send.mockResolvedValueOnce(Response.json({disk:{...disk,...change}}))
+      await expect(diskCommand(keys,'91',detach,signal,send)).rejects.toThrow('刷新列表')
+    }
+    send.mockResolvedValueOnce(Response.json({disk}))
+    await expect(diskCommand(keys,'91',detach,signal,send,()=>{throw Error('locked')})).rejects.toThrow('locked')
+    expect(send.mock.calls.every(([,r])=>!r?.method||r.method==='GET')).toBe(true)
   })
   it('uses scoped rule and binding paths, preserving full numeric identifiers',async()=>{
     const rules=vi.fn<typeof fetch>().mockResolvedValue(Response.json({list:[{id:'73',direction:1,cidr:'192.0.2.0/24'}]}))

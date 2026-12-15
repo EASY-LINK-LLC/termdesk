@@ -17,7 +17,7 @@ import RemoteDirectoryView from './RemoteDirectoryView.vue'
 import SftpHostPicker from './SftpHostPicker.vue'
 
 const props=withDefaults(defineProps<{side:FilePaneId;rdp?:RdpFilePane;rdpCopying?:boolean;defaultLocal?:boolean;active:boolean;sessions:FileSession[];hosts:Host[];groups:GroupRow[];connecting:boolean;canTransfer:boolean;transferDestination:string;transferReason?:string;dropActive?:boolean;dropDirectory?:string|null;canDrag?:boolean;nativeDrag?:boolean}>(),{defaultLocal:false,transferReason:'',dropActive:false,dropDirectory:null,canDrag:false,nativeDrag:false})
-const emit=defineEmits<{connectHost:[hostId:string];selectSession:[sessionId:string];local:[];closeTarget:[];connectionTarget:[element:HTMLElement|null];endpoint:[value:FileEndpoint];retireSession:[sessionId:string];transfer:[items:FileItem[]];dragStart:[event:DragEvent,items:FileItem[]];nativeDragStart:[event:PointerEvent,items:FileItem[]];dragEnd:[];dragOver:[event:DragEvent,directory:string|null];dragLeave:[event:DragEvent];drop:[event:DragEvent,directory:string|null]}>()
+const emit=defineEmits<{preparePlugin:[session:string];connectHost:[hostId:string];selectSession:[sessionId:string];local:[];closeTarget:[];connectionTarget:[element:HTMLElement|null];endpoint:[value:FileEndpoint];retireSession:[sessionId:string];transfer:[items:FileItem[]];dragStart:[event:DragEvent,items:FileItem[]];nativeDragStart:[event:PointerEvent,items:FileItem[]];dragEnd:[];dragOver:[event:DragEvent,directory:string|null];dragLeave:[event:DragEvent];drop:[event:DragEvent,directory:string|null]}>()
 const api=window.termdesk?.files
 const mode=ref<'empty'|'local'|'remote'>(props.defaultLocal?'local':'empty')
 const root=ref<LocalFolder|null>(null),local=ref<Listing>({path:'',items:[]}),remote=ref<Listing>({path:'',items:[]}),session=ref('')
@@ -117,6 +117,7 @@ async function sendPlugin(){
  if(!id||!bridge||!visibleRdpSession.value||rdpListing.value||pluginTransfer.value==='sending')return
  if(!pluginSetup.value&&!pluginUnresponsive.value)return
  pluginSetup.value=true
+ if(window.termdesk?.window?.platform==='win32'){emit('preparePlugin',id);return}
  const attempt=++pluginAttempt
  pluginTransfer.value='sending'
  try{

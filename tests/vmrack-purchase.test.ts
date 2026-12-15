@@ -1,5 +1,5 @@
 import {describe,expect,it,vi} from 'vitest'
-import {lookupOrder,preparePurchase,PurchaseSession,purchaseCatalog} from '../src/main/vmrackPurchase'
+import {listOrders,lookupOrder,preparePurchase,PurchaseSession,purchaseCatalog} from '../src/main/vmrackPurchase'
 import type {PurchaseKind} from '../src/shared/vmrackPurchase'
 import type {VmrackKeys} from '../src/shared/vmrack'
 const keys:VmrackKeys={region:'la',accessKey:'TEST',secretKey:'test-only'}
@@ -100,6 +100,35 @@ describe('VMRack purchase',()=>{
     await expect(session.quote(keys,'a','disk',disk,signal(),send)).rejects.toThrow('有效报价')
     expect(calls[0].body).toEqual({size_gb:'50',tenancy_months:'1'})
   })
+  it('loads one signed purchase page, preserving the wire digits and payment failure on HTTP 200',async()=>{
+    const send=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(
+      '{"code":12156200,"data":{"total":"501","list":[{"order_id":2013000000000000009,"amount":1299,"payment_method":1,"status":"6","payment_status":1,"payment_failed_reason":"余额不足","resource_id":"0","resource_ids":[2013000000000000001,"2013000000000000001","0"],"resource_status":2,"internal":"omit"}]}}'
+    ))
+    expect(await listOrders(keys,500,20,signal(),send)).toEqual({total:501,list:[{
+      id:orderId,amount:'1299',status:'6',paymentMethod:'1',payment:'1',delivery:'2',reason:'余额不足',resourceIds:['2013000000000000001']
+    }]})
+    expect(send).toHaveBeenCalledTimes(1)
+    const [url,options]=send.mock.calls[0]
+    expect(String(url)).toBe('https://openapi-la.vmrack.net/v1/cloud/purchases?limit=20&offset=500')
+    expect(options?.method??'GET').toBe('GET')
+    expect(options?.body).toBeUndefined()
+    expect(new Headers(options?.headers).get('authorization')).toContain('VM4-HMAC-SHA256')
+  })
+  it('validates order paging, optional count, empty results and malformed responses',async()=>{
+    const send=vi.fn<typeof fetch>()
+    for(const [offset,limit] of [[-1,20],[0,501],[0,0],[1.1,1],['0',20],[0,'1&offset=5']]){
+      await expect(listOrders(keys,offset,limit,signal(),send)).rejects.toThrow('分页参数')
+    }
+    expect(send).not.toHaveBeenCalled()
+    send.mockResolvedValueOnce(Response.json({total:'0'}))
+    expect(await listOrders(keys,0,20,signal(),send)).toEqual({list:[],total:0})
+    send.mockResolvedValueOnce(Response.json({list:[{order_id:'123'}],total:''}))
+    expect((await listOrders(keys,0,20,signal(),send)).total).toBeUndefined()
+    for(const data of [{total:'-1',list:[]},{total:'1'}, {list:[{order_id:'1'},{order_id:'1'}]},{list:[{order_id:'abc'}]},{list:'bad'}]){
+      send.mockResolvedValueOnce(Response.json(data))
+      await expect(listOrders(keys,0,20,signal(),send)).rejects.toThrow()
+    }
+  })
   it('distinguishes payment failure on HTTP 200, retains 64-bit IDs and refuses a different order',async()=>{
     const send=vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('{"order":{"order_id":2013000000000000009,"amount":"0","payment_status":1,"status":6,"payment_failed_reason":"余额不足","resource_ids":[2013000000000000001]}}'))
     expect(await lookupOrder(keys,orderId,signal(),send)).toMatchObject({id:orderId,amount:'0',status:'6',payment:'1',reason:'余额不足',resourceIds:['2013000000000000001']})
@@ -197,5 +226,70 @@ describe('VMRack purchase',()=>{
     const send=vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({list:[{id:'1',name:'system',disk_type:1},{id:'2',name:'data',disk_type:2}],total:2}))
     expect(await purchaseCatalog(keys,'systemDisks',signal(),send)).toEqual([{value:'1',label:'system'}])
     await expect(purchaseCatalog(keys,'../purchases/disk',signal(),send)).rejects.toThrow('目录')
+  })
+})
+
+describe('VMRack server renewal',()=>{
+  const id='2013000000000000101'
+  const terms=[{tenancy_months:'12',quote:{total:'12000'}},{tenancy_months:1,quote:q}]
+  it('selects a single period, rechecks price, uses the original instance ID and consumes all offers',async()=>{
+    const {session,send}=fixture()
+    send.mockResolvedValueOnce(Response.json({code:12156200,data:{list:terms}}))
+      .mockResolvedValueOnce(Response.json({list:terms}))
+      .mockResolvedValueOnce(Response.json({order:{order_id:orderId,resource_id:id,status:0,payment_status:1,payment_failed_reason:'余额不足'}}))
+    const offers=await session.renewals(keys,'scope',id,signal(),send)
+    expect(offers.map(row=>row.months)).toEqual(['1','12'])
+    const submit=(i:number,scope='scope')=>session.submit(keys,scope,offers[i].ticket,yes,ok,signal,send)
+    await expect(submit(0,'other')).rejects.toThrow('失效')
+    offers[1].resourceId='7'
+    const result=await submit(1)
+    expect(result).toMatchObject({id:orderId,payment:'1',reason:'余额不足'})
+    await expect(submit(0)).rejects.toThrow('失效')
+    const quoteCall=['/v1/cloud/quotes/server-renewal','POST',{id}]
+    expect(send.mock.calls.map(([url,init])=>[new URL(String(url)).pathname,init?.method,JSON.parse(String(init?.body))]))
+      .toEqual([quoteCall,quoteCall,['/v1/cloud/renewals','POST',{resource_type:1,resource_id:id,tenancy_months:'12'}]])
+  })
+  it('renews a disk only with a disk quote, an eligible term and the original disk ID',async()=>{
+    const {session,send}=fixture()
+    const request=()=>session.renewals(keys,'scope',id,signal(),send,'disk')
+    send.mockResolvedValueOnce(Response.json({list:[{tenancy_months:24,quote:q}]}))
+    await expect(request()).rejects.toThrow('期限')
+    send.mockClear()
+    send.mockResolvedValueOnce(Response.json({list:terms})).mockResolvedValueOnce(Response.json({list:terms}))
+      .mockResolvedValueOnce(Response.json({order:{order_id:orderId,resource_id:id}}))
+    const [offer]=await request()
+    expect(offer).toMatchObject({resource:'disk',resourceId:id})
+    offer.resource='server';offer.resourceId='7'
+    const submit=()=>session.submit(keys,'scope',offer.ticket,yes,ok,signal,send)
+    expect((await submit())?.id).toBe(orderId)
+    await expect(submit()).rejects.toThrow('失效')
+    const quote=['/v1/cloud/quotes/disk-renewal','POST',{id}]
+    expect(send.mock.calls.map(([url,init])=>[new URL(String(url)).pathname,init?.method,JSON.parse(String(init?.body))]))
+      .toEqual([quote,quote,['/v1/cloud/renewals','POST',{resource_type:3,resource_id:id,tenancy_months:'1'}]])
+  })
+  it('never pays when cancelled, repriced, or the selected term disappears',async()=>{
+    for(const next of [null,[terms[0]],[{tenancy_months:1,quote:{...q,total:1222}}]]){
+      const {session,send}=fixture()
+      send.mockResolvedValueOnce(Response.json({list:terms})).mockResolvedValueOnce(Response.json({list:next}))
+      const [offer]=await session.renewals(keys,'scope',id,signal(),send)
+      const result=session.submit(keys,'scope',offer.ticket,async()=>!!next,ok,signal,send)
+      if(next)await expect(result).rejects.toThrow('平台报价已变化')
+      else expect(await result).toBeNull()
+      expect(send.mock.calls.every(([url])=>String(url).endsWith('/quotes/server-renewal'))).toBe(true)
+    }
+  })
+  it('rejects invalid or duplicate quote data and never retries an uncertain payment',async()=>{
+    const {session,send}=fixture()
+    const request=()=>session.renewals(keys,'scope',id,signal(),send)
+    for(const list of [[],[terms[0],terms[0]],[{tenancy_months:'2',quote:q}],[{tenancy_months:1,quote:{total:-20}}]]){
+      send.mockResolvedValueOnce(Response.json({list}))
+      await expect(request()).rejects.toThrow()
+    }
+    send.mockResolvedValueOnce(Response.json({list:terms})).mockResolvedValueOnce(Response.json({list:terms})).mockRejectedValueOnce(new Error('timeout'))
+    const [offer]=await request()
+    const submit=()=>session.submit(keys,'scope',offer.ticket,yes,ok,signal,send)
+    await expect(submit()).rejects.toThrow('避免重复扣款')
+    await expect(submit()).rejects.toThrow('失效')
+    expect(send.mock.calls.filter(([url])=>String(url).endsWith('/renewals'))).toHaveLength(1)
   })
 })

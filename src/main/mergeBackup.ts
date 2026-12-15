@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { createEmptyWorkspace, parseWorkspace } from '../shared/model'
 import { groupRows, type HostGroup } from '../shared/hostGroups'
 import { parseSnippets } from '../shared/snippets'
-import { readVmrackRecord, vmrackDocument } from './vmrack'
+import { readVmrackRecord, vmrackAccountKey, vmrackDocument } from './vmrack'
 import { credentialEndpoint } from './hostEndpoint'
 import { isSshHost, type Host } from '../shared/model'
 import { isFidoReference } from '../shared/vault'
@@ -220,7 +220,7 @@ export function mergeBackupDocument(name:FileName, local:string|undefined, incom
     case vmrackDocument: {
       const target=readVmrackRecord(local),source=readVmrackRecord(incoming)
       if(!target.accounts.length)return source.accounts.length?incoming:local??incoming
-      const accounts=appendMissing(target.accounts,source.accounts,a=>a.accessKey)
+      const accounts=appendMissing(target.accounts,source.accounts,vmrackAccountKey)
       if(accounts.length===target.accounts.length)return local!
       const ids=new Set(target.accounts.map(a=>a.revision))
       for(const account of accounts.slice(target.accounts.length)){

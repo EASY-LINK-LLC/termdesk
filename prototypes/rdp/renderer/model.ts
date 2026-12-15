@@ -41,7 +41,7 @@ export function validateConnect(input: ConnectRequest) {
   if (!input.host.trim() || input.host.length > 253 || /[\s\0]/.test(input.host.trim()) || !input.username.trim() || input.username.length > 256 || /[\r\n\0]/.test(input.username) || input.domain.length > 256 || /[\r\n\0]/.test(input.domain) || input.password.length > 4096 || !Number.isInteger(input.port) || input.port < 1 || input.port > 65535 || !Number.isInteger(input.width) || !Number.isInteger(input.height) || input.width < 1 || input.height < 1 || input.width > 8192 || input.height > 8192 || input.network !== 'auto') throw new Error('请检查地址、端口和账号。')
 }
 
-export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: { measureViewport?: (key: string) => Promise<{ width: number; height: number } | undefined>; onChange?: () => void; onNotice?: (message: string) => void; onFrame?: (tab: PrototypeTab, frame: RdpFrame) => void; onDeactivate?: (id: string) => void; onPresentationInvalidated?: () => void; onInputReleased?: (id: string) => void; key?: () => string } = {}) {
+export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: { measureViewport?: (key: string) => Promise<{ width: number; height: number } | undefined>; onChange?: () => void; onNotice?: (message: string, tone?: 'info' | 'error') => void; onFrame?: (tab: PrototypeTab, frame: RdpFrame) => void; onDeactivate?: (id: string) => void; onPresentationInvalidated?: () => void; onInputReleased?: (id: string) => void; key?: () => string } = {}) {
   const state: PrototypeWorkspace = { tabs: [], activeKey: '', formOpen: true, locked: false, info: null, notice: '' }
   let disposed = false, creating = 0, earlyBytes = 0, presentationRevision = 0, activationRevision = 0, presentationRunning = false
   let desiredPresentation: ViewPresentation[] = [], suspension = Promise.resolve(), activation = Promise.resolve(), presentationTask = Promise.resolve()
@@ -95,6 +95,8 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
       if (!['connecting', 'connected'].includes(tab.state) || !['busy', 'ready', 'error'].includes(event.state)) return
       tab.clipboardState = event.state; tab.clipboardMessage = (event.message || '').slice(0, 512)
       if (event.state === 'error') notify(tab.clipboardMessage || '剪贴板操作失败。')
+      else if (event.state === 'ready' && tab.clipboardMessage && state.info?.platform === 'win32' && active() === tab && !state.locked)
+        options.onNotice?.(tab.clipboardMessage, 'info')
       change()
     } else if (event.type === 'frame' && tab.state !== 'error' && tab.state !== 'closed' && tab.state !== 'certificate-required') options.onFrame?.(tab, event.frame)
   }

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { Fingerprint, KeyRound, X } from '@lucide/vue'
 import { keyRoles, type PivChoice, type YubiKeyPromptEvent, type YubiKeyRole } from '../../../shared/security'
 import Button from './ui/Button.vue'
+import FidoCredentialForm from './FidoCredentialForm.vue'
 import { securityState } from '../security'
 import { notify } from '../tips'
 
@@ -11,7 +12,7 @@ const props = defineProps<{ blocked: boolean }>()
 const instructions: Record<YubiKeyRole,string> = {
   primary: '请插入要登记的主钥匙。',
   backup: '请插入要登记的备用钥匙，主钥匙可保持连接。',
-  fido: '请只插入本次要读取或创建凭据的一把 YubiKey。',
+  fido: '识别设备序列号后，即可输入 FIDO2 PIN。',
   original: '请插入任意一把已配对钥匙，验证后才能登记新钥匙。',
   removal: '请插入任意一把已配对的 YubiKey。',
   'new-primary': '请插入新的主钥匙，原钥匙可保持连接。',
@@ -20,11 +21,17 @@ const instructions: Record<YubiKeyRole,string> = {
   'backup-file': '请插入一把与此备份配对的 YubiKey。',
 }
 const state = ref<{
-  id: string; stage: 'insert' | 'choose' | 'connecting' | 'touch' | 'failed'
+  id: string; stage: 'insert' | 'choose' | 'connecting' | 'reading' | 'touch' | 'failed'
+  action?:'read'|'create'
+  serials?:number[]
   role:YubiKeyRole; message:string; removalSerial?:number; elevationTarget?:string; choices?:PivChoice[]; selected?:number
 }>()
-const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败'}
-const title = computed(() => titles[state.value?.stage??'insert'])
+const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败'}
+const title = computed(() => {
+  const current=state.value
+  if(current?.stage==='choose'&&current.role==='fido')return current.action==='create'?'新增 FIDO2 SSH 密钥':'读取 YubiKey 凭据'
+  return titles[current?.stage??'insert']
+})
 const alternatives = computed(() => {
   const choices = state.value?.choices ?? []
   return choices.length > 1 ? choices.filter(key => key.serial !== state.value?.selected) : []
@@ -76,6 +83,19 @@ async function receive(event: YubiKeyPromptEvent) {
     }
     cancelling.value = false
     state.value = { id: event.id, role:state.value.role, stage: 'failed', message: event.message }
+  } else if (event.stage === 'fido-devices') {
+    if(state.value.role!=='fido'||!['insert','connecting','choose'].includes(state.value.stage))return
+    state.value.stage='choose'
+    state.value.action=event.action
+    state.value.serials=event.serials
+    state.value.message=''
+  } else if (event.stage === 'fido') {
+    if(state.value.role!=='fido'||state.value.stage==='failed')return
+    // Device lists and discovery progress arrive on separate pipes.
+    if(state.value.serials&&event.phase!=='reading')return
+    state.value.stage=event.phase==='waiting'?'insert':event.phase
+    state.value.message=event.phase==='waiting'?instructions.fido:event.phase==='connecting'
+      ?'已检测到 YubiKey，正在连接 FIDO2 接口。':'正在读取 FIDO2 凭据，请保持钥匙连接。'
   } else if (event.stage === 'devices') {
     const current=state.value
     current.choices=event.choices
@@ -126,9 +146,9 @@ function keydown(event: KeyboardEvent) {
   if (event.key === 'Tab') {
     event.preventDefault()
     document.documentElement.dataset.inputMethod = 'keyboard'
-    const buttons=Array.from(dialog.value.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
-    const index=buttons.indexOf(document.activeElement as HTMLButtonElement)
-    buttons[index<0?0:(index+(event.shiftKey?-1:1)+buttons.length)%buttons.length]?.focus()
+    const controls=Array.from(dialog.value.querySelectorAll<HTMLElement>('button:enabled:not([tabindex="-1"]),input:enabled'))
+    const index=controls.indexOf(document.activeElement as HTMLElement)
+    controls[index<0?0:(index+(event.shiftKey?-1:1)+controls.length)%controls.length]?.focus()
   }
 }
 
@@ -147,15 +167,15 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport v-if="state && container" :to="container">
-    <dialog ref="dialog" class="key-prompt" autofocus aria-labelledby="key-prompt-title" aria-describedby="key-prompt-message" @cancel.prevent="dismiss">
-      <h2 id="key-prompt-title">{{ title }}</h2>
+    <dialog ref="dialog" class="key-prompt" :class="{'fido-prompt':state.role==='fido'}" autofocus aria-labelledby="key-prompt-title" :aria-describedby="state.message?'key-prompt-message':undefined" @cancel.prevent="dismiss">
+      <h2 id="key-prompt-title"><span v-if="state.role==='fido'" class="fido-mark"><Fingerprint aria-hidden="true"/></span>{{ title }}</h2>
       <Button class="key-close" variant="ghost" size="icon" aria-label="关闭 YubiKey 弹层" :disabled="cancelling" @click="dismiss"><X aria-hidden="true"/></Button>
       <div v-if="alternatives.length>1" class="device-choices" role="group" aria-label="选择 YubiKey">
         <Button v-for="item in alternatives" :key="item.serial" class="device-choice" :disabled="cancelling" @click="selectDevice(item.serial)">
           <KeyRound aria-hidden="true"/>{{ choiceLabel(item) }}
         </Button>
       </div>
-      <div v-else class="device" :class="{short: alternatives.length}" aria-hidden="true">
+      <div v-else-if="state.role!=='fido'" class="device" :class="{short: alternatives.length}" aria-hidden="true">
         <span class="reticle"></span>
         <div class="key"><span class="plug"></span><span class="casing"><span class="hole"></span><span class="contact"><Fingerprint/></span></span></div>
       </div>
@@ -163,7 +183,8 @@ onBeforeUnmount(() => {
       <p v-if="state.role==='new-primary' || state.role==='new-backup'">读取新钥匙</p>
       <p v-if="state.removalSerial">将移除序列号为 {{ state.removalSerial }} 的钥匙</p>
       <p v-if="state.elevationTarget">提权验证 · {{ state.elevationTarget }}</p>
-      <p id="key-prompt-message" :class="{failed: state.stage === 'failed'}" role="status">{{ cancelling ? '正在取消…' : state.message }}</p>
+      <p v-if="cancelling || state.message" id="key-prompt-message" :class="{failed: state.stage === 'failed'}" role="status">{{ cancelling ? '正在取消…' : state.message }}</p>
+      <FidoCredentialForm v-if="state.stage==='choose' && state.action && state.serials && !cancelling" :key="state.id" :prompt-id="state.id" :action="state.action" :serials="state.serials" @cancel="dismiss"/>
       <Button v-if="alternatives.length===1" :key="alternatives[0].serial" class="device-choice alternate" size="sm" :disabled="cancelling" @click="selectDevice(alternatives[0].serial)">
         {{ choiceLabel(alternatives[0]) }}
       </Button>
@@ -184,6 +205,12 @@ onBeforeUnmount(() => {
 .key-prompt .key-close { position:absolute; right:12px; top:12px; }
 .key-prompt p { margin:12px 0 0; font-size:14px; line-height:1.6; color:var(--muted-foreground); overflow-wrap:anywhere; }
 .key-prompt p.failed { color:var(--destructive); }
+.key-prompt.fido-prompt { width:min(440px,calc(100vw - 32px)); border-radius:16px; text-align:left; padding:clamp(16px,4vw,24px); overflow:auto; }
+.fido-prompt h2 { display:flex; align-items:center; gap:12px; font-size:18px; line-height:1.4; padding:0 32px 0 0; }
+.fido-mark { display:grid; place-items:center; width:36px; height:36px; flex:none; border-radius:11px; color:var(--primary); background:var(--primary-soft); }
+.fido-mark svg { width:23px; height:23px; }
+.fido-prompt .key-close { top:calc(clamp(16px,4vw,24px) + 4px); right:clamp(16px,4vw,24px); width:28px; height:28px; }
+.fido-prompt p { margin-top:20px; font-size:13px; }
 .device-choices {
   display:flex; flex-direction:column; justify-content:safe center;
   overflow-y:auto; height:160px; margin-top:12px; padding:4px; gap:8px;

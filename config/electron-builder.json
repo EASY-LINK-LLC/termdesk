@@ -59,6 +59,7 @@
     "artifactName": "TermDesk-${version}-windows-${arch}.${ext}",
     "extraResources": [
       { "from": "native/fido2/credentials.py", "to": "fido2/credentials.py" },
+      { "from": "native/fido2/windows_reader.py", "to": "fido2/windows_reader.py" },
       { "from": "prototypes/rdp/file-plugin/TermDeskFiles.exe", "to": "rdp/TermDeskFiles.exe" },
       {
         "from": "prototypes/rdp/native/windows/out/termdesk-rdp-host.exe",
@@ -72,9 +73,8 @@
   },
   "nsis": {
     "oneClick": false,
-    "perMachine": false,
-    "selectPerMachineByDefault": true,
-    "allowToChangeInstallationDirectory": true,
+    "perMachine": true,
+    "allowToChangeInstallationDirectory": false,
     "deleteAppDataOnUninstall": false,
     "include": "build/installer.nsh",
     "artifactName": "TermDesk-${version}-windows-${arch}-setup.${ext}"
@@ -83,6 +83,6 @@
     "nsis": "1.2.1"
   },
   "afterAllArtifactBuild": "scripts/cleanup-mac-stage.cjs",
-  "afterPack": "scripts/pack-windows-fido.cjs",
+  "afterPack": "scripts/verify-desktop-package.cjs",
   "beforePack": "scripts/check-rdp-package.cjs"
 }

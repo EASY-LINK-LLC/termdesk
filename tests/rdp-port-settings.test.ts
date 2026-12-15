@@ -29,7 +29,7 @@ it('generates a Windows PowerShell script scoped to the native RDP listener',()=
 it('only offers a script file to the requesting session and cleans it up on disconnect',async()=>{
   const {service,runtime,invoke}=setup()
   await service.deliver(runtime,'session-1',22289,'send',()=>{})
-  const call=invoke.mock.calls.find(([action])=>action==='drop-files')![1] as {id:string;paths:string[]}
+  const call=invoke.mock.calls.find(([action])=>action==='send-local-files')![1] as {id:string;paths:string[]}
   expect(call.id).toBe('session-1')
   expect(await readFile(call.paths[0],'utf8')).toEqual(rdpPortScript(3389,22289))
   service.end('session-1')
@@ -39,7 +39,7 @@ it('checks session access after staging and before sending',async()=>{
   const {service,runtime,invoke}=setup()
   const guard=vi.fn().mockImplementationOnce(()=>{}).mockImplementation(()=>{throw Error('locked')})
   await expect(service.deliver(runtime,'id',22289,'send',guard)).rejects.toThrow('locked')
-  expect(invoke.mock.calls.map(([action])=>action)).not.toContain('drop-files')
+  expect(invoke.mock.calls.map(([action])=>action)).not.toContain('send-local-files')
 })
 it('saving or cancelling a local script never sends a command to the desktop',async()=>{
   const {service,runtime,invoke}=setup()

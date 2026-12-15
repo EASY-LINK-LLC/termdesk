@@ -19,8 +19,655 @@ async function assertTipInFront(page){
     return width>0 && height>0 && tip.contains(document.elementFromPoint(left+width/2,top+height/2))
   },undefined,{timeout:2500})
 }
+async function escapeAfterTips(page){
+  // The app handles Escape on the newest tip before the dialog or its menu.
+  await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+  await page.keyboard.press('Escape')
+}
+async function testMetal(desktop,page,click){
+  await desktop.evaluate(()=>{
+    globalThis.testDetail=true
+    globalThis.metalFixture={id:'2013000000000000123',name:'metal-demo',region_id:'11',region_name:'洛杉矶',os:'Debian 12 x64',status:1,
+      auto_renew:false,created_at:'1795490087',expire_at:'1798082087',bandwidth:'500',bandwidth_type_id:'2125831754123055104',
+      public_ips:['192.0.2.15','192.0.2.16'],configuration:[{key:'cpu',value:'Xeon Gold'},{key:'memory',value:'128 GB'},{key:'disk',value:'2 × 1 TB NVMe'}]}
+  })
+  await click('裸金属')
+  const list=page.locator('.metal-list'),search=page.getByLabel('搜索裸金属')
+  await list.getByText('metal-demo').waitFor()
+  const multiple=list.getByRole('row').filter({hasText:'metal-many'})
+  const blank=list.getByRole('row').filter({hasText:'metal-empty'})
+  assert.equal((await blank.locator('td').nth(1).innerText()).trim(),'—')
+  assert.equal(await multiple.getByText('+11').count(),1)
+  const heights=await list.locator('tbody tr').evaluateAll(rows=>rows.map(r=>r.getBoundingClientRect().height))
+  if(process.env.TERMDESK_DETAIL_PREVIEW){
+    await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+    await page.locator('.resource-box').screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-list.png'})
+  }
+  assert.ok(Math.max(...heights)<=54&&Math.max(...heights)-Math.min(...heights)<=1,JSON.stringify(heights))
+  const badge=multiple.getByRole('button',{name:'查看 11 个附加公网 IP'})
+  await multiple.getByRole('button',{name:'复制主 IP 192.0.2.101'}).waitFor()
+  await badge.click()
+  const extra=page.getByRole('button',{name:'复制 192.0.2.112'})
+  await extra.waitFor()
+  await page.keyboard.press('Escape')
+  await extra.waitFor({state:'hidden'})
+  await search.fill('192.0.2.112')
+  await multiple.getByText('192.0.2.101',{exact:true}).waitFor()
+  await badge.hover()
+  await page.locator('.vps-ip-popover .matched').getByText('192.0.2.112',{exact:true}).waitFor()
+  await search.click()
+  assert.equal(await list.locator('tbody tr').count(),1)
+  await search.fill('metal')
+  await click('metal-demo')
+  const detail=page.getByRole('region',{name:'裸金属详情'}),dialog=page.getByRole('dialog')
+  const preview=async tab=>{
+    if(!process.env.TERMDESK_DETAIL_PREVIEW)return
+    await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+    await detail.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-'+tab+'.png'})
+  }
+  await detail.getByText('Xeon Gold').waitFor()
+  await preview('overview')
+  await detail.getByRole('button',{name:'修改名称'}).hover()
+  await page.locator('.action-tip').filter({hasText:'修改名称'}).waitFor({timeout:1500})
+  await click('修改名称')
+  await dialog.getByLabel('服务器名称').fill('metal-new')
+  await click('确认修改服务器名称')
+  await detail.getByText('metal-new',{exact:true}).waitFor()
+  for(const name of ['关机','开机','重启','开启自动续费']){
+    await click(name)
+    await click('确认'+name)
+    await dialog.waitFor({state:'detached'})
+  }
+  await click('续费')
+  await dialog.getByText('裸金属续费').waitFor()
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=true})
+  await click('核对并续费')
+  await dialog.getByText('2013000000000000412').waitFor()
+  await click('关闭')
+  await click('更换系统')
+  await dialog.getByRole('combobox',{name:'Debian 版本'}).click()
+  await page.getByRole('option',{name:'Debian 13 x64'}).click()
+  await click('生成随机密码')
+  await dialog.getByRole('checkbox').check()
+  await click('核对并重装')
+  await detail.getByText('Debian 13 x64').waitFor()
+  await click('升级带宽')
+  await dialog.getByLabel('目标带宽（Mbps）').fill('550')
+  assert.ok(await dialog.getByRole('button',{name:'登录并询价'}).isDisabled())
+  await dialog.getByLabel('目标带宽（Mbps）').fill('600')
+  await click('登录并询价')
+  await dialog.getByText(/订单号.*815/).waitFor()
+  await click('关闭')
+  await detail.getByText('600 Mbps').waitFor()
+  await click('IP 地址')
+  await click('登录官网核实 IP 分组')
+  await detail.getByText('附加 IPv4 地址').waitFor()
+  assert.equal(await detail.getByRole('button',{name:'删除 192.0.2.15'}).count(),0)
+  await preview('ip')
+  await click('删除 192.0.2.16')
+  await click('登录并核对地址')
+  await dialog.waitFor({state:'detached'})
+  await desktop.evaluate(()=>{globalThis.ipApprove=true})
+  for(const op of ['添加 IPv4','更换公网 IP 192.0.2.15']){
+    await click(op)
+    await click('获取报价')
+    await click('核对并下单')
+    await dialog.getByText('2013000000000000412').waitFor()
+    await click('关闭')
+  }
+  await click('操作日志')
+  await detail.getByText('裸金属重启').waitFor()
+  await click('登录官网补充 IP 和 Trace ID')
+  await detail.getByText('trace-metal').waitFor()
+  await preview('logs')
+  await detail.getByRole('button',{name:'复制 trace-metal'}).hover()
+  await page.locator('.action-tip').filter({hasText:'复制 Trace ID'}).waitFor({timeout:1500})
+  await detail.getByLabel('筛选操作').fill('未匹配')
+  await detail.getByText('没有匹配的操作').waitFor()
+  await click('返回裸金属列表')
+  assert.equal(await page.getByLabel('搜索裸金属').inputValue(),'metal')
+  await page.getByRole('button',{name:'metal-new',exact:true}).waitFor()
+  assert.equal(await desktop.evaluate(()=>fixturePaths.filter(p=>p.startsWith('/v1/cloud/servers/')).length),0)
+  console.log('PASS: bare metal management, dedicated reinstall, IP changes, deletion, upgrade, renewal, logs and return')
+}
+async function testOrders(desktop,page,click){
+  const table=page.getByRole('table',{name:'平台订单'})
+  const dialog=page.getByRole('dialog',{name:'订单详情'})
+  const requests=()=>desktop.evaluate(()=>fixturePaths.filter(p=>p.startsWith('/v1/cloud/purchases')))
+  assert.deepEqual(await requests(),[])
+  await click('订单列表')
+  await table.getByText('2013000000000000009').waitFor()
+  assert.equal(await table.locator('tbody tr').count(),20)
+  assert.deepEqual(await requests(),['/v1/cloud/purchases'])
+  await page.getByText('共 21 笔').waitFor()
+  assert.equal(await page.getByRole('button',{name:/本地记录|平台订单/}).count(),0)
+  assert.ok(await page.evaluate(()=>!('orderHistory' in window.termdesk.vmrack)&&!('rechargeHistory' in window.termdesk.vmrack)))
+  if(process.env.TERMDESK_DETAIL_PREVIEW){
+    await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+    await page.locator('.console-content').screenshot({path:process.env.TERMDESK_DETAIL_PREVIEW+'-orders.png',scale:'css'})
+  }
+  await click('2013000000000000412')
+  await dialog.getByText('余额不足').waitFor()
+  assert.deepEqual(await requests(),['/v1/cloud/purchases'])
+  await click('刷新订单状态')
+  await dialog.getByText('已完成').waitFor()
+  await click('关闭弹窗')
+  await table.getByRole('row').filter({hasText:'2013000000000000412'}).getByText('已完成').waitFor()
+  await click('下一页')
+  await table.getByText('2013000000000000120').waitFor()
+  assert.equal(await table.locator('tbody tr').count(),1)
+  assert.ok(await page.getByRole('button',{name:'下一页'}).isDisabled())
+  await page.getByRole('combobox',{name:'每页行数'}).click()
+  await page.getByRole('option',{name:'10 条 / 页',exact:true}).click()
+  await table.getByText('2013000000000000009').waitFor()
+  assert.equal(await table.locator('tbody tr').count(),10)
+  await page.getByLabel('订单号',{exact:true}).fill('2013000000000000009')
+  await click('查询订单')
+  await dialog.getByText('$ 10.99').waitFor()
+  await click('关闭弹窗')
+  await desktop.evaluate(()=>{globalThis.orderListFails=true})
+  await click('刷新列表')
+  await page.getByRole('alert').filter({hasText:'404'}).waitFor()
+  assert.equal(await table.count(),0)
+  assert.equal(await page.getByText('本地记录',{exact:true}).count(),0)
+  await desktop.evaluate(()=>{globalThis.orderListFails=false;globalThis.orderListEmpty=true})
+  await click('重试')
+  await page.getByText('此账号暂无平台订单').waitFor()
+  await desktop.evaluate(()=>{globalThis.orderListEmpty=false;globalThis.fixtureApprove=true})
+  await click('云硬盘')
+  await click('购买云硬盘')
+  await page.getByLabel('容量（GB）',{exact:true}).fill('60')
+  await click('获取报价')
+  await click('核对并下单')
+  await dialog.getByText('交付成功').waitFor()
+  await click('关闭弹窗')
+  await table.getByText('2013000000000000009').waitFor()
+  await desktop.evaluate(()=>{globalThis.orderListEmpty=true})
+  await click('刷新列表')
+  await page.getByText('此账号暂无平台订单').waitFor()
+  assert.equal(await page.getByText('2013000000000000009',{exact:true}).count(),0)
+  assert.equal((await requests()).filter(p=>p==='/v1/cloud/purchases/disk').length,1)
+  console.log('PASS: signed platform orders, paging, manual lookup, refresh, no local fallback, post-purchase receipt')
+}
+async function testDisks(desktop,page,click){
+  await desktop.evaluate(()=>{globalThis.diskFixture={id:'2013000000000000101',name:'disk-01',size_gb:2000,disk_type:2,status:2,server_id:'0',auto_renew:true,expire_at:'1800000000'}})
+  await click('云硬盘')
+  await page.getByText('disk-01',{exact:true}).waitFor()
+  const shot=process.env.TERMDESK_VMRACK_SCREENSHOT
+  const filter=await page.getByRole('combobox',{name:'磁盘类型'}).boundingBox()
+  assert.ok(filter.width<160&&filter.height<=36)
+  const box=page.locator('.resource-box')
+  if(shot)await box.screenshot({path:shot+'-disk.png'})
+  const tip=page.locator('.action-tip')
+  for(const [action,label] of [['重命名','重命名'],['续费','续费云硬盘'],['挂载','挂载云硬盘']]){
+    const button=box.getByRole('button',{name:action+' disk-01',exact:true})
+    await button.hover()
+    await tip.filter({hasText:label}).waitFor({timeout:1500})
+    await page.waitForFunction(()=>document.querySelector('.action-tip')?.getBoundingClientRect().top>0)
+    const rect=await tip.boundingBox(),target=await button.boundingBox()
+    assert.ok(rect.width>36 && rect.height>16 && rect.y+rect.height<=target.y)
+    // Keep the pointer still beyond the initial delay to catch tips that flash and disappear.
+    await page.waitForTimeout(350)
+    assert.ok(await tip.evaluate(el=>el.checkVisibility({opacityProperty:true,visibilityProperty:true})))
+    if(shot){
+      // Capture the existing Electron surface without changing the emulated viewport or pointer.
+      const clip=await box.boundingBox()
+      const png=await desktop.evaluate(async({BrowserWindow},bounds)=>{
+        const image=await BrowserWindow.getAllWindows()[0].webContents.capturePage(bounds)
+        return image.toPNG().toString('base64')
+      },Object.fromEntries(Object.entries(clip).map(([key,n])=>[key,Math.round(n)])))
+      await writeFile(shot+'-'+action+'.png',Buffer.from(png,'base64'))
+      assert.ok(await tip.isVisible())
+    }
+  }
+  await click('挂载 disk-01')
+  await tip.waitFor({state:'hidden'})
+  const dialog=page.getByRole('dialog')
+  await dialog.getByRole('button',{name:'关闭弹窗'}).hover()
+  await tip.filter({hasText:'关闭弹窗'}).waitFor({timeout:1500})
+  await dialog.getByRole('combobox',{name:'目标云服务器'}).click()
+  await page.getByRole('option',{name:/web-vps/}).click()
+  await click('确认挂载云硬盘')
+  await box.getByRole('button',{name:'卸载 disk-01'}).hover()
+  await tip.filter({hasText:'卸载云硬盘'}).waitFor({timeout:1500})
+  await click('卸载 disk-01')
+  await dialog.getByRole('checkbox').check()
+  await click('确认卸载云硬盘')
+  await page.getByRole('button',{name:'挂载 disk-01'}).waitFor()
+  await page.getByRole('switch',{checked:true}).click()
+  await click('确认关闭自动续费')
+  await page.getByRole('switch',{checked:false}).waitFor()
+  await click('续费 disk-01')
+  const charges=()=>desktop.evaluate(()=>fixturePaths.filter(p=>p==='/v1/cloud/renewals').length)
+  await click('核对并续费')
+  await dialog.getByRole('button',{name:/3 个月/}).waitFor()
+  assert.equal(await charges(),0)
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=true})
+  await click('核对并续费')
+  await dialog.getByText('2013000000000000412',{exact:true}).waitFor()
+  assert.equal(await charges(),1)
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click()
+  await click('订单列表')
+  await page.getByRole('row').filter({hasText:'2013000000000000412'}).waitFor()
+  console.log('PASS: disk attachment, detachment, auto-renew, cancellation, confirmed disk renewal and order history')
+}
+async function testServerDisks(desktop,page,click,detail,detailTab,maintenanceCount){
+  const dialog=page.getByRole('dialog')
+  await desktop.evaluate(()=>{globalThis.diskFixture={id:'2013000000000000101',name:'data-02',size_gb:200,disk_type:2,status:4,server_id:'2013000000000000123',auto_renew:true,expire_at:'1800000000'}})
+  await detailTab('云硬盘')
+  await detail.getByText('disk-01').waitFor()
+  const disks=detail.getByRole('table',{name:'云硬盘'})
+  assert.equal(await detail.getByText('管理硬盘').count(),0)
+  assert.equal(await disks.getByRole('button',{name:/卸载/}).count(),1)
+  assert.equal(await disks.getByRole('row').filter({hasText:'disk-01'}).getByRole('button',{name:/卸载/}).count(),0)
+  const renewPositions=await disks.getByRole('button',{name:/^(随实例续费|续费 data-02)$/}).evaluateAll(buttons=>
+    buttons.map(button=>button.getBoundingClientRect().left))
+  assert.equal(renewPositions.length,2)
+  assert.ok(Math.abs(renewPositions[0]-renewPositions[1])<1,'Renewal buttons should align across disk types')
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await disks.screenshot({path:process.env.TERMDESK_DETAIL_PREVIEW+'-disks.png',scale:'css'})
+  await click('随实例续费')
+  await dialog.getByText('云服务器续费',{exact:true}).waitFor()
+  await dialog.getByRole('button',{name:/3 个月/}).waitFor()
+  await click('取消')
+  await click('续费 data-02')
+  await dialog.getByText('云硬盘续费',{exact:true}).waitFor()
+  await dialog.locator('.price').getByText('$ 27.00',{exact:true}).waitFor()
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=true})
+  await click('核对并续费')
+  await dialog.getByText('交付成功').waitFor()
+  await dialog.getByRole('button',{name:'关闭',exact:true}).click()
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=false})
+  await click('关闭自动续费 data-02')
+  await click('确认关闭自动续费')
+  await disks.getByRole('button',{name:'开启自动续费 data-02'}).waitFor()
+  await click('卸载 data-02')
+  assert.ok(await dialog.getByRole('button',{name:'确认卸载云硬盘'}).isDisabled())
+  await click('取消')
+  assert.equal(await maintenanceCount('/attachment'),0)
+  await click('卸载 data-02')
+  await dialog.getByRole('checkbox').check()
+  await click('确认卸载云硬盘')
+  await disks.getByText('data-02').waitFor({state:'hidden'})
+  await disks.getByText('disk-01').waitFor()
+  assert.equal(await maintenanceCount('/attachment'),1)
+  assert.equal(await disks.getByRole('button',{name:/卸载/}).count(),0)
+  await desktop.evaluate(()=>{delete globalThis.diskFixture})
+  console.log('PASS: instance disk renewal, data disk auto-renew and data-only detach')
+}
+async function testBackups(desktop,page,click,nav,detailTab){
+  const table=page.getByRole('table',{name:'备份'}),dialog=page.getByRole('dialog')
+  const menu=name=>page.getByRole('menuitem',{name,exact:true}).click()
+  await detailTab('备份')
+  await table.getByText('disk-01',{exact:true}).waitFor()
+  assert.equal(await page.locator('.backups input[type="date"]').count(),0)
+  assert.equal(await table.getByText('data-disk').count(),0)
+  await click('创建备份')
+  await dialog.getByText('disk-01 · 31',{exact:true}).waitFor()
+  await dialog.getByLabel('保留天数').fill('6')
+  assert.ok(await dialog.getByRole('button',{name:'获取报价'}).isDisabled())
+  await dialog.getByLabel('保留天数').fill('7')
+  await click('获取报价')
+  await dialog.getByText('预计支付 $ 5.00',{exact:true}).waitFor()
+  await click('取消')
+  await nav.getByRole('button',{name:'备份',exact:true}).click()
+  await table.getByText('data-disk').waitFor()
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await page.locator('.backups').screenshot({path:process.env.TERMDESK_DETAIL_PREVIEW+'-backups.png',scale:'css'})
+  await page.getByLabel('搜索备份').fill('data')
+  assert.equal(await table.getByText('disk-01').count(),0)
+  await click('重置')
+  assert.equal(await page.locator('.backups input[type="date"]').count(),0)
+  await page.getByRole('combobox',{name:'备份状态'}).click()
+  await page.getByRole('option',{name:'创建中',exact:true}).click()
+  await page.getByText('没有匹配的备份',{exact:true}).waitFor()
+  await click('重置')
+  await click('备份时间')
+  await table.locator('tbody tr').first().getByText('data-disk',{exact:true}).waitFor()
+  await click('恢复备份 data-disk')
+  assert.equal(await page.getByRole('menuitem',{name:'创建新云服务器'}).getAttribute('aria-disabled'),'true')
+  await menu('创建新云硬盘')
+  assert.equal(await dialog.getByLabel('容量（GB）').inputValue(),'120')
+  await dialog.getByLabel('容量（GB）').fill('100')
+  assert.ok(await dialog.getByRole('button',{name:'获取报价'}).isDisabled())
+  await click('取消')
+  await click('恢复备份 disk-01')
+  await menu('创建新云服务器')
+  await dialog.getByText('备份 ID 601',{exact:true}).waitFor()
+  assert.equal(await dialog.getByLabel('系统盘容量').inputValue(),'100')
+  await click('取消')
+  await click('更多操作 disk-01')
+  await menu('添加备注')
+  await dialog.getByLabel('备份备注').fill('before-upgrade')
+  await click('保存备注')
+  await table.getByText('before-upgrade').waitFor()
+  await click('恢复备份 disk-01')
+  await menu('恢复到源磁盘')
+  await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+  assert.ok(!await desktop.evaluate(()=>globalThis.backupRestored))
+  await desktop.evaluate(()=>{globalThis.backupApprove=true})
+  await click('续费备份 disk-01')
+  await click('登录并询价')
+  await dialog.getByText('813',{exact:true}).waitFor()
+  await click('关闭')
+  await click('恢复备份 disk-01')
+  await menu('恢复到源磁盘')
+  await table.getByText('恢复中').waitFor()
+  await click('更多操作 data-disk')
+  await menu('删除备份')
+  await table.getByText('data-disk').waitFor({state:'hidden'})
+  assert.ok(await desktop.evaluate(()=>globalThis.backupRestored&&globalThis.backupDeleted&&globalThis.backupPaid===1))
+  console.log('PASS: backup scope, creation quote, filtering, new disk/server, remark, renewal, restore and delete')
+}
+async function testSnapshots(desktop,page,click,nav,detailTab){
+  const table=page.getByRole('table',{name:'快照列表'}),dialog=page.getByRole('dialog')
+  await detailTab('快照')
+  await table.getByText('当前磁盘快照').waitFor()
+  assert.equal(await page.locator('.snapshots input[type=date]').count(),0)
+  assert.equal(await table.getByText('其他磁盘快照').count(),0)
+  await click('创建快照')
+  await dialog.getByText('disk-01 · 31',{exact:true}).waitFor()
+  await click('获取报价')
+  await dialog.getByText('预计支付 $ 5.00',{exact:true}).waitFor()
+  await click('取消')
+  await nav.getByRole('button',{name:'快照',exact:true}).click()
+  await table.getByText('其他磁盘快照').waitFor()
+  await table.getByText('demo-vps',{exact:true}).waitFor()
+  await table.getByText('Debian 13 x64').waitFor()
+  assert.ok(await table.locator('tbody tr').evaluateAll(rows=>rows.every(row=>row.clientHeight<100)))
+  assert.ok(await table.getByRole('button',{name:'回滚快照 其他磁盘快照'}).isDisabled())
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await page.locator('.snapshots').screenshot({path:process.env.TERMDESK_DETAIL_PREVIEW+'-snapshots.png',scale:'css'})
+  await click('到期时间')
+  await click('快照时间')
+  await page.getByLabel('搜索实例、快照或 ID').fill('demo-vps')
+  assert.equal(await table.getByText('其他磁盘快照').count(),0)
+  await click('重置')
+  assert.equal(await page.locator('.snapshots input[type=date]').count(),0)
+  await table.getByText('其他磁盘快照').waitFor()
+  await page.getByRole('combobox',{name:'快照状态'}).click()
+  await page.getByRole('option',{name:'可用',exact:true}).click()
+  assert.equal(await table.getByText('其他磁盘快照').count(),0)
+  await click('重置')
+  await click('当前磁盘快照')
+  await dialog.getByLabel('快照名称').fill('before-change')
+  await click('保存修改')
+  async function openRollback(){
+    const opening=desktop.waitForEvent('window',{timeout:8000})
+    await click('回滚快照 before-change')
+    const sheet=await opening
+    await sheet.getByRole('heading',{name:'回滚快照'}).waitFor({timeout:6000})
+    await sheet.getByText('before-change',{exact:true}).waitFor()
+    assert.equal(await sheet.locator('#instance').textContent(),'demo-vps')
+    assert.equal(await sheet.locator('#serverId').textContent(),'2013000000000000123')
+    assert.equal(await sheet.locator('#diskId').textContent(),'31')
+    assert.equal(await sheet.locator('#snapshotId').textContent(),'79')
+    assert.equal(await sheet.evaluate(()=>document.activeElement.id),'cancel')
+    assert.ok(await sheet.locator('main').evaluate(el=>el.scrollHeight<=el.clientHeight&&el.scrollWidth<=el.clientWidth))
+    return sheet
+  }
+  const escape=await openRollback()
+  if(process.env.TERMDESK_ROLLBACK_PREVIEW)await escape.screenshot({path:process.env.TERMDESK_ROLLBACK_PREVIEW,scale:'css'})
+  await Promise.all([escape.waitForEvent('close'),escape.keyboard.press('Escape')])
+  const dismissed=await openRollback()
+  await Promise.all([dismissed.waitForEvent('close'),dismissed.getByRole('button',{name:'关闭弹窗'}).click()])
+  const cancelled=await openRollback()
+  await Promise.all([cancelled.waitForEvent('close'),cancelled.getByRole('button',{name:'取消'}).click()])
+  await table.locator('.actions button:not(:disabled)').first().waitFor()
+  assert.equal(await desktop.evaluate(()=>fixturePaths.some(p=>p.endsWith('/rollback'))),false)
+  await desktop.evaluate(()=>{globalThis.snapshotApprove=true})
+  const accepted=await openRollback()
+  await accepted.getByRole('button',{name:'确认回滚'}).click()
+  await table.getByText('回滚中').waitFor()
+  assert.ok(await table.getByRole('button',{name:'删除快照 before-change'}).isDisabled())
+  await desktop.evaluate(()=>{globalThis.rollingBack=false})
+  await click('刷新列表')
+  await click('删除快照 before-change')
+  await table.getByText('before-change').waitFor({state:'detached'})
+  await table.getByText('其他磁盘快照').waitFor()
+  assert.equal(await desktop.evaluate(()=>fixturePaths.filter(p=>p.endsWith('/rollback')).length),1)
+  await click('创建快照')
+  await dialog.getByRole('combobox',{name:'来源系统盘'}).click()
+  assert.equal(await page.getByRole('option',{name:/data-only/}).count(),0)
+  await page.getByRole('option',{name:'disk-01 · 31',exact:true}).click()
+  await dialog.getByLabel('保留天数').fill('6')
+  assert.ok(await dialog.getByRole('button',{name:'获取报价'}).isDisabled())
+  await dialog.getByLabel('保留天数').fill('7')
+  await click('获取报价')
+  await desktop.evaluate(()=>{globalThis.fixtureApprove=true})
+  await click('核对并下单')
+  await page.getByRole('row').filter({hasText:'2013000000000000876'}).waitFor()
+  assert.equal(await desktop.evaluate(()=>fixturePaths.filter(p=>p.endsWith('/purchases/snapshot')).length),1)
+  await desktop.evaluate(()=>{globalThis.snapshotDeleted=false})
+  await nav.getByRole('button',{name:'快照',exact:true}).click()
+  const locked=await openRollback()
+  const closed=locked.waitForEvent('close',{timeout:5000})
+  await page.evaluate(()=>window.termdesk.security.lock())
+  await closed
+  assert.equal(await desktop.evaluate(()=>fixturePaths.filter(p=>p.endsWith('/rollback')).length),1)
+  console.log('PASS: scoped snapshots, quote, filters, rename, cancellation, rollback, deletion, creation and lock')
+}
+async function testVpsAddresses(desktop,page,click,search){
+  await desktop.evaluate(()=>{globalThis.testDetail=true;globalThis.multiIp=true})
+  await page.evaluate(()=>{
+    window.testCopies=[]
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.testCopies.push(text)}})
+  })
+  await click('刷新服务器')
+  const list=page.locator('.vm-list'),row=list.getByRole('row').filter({hasText:'demo-vps'})
+  const badge=row.getByRole('button',{name:'查看 11 个附加公网 IP'})
+  await badge.waitFor()
+  assert.equal(await badge.innerText(),'+11')
+  assert.equal(await row.locator('td.ip .ip-text').innerText(),'192.0.2.15')
+  assert.ok(!await row.innerText().then(t=>t.includes('192.0.2.101')))
+  assert.equal(await list.getByText('无公网 IP').count(),1)
+  await search.fill('192.0.2.111')
+  await badge.waitFor()
+  assert.equal(await list.locator('tbody tr').count(),1)
+  assert.equal(await row.locator('td.ip .ip-text').innerText(),'192.0.2.15')
+  await search.clear()
+  await click('复制主 IP 192.0.2.15')
+  await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+  const popup=page.locator('.vps-ip-popover')
+  await badge.hover()
+  await popup.getByText('192.0.2.101').hover()
+  assert.ok(await popup.locator('.ip-scroll').evaluate(el=>el.scrollHeight<=el.clientHeight||window.innerHeight<800))
+  assert.equal(await popup.getByRole('button').count(),11)
+  await search.hover()
+  await popup.waitFor({state:'hidden'})
+  await badge.hover()
+  await popup.waitFor()
+  await badge.click()
+  await search.hover()
+  await page.waitForFunction(()=>document.querySelector('.more-ips')?.getAttribute('aria-expanded')==='true')
+  await popup.waitFor()
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await page.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-ips.png'})
+  await popup.getByRole('button',{name:'复制 192.0.2.111'}).hover()
+  await page.locator('.action-tip').filter({hasText:'复制 IP'}).waitFor({timeout:1500})
+  await popup.getByRole('button',{name:'复制 192.0.2.111'}).click()
+  assert.deepEqual(await page.evaluate(()=>window.testCopies),['192.0.2.15','192.0.2.111'])
+  await search.click()
+  await popup.waitFor({state:'hidden'})
+  await badge.click()
+  await popup.waitFor()
+  await escapeAfterTips(page)
+  await popup.waitFor({state:'hidden'})
+  await click('查看服务器详情 demo-vps')
+  const detail=page.getByRole('region',{name:'服务器详情',exact:true})
+  await detail.getByText('+11',{exact:true}).waitFor()
+  await desktop.evaluate(()=>{globalThis.multiIp=false})
+  await click('刷新详情')
+  await detail.getByText('+11',{exact:true}).waitFor({state:'hidden'})
+  await click('返回云服务器列表')
+  await row.getByRole('button',{name:'复制主 IP 192.0.2.15'}).waitFor()
+  assert.equal(await badge.count(),0)
+  console.log('PASS: VPS primary address, search, hover and click, copying, detail refresh and return')
+}
+async function testServerDetails(desktop,page,click,nav,serverFilter){
+  await desktop.evaluate(()=>{globalThis.testDetail=true;globalThis.failDetail=true})
+  await nav.getByRole('button',{name:'云服务器',exact:true}).click()
+  assert.equal(await page.getByRole('button',{name:/购买公网 IP|购买流量包/}).count(),0)
+  await click('刷新服务器')
+  await serverFilter.fill('demo')
+  const selectedServer=page.getByRole('checkbox',{name:'选择 demo-vps'})
+  await selectedServer.check()
+  await click('查看服务器详情 demo-vps')
+  const detail=page.getByRole('region',{name:'服务器详情',exact:true})
+  await detail.getByRole('button',{name:'重试',exact:true}).click()
+  const detailTab=name=>detail.getByRole('navigation').getByRole('button',{name,exact:true}).click()
+  await detail.getByText('Debian 13 x64').waitFor()
+  await detail.getByText('default').waitFor()
+  assert.deepEqual(await detail.getByRole('navigation').getByRole('button').allTextContents(),
+    ['概览','IP 地址','云硬盘','快照','备份','SSH 密钥','最近操作'])
+  assert.ok(await detail.getByRole('navigation').evaluate(el=>el.offsetHeight<60&&el.scrollWidth<=el.clientWidth))
+  assert.ok(await detail.evaluate(el=>el.scrollWidth<=el.clientWidth))
+  if(process.env.TERMDESK_DETAIL_PREVIEW){
+    await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+    await page.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'.png'})
+  }
+  const dialog=page.getByRole('dialog')
+  const maintenanceCount=path=>desktop.evaluate((_,suffix)=>fixturePaths.filter(p=>p.endsWith(suffix)).length,path)
+  if(process.env.TERMDESK_DETAIL_ONLY==='disks')return testServerDisks(desktop,page,click,detail,detailTab,maintenanceCount)
+  if(process.env.TERMDESK_DETAIL_ONLY==='backups')return testBackups(desktop,page,click,nav,detailTab)
+  if(process.env.TERMDESK_DETAIL_ONLY==='snapshots')return testSnapshots(desktop,page,click,nav,detailTab)
+  await click('续费')
+  const term=dialog.getByRole('button',{name:/3 个月/})
+  await term.click()
+  await dialog.locator('.price').getByText('$ 27.00',{exact:true}).waitFor()
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await dialog.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-renew.png'})
+  await click('核对并续费')
+  await term.waitFor()
+  assert.equal(await maintenanceCount('/renewals'),0)
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=true})
+  await click('核对并续费')
+  await dialog.getByText('交付成功').waitFor()
+  await dialog.getByText('2013000000000000412').waitFor()
+  assert.equal(await maintenanceCount('/renewals'),1)
+  await click('关闭')
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=false})
+  await click('更换系统')
+  await dialog.getByRole('combobox',{name:'Ubuntu 版本'}).click()
+  await page.getByRole('option',{name:'Ubuntu 24.04 x64'}).click()
+  const acknowledge=dialog.getByRole('checkbox')
+  const runInstall=dialog.getByRole('button',{name:'核对并重装'})
+  await dialog.getByLabel('重装后登录密码').fill('short')
+  await acknowledge.check()
+  assert.ok(await runInstall.isDisabled())
+  await click('生成随机密码')
+  assert.ok(!(await acknowledge.isChecked()))
+  await acknowledge.check()
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await dialog.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-reinstall.png'})
+  await runInstall.click()
+  await page.waitForFunction(()=>!document.querySelector('[role=dialog] input[type=checkbox]')?.checked)
+  assert.equal(await maintenanceCount('/reinstall'),0)
+  await dialog.getByRole('button',{name:'SSH 密钥',exact:true}).click()
+  await dialog.getByRole('combobox',{name:'重装后 SSH 密钥'}).click()
+  await page.getByRole('option',{name:/fixture key/}).click()
+  await acknowledge.check()
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=true})
+  await runInstall.click()
+  await dialog.waitFor({state:'detached'})
+  await detail.getByText('Ubuntu 24.04 x64',{exact:true}).waitFor()
+  assert.equal(await maintenanceCount('/reinstall'),1)
+  await desktop.evaluate(()=>{globalThis.maintenanceApprove=false})
+  const previewQuote=async action=>{
+    await click(action)
+    const dialog=page.getByRole('dialog')
+    await dialog.locator('.purchase-target').filter({hasText:'2013000000000000123'}).waitFor()
+    assert.equal(await dialog.getByRole('combobox',{name:/服务器|目标 VPS/}).count(),0)
+    if(action==='购买流量包')await dialog.getByLabel('流量额度',{exact:true}).fill('50')
+    await dialog.getByRole('button',{name:'获取报价'}).click()
+    await dialog.getByText('demo-vps · 2013000000000000123').waitFor()
+    await dialog.getByRole('button',{name:'取消',exact:true}).click()
+  }
+  await previewQuote('购买流量包')
+  await detailTab('IP 地址')
+  await click('启用内网 IP')
+  if(process.env.TERMDESK_DETAIL_PREVIEW){
+    await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+    await dialog.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-private.png'})
+  }
+  await click('取消')
+  assert.equal(await desktop.evaluate(()=>globalThis.privateWrites),0)
+  await click('启用内网 IP')
+  await click('登录并启用')
+  await detail.getByText('10.0.0.15').waitFor()
+  assert.equal(await desktop.evaluate(()=>globalThis.privateWrites),1)
+  if(process.env.TERMDESK_DETAIL_PREVIEW){
+    await page.waitForFunction(()=>!document.querySelector('.tips-stack .operation-tip'))
+    await page.screenshot({scale:'css',animations:'disabled',path:process.env.TERMDESK_DETAIL_PREVIEW+'-ip.png'})
+  }
+  await click('添加 IPv4')
+  await dialog.getByLabel('IPv4 数量').fill('0')
+  assert.ok(await dialog.getByRole('button',{name:'获取报价'}).isDisabled())
+  await dialog.getByLabel('IPv4 数量').fill('2')
+  await click('获取报价')
+  await dialog.getByText('$ 5.00',{exact:true}).waitFor()
+  await click('取消')
+  assert.equal(await maintenanceCount('/purchases/ip'),0)
+  await click('更换公网 IP')
+  await dialog.getByText('192.0.2.15',{exact:true}).waitFor()
+  await click('获取报价')
+  if(process.env.TERMDESK_DETAIL_PREVIEW)await dialog.screenshot({scale:'css',path:process.env.TERMDESK_DETAIL_PREVIEW+'-change.png'})
+  await click('核对并下单')
+  await dialog.getByRole('button',{name:'获取报价'}).waitFor()
+  assert.equal(await maintenanceCount('/change'),0)
+  await desktop.evaluate(()=>{globalThis.ipApprove=true})
+  await click('获取报价')
+  await click('核对并下单')
+  await dialog.getByText('交付成功').waitFor()
+  await click('关闭')
+  await detail.getByText('192.0.2.31',{exact:true}).waitFor()
+  assert.equal(await maintenanceCount('/change'),1)
+  await click('添加 IPv4')
+  await click('获取报价')
+  await click('核对并下单')
+  await dialog.getByText('交付成功').waitFor()
+  await click('关闭')
+  await detail.getByText('192.0.2.32',{exact:true}).waitFor()
+  assert.equal(await maintenanceCount('/purchases/ip'),1)
+  await desktop.evaluate(()=>{globalThis.ipApprove=false})
+  await testServerDisks(desktop,page,click,detail,detailTab,maintenanceCount)
+  await detailTab('快照')
+  await detail.getByText('当前磁盘快照').waitFor()
+  assert.equal(await detail.getByText('其他磁盘快照').count(),0)
+  for(const kind of ['快照','备份']){
+    await detailTab(kind)
+    await click('创建'+kind)
+    await page.getByRole('dialog').getByText('disk-01 · 31',{exact:true}).waitFor()
+    await click('取消')
+  }
+  await detailTab('SSH 密钥')
+  await detail.getByText('暂无 SSH 密钥').waitFor()
+  await click('添加 SSH 密钥')
+  const keyPicker=page.getByRole('dialog').getByRole('combobox')
+  await keyPicker.click()
+  await page.getByRole('option',{name:'fixture key',exact:true}).click()
+  await keyPicker.getByText('fixture key',{exact:true}).waitFor()
+  assert.equal((await keyPicker.innerText()).trim(),'fixture key')
+  await click('取消')
+  await detailTab('最近操作')
+  await detail.getByText('修改实例名称').waitFor()
+  await detail.getByLabel('筛选操作').fill('不存在')
+  await detail.getByText('没有匹配的操作').waitFor()
+  assert.deepEqual(await desktop.evaluate(()=>globalThis.openedUrls),[])
+  await click('重启')
+  await click('取消')
+  await click('返回云服务器列表')
+  assert.equal(await serverFilter.inputValue(),'demo')
+  assert.ok(!await selectedServer.isChecked())
+  assert.equal(await desktop.evaluate(()=>fixturePaths.some(p=>p.endsWith('/action')||p.endsWith('/purchases/server-traffic-package'))),false)
+  await serverFilter.fill('')
+  await click('查看服务器详情 desktop-win')
+  await detail.getByText('Windows Server 2019 x64').waitFor()
+  assert.equal(await detail.getByRole('navigation').getByRole('button',{name:'SSH 密钥'}).count(),0)
+  assert.ok(await detail.getByRole('button',{name:'购买流量包'}).isDisabled())
+  await detailTab('IP 地址')
+  assert.ok(await detail.getByRole('button',{name:'添加 IPv4'}).isDisabled())
+  await nav.getByRole('button',{name:'云服务器',exact:true}).click()
+  assert.ok(!await selectedServer.isChecked())
+  await desktop.evaluate(()=>{globalThis.testDetail=false})
+  console.log('PASS: server detail tabs, scoped quotes, renewal, reinstall, list selection and return')
+}
 let desktop
-try{
+async function run(){
   const launcher=join(dir,'launch.cjs')
   await writeFile(launcher,`
     const {app,safeStorage,dialog,shell}=require('electron')
@@ -31,9 +678,78 @@ try{
     safeStorage.isAsyncEncryptionAvailable=async()=>true
     safeStorage.encryptStringAsync=async value=>Buffer.from(value)
     safeStorage.decryptStringAsync=async value=>({result:value.toString()})
+    globalThis.privateWrites=0
+    app.on('session-created',web=>{
+      if(!globalThis.testDetail||web.isPersistent())return
+      web.protocol.handle('https',async request=>{
+        const url=new URL(request.url)
+        if(url.origin==='https://sso.vmrack.net'&&url.pathname==='/sign-in'){
+          return new Response('<script>location.replace("https://console.vmrack.net/")</script>',{headers:{'content-type':'text/html'}})
+        }
+        if(url.origin==='https://console.vmrack.net')return new Response('Fixture')
+        if(url.origin!=='https://api.vmrack.net'||request.headers.has('Authorization'))return new Response(null,{status:403})
+        const id='2013000000000000123'
+        if(globalThis.metalFixture){
+          const m=globalThis.metalFixture
+          const ok=data=>Response.json({code:12156200,data})
+          if(url.pathname==='/v1/baremetal/instance'&&url.searchParams.get('server_id')===m.id)
+            return ok({info:{id:m.id,bandwidth:m.bandwidth,bandwidth_type:m.bandwidth_type_id,network_info:m.public_ips.map((address,i)=>({id:String(501+i),address,ip_is_main:i?1:2}))}})
+          if(url.pathname==='/v1/compute/instance/action_log'&&url.searchParams.get('instance_type')==='2')return ok({list:[{id:'1',action_type:2,content:'裸金属重启',ip:'192.0.2.21',req_id:'trace-metal',created_at:'1795490087'}]})
+          const b=await request.json()
+          if(b.instance_id!==m.id||b.type!==2||b.bandwidth_id!==m.bandwidth_type_id||b.bandwidth!==600)throw Error('Upgrade mismatch')
+          if(url.pathname==='/v1/product/price/upgrade/baremetal')return ok({upgrade_price:{price:'350'}})
+          if(url.pathname==='/v1/product/order/upgrade/baremetal'&&b.price==='350'&&b.pay_channel===1){m.bandwidth='600';return ok({id:'815',pay_init_status:2})}
+          throw Error('Unknown web request')
+        }
+        if(url.pathname==='/v1/compute/backup/list')return Response.json({code:12156200,data:{list:[{id:'601',disk_id:'31',expired_at:'2000000000'}]}})
+        if(['/v1/product/price/backup','/v1/product/order/backup'].includes(url.pathname)){
+          const data=await request.json()
+          if(data.backup_order.resource_id!=='601'||data.backup_order.disk_id!=='31'||data.backup_order.retention!==30)throw Error('Wrong backup target')
+          if(data.is_renewal===true)return Response.json({code:12156200,data:{backup_price:{price:'350'}}})
+          if(!globalThis.backupApprove||data.pay_channel!==1||data.renewal!==1||data.price!=='350')throw Error('Unexpected renewal')
+          globalThis.backupPaid=(globalThis.backupPaid||0)+1
+          return Response.json({code:12156200,data:{id:'813',pay_init_status:2}})
+        }
+        if(url.pathname==='/v1/compute/instance/info'&&url.searchParams.get('instance_id')===id)return Response.json({code:12156200,data:{instance_id:id,is_support_multi_ip:true}})
+        if(url.pathname==='/v1/compute/instance/vpc_create_status'&&request.method==='PUT'){
+          const data=await request.json()
+          if(data.instance_id===id&&data.create_private_ip===true){
+            globalThis.privateWrites++
+            return Response.json({code:12156200})
+          }
+        }
+        return new Response(null,{status:404})
+      })
+    })
     globalThis.fixtureConfirmations=[]
     dialog.showMessageBox=async(_window,options)=>{
+      if(['确认覆盖源磁盘','确认删除备份','确认续费备份'].includes(options.buttons?.[1])){
+        if(options.defaultId!==0||!options.detail.includes(options.buttons[1]==='确认删除备份'?'602':'601'))throw Error('Wrong backup target')
+        if(options.buttons[1]==='确认续费备份'&&!options.message.includes('$ 3.50'))throw Error('Missing renewal price')
+        return {response:globalThis.backupApprove?1:0,checkboxChecked:true}
+      }
+      if(options.buttons?.[1]==='确认删除'&&globalThis.testDetail){
+        if(options.defaultId!==0||!options.detail.includes('before-change')||!options.detail.includes('31'))throw Error('Missing snapshot confirmation')
+        return {response:globalThis.snapshotApprove?1:0,checkboxChecked:false}
+      }
+      if(globalThis.metalFixture&&['确认升级带宽','确认删除 IP'].includes(options.buttons?.[1])){
+        if(!options.detail.includes(globalThis.metalFixture.id)||options.defaultId!==0)throw Error('Wrong metal target')
+        if(options.buttons[1]==='确认升级带宽'&&!options.message.includes('$ 3.50'))throw Error('Missing price')
+        return {response:1}
+      }
+      if(['确认续费','确认重装'].includes(options.buttons?.[1])){
+        if(globalThis.diskFixture&&(!options.message.includes('云硬盘')||!options.detail.includes('云硬盘 ID')))throw Error('Missing disk confirmation')
+        if(options.defaultId!==0||!options.detail.includes(globalThis.diskFixture?.id||'2013000000000000123'))throw Error('Missing target or default cancel')
+        if(options.buttons[1]==='确认续费'&&!options.message.includes('$ 27.00'))throw Error('Wrong price')
+        if(options.buttons[1]==='确认重装'&&!options.detail.includes(globalThis.metalFixture?'Debian 13 x64':'Ubuntu 24.04 x64'))throw Error('Wrong image')
+        return {response:globalThis.maintenanceApprove?1:0,checkboxChecked:false}
+      }
       if(options.buttons?.[1]!=='确认下单')throw Error('Unexpected fixture dialog')
+      if(globalThis.testDetail&&options.message.includes('公网 IP')){
+        if(!options.detail.includes('2013000000000000123')||options.defaultId!==0)throw Error('Wrong IP confirmation')
+        if(options.message.includes('更换')&&!options.detail.includes('192.0.2.15'))throw Error('Missing current address')
+        return {response:globalThis.ipApprove?1:0,checkboxChecked:false}
+      }
       fixtureConfirmations.push({message:options.message,detail:options.detail,defaultId:options.defaultId})
       return {response:globalThis.fixtureApprove?1:0,checkboxChecked:false}
     }
@@ -46,6 +762,7 @@ try{
         ['2003023020565729280','Premium','三网精品'],['2003028479083286528','Platinum','三网优化'],['2003028615763070976','Global BGP','美国原生']]
       if(url.origin==='https://api.vmrack.net'){
         if(options.headers||options.credentials!=='omit'||options.method!=='GET')throw Error('Storefront must be anonymous')
+        if(url.pathname==='/v1/product/product/baremetal/bandwidth/list')return Response.json({code:12156200,data:{list:[{bandwidth_type_id:'2125831754123055104',region_id:'11',bandwidth_min:100,bandwidth_step:100,bandwidth_max:1000}]}})
         if(url.pathname==='/v1/product/product/baremetal/list')return Response.json({list:[{id:'23',ipv4_num:4},{id:'21',ipv4_num:'10'}]})
         if(url.pathname==='/v1/product/product/compute/list')return Response.json({list:[{id:'17',stock_status:3,bandwidth_configs:[{bandwidth_type_id:'2',status:2}]},{id:'15',region_id:'10',bandwidth_configs:lineRows.slice(0,4).reverse().map(([id])=>({bandwidth_type_id:id,status:id===lineRows[3][0]?2:1,min_bandwidth:5,max_bandwidth:1000,bandwidth_step:5,min_traffic:1000,max_traffic:300000,traffic_unit:1}))},{id:'16',bandwidth_configs:[{bandwidth_type_id:'la-bgp'}]}]})
         if(url.pathname==='/v1/product/product/bandwidth')return Response.json({code:12156200,data:{info:{region_id:url.searchParams.get('region_id'),bandwidth_type_id:url.searchParams.get('bandwidth_type_id'),traffic_steps:[{traffic:'3900',bandwidth:'500'},{traffic:'4000',bandwidth:'1000'}]}}})
@@ -63,6 +780,18 @@ try{
         if(globalThis.failQuoteOnce){globalThis.failQuoteOnce=false;return Response.json({code:12158114,message:'模拟平台询价说明'})}
         if(options.method!=='POST'||JSON.parse(options.body).size_gb!=='60')throw Error('Wrong quote')
         return Response.json({quote:{total:'1099',subtotal:'1200',discount:'101'}})
+      }
+      if(url.pathname==='/v1/cloud/purchases'){
+        if(options.body||(options.method??'GET')!=='GET')throw Error('Expected read-only order list')
+        if(globalThis.orderListFails)return new Response('404 page not found',{status:404})
+        if(globalThis.orderListEmpty)return Response.json({total:'0'})
+        const offset=Number(url.searchParams.get('offset')),limit=Number(url.searchParams.get('limit'))
+        const orders=Array.from({length:21},(_,i)=>({
+          order_id:i===0?'2013000000000000009':i===1?'2013000000000000412':'2013000000000000'+String(100+i),
+          amount:i===0?'1099':'2700',payment_method:1,payment_status:i===1?1:2,status:i===1?6:i===2?5:7,
+          resource_status:i===1?0:i===2?3:1,payment_failed_reason:i===1?'余额不足':''
+        }))
+        return Response.json({code:12156200,data:{total:'21',list:orders.slice(offset,offset+limit)}})
       }
       if(url.pathname==='/v1/cloud/purchases/digital-wallet'){
         const b=JSON.parse(options.body)
@@ -109,8 +838,150 @@ try{
         if(b.traffic ? b.traffic.traffic!==2000||b.traffic.unit!==1||b.bandwidth!=='1000' : b.bandwidth!=='75')throw Error('Wrong bandwidth payload')
         return Response.json({quote:{total:1600,subtotal:1600,discount:0}})
       }
+      if(url.pathname==='/v1/cloud/purchases/2013000000000000412')return Response.json({order:{order_id:'2013000000000000412',amount:'2700',status:7,resource_status:1}})
+      if(globalThis.diskFixture&&(!globalThis.testDetail||url.pathname.startsWith('/v1/cloud/disks/')||url.pathname==='/v1/cloud/quotes/disk-renewal'||url.pathname==='/v1/cloud/renewals')){
+        const disk=globalThis.diskFixture,path='/v1/cloud/disks/'+disk.id,server='2013000000000000123'
+        if(url.pathname==='/v1/cloud/disks')return Response.json({list:[disk]})
+        if(url.pathname==='/v1/cloud/servers')return Response.json({list:[{id:server,name:'web-vps',status:1}]})
+        if(url.pathname===path)return Response.json({disk})
+        if(url.pathname===path+'/attach'&&options.method==='POST'&&JSON.parse(options.body).server_id===server){
+          disk.status=4;disk.server_id=server;return Response.json({})
+        }
+        if(url.pathname===path+'/attachment'&&options.method==='DELETE'){
+          disk.status=2;disk.server_id='0';return Response.json({})
+        }
+        if(url.pathname===path+'/auto-renew'&&options.method==='PUT'&&JSON.parse(options.body).auto_renew===false){
+          disk.auto_renew=false;return Response.json({})
+        }
+        if(url.pathname==='/v1/cloud/quotes/disk-renewal'&&options.method==='POST'&&JSON.parse(options.body).id===disk.id)
+          return Response.json({list:[{tenancy_months:'3',quote:{total:'2700'}}]})
+        if(url.pathname==='/v1/cloud/renewals'&&options.method==='POST'&&globalThis.maintenanceApprove){
+          const b=JSON.parse(options.body)
+          if(b.resource_type!==3||b.resource_id!==disk.id||b.tenancy_months!=='3')throw Error('Wrong disk order')
+          return Response.json({order:{order_id:'2013000000000000412',amount:'2700',resource_id:disk.id}})
+        }
+        throw Error('Unexpected disk operation')
+      }
+      if(['/v1/cloud/purchases/712','/v1/cloud/purchases/713'].includes(url.pathname))return Response.json({order:{order_id:url.pathname.split('/').pop(),amount:'500',status:7,resource_status:1}})
+      if(globalThis.metalFixture){
+        const m=globalThis.metalFixture,path='/v1/cloud/bare-metals/'+m.id,u=url.pathname,b=options.body?JSON.parse(options.body):{}
+        if(u==='/v1/cloud/bare-metals')return Response.json({list:[
+          {...m,id:'51',name:'metal-empty',os:'CentOS Stream10 2026 x64',status:2,public_ips:Array(11).fill('')},
+          {...m,id:'52',name:'metal-many',os:'Rocky Linux 9 x64bm',status:2,public_ips:Array.from({length:12},(_,i)=>'192.0.2.'+(101+i))},
+          m,{...m,id:'53',name:'metal-storage-01',os:'Ubuntu 24.04 x64',status:5,public_ips:['192.0.2.99']}
+        ]})
+        if(u===path)return Response.json({server:m})
+        if(u===path+'/name'){m.name=b.name;return Response.json({})}
+        if(u===path+'/auto-renew'){m.auto_renew=b.auto_renew;return Response.json({})}
+        if(u===path+'/action'){m.status=b.action===2?5:1;return Response.json({})}
+        if(u===path+'/reinstall'&&b.image_id==='b1'&&b.password.user==='root'){m.os='Debian 13 x64';return Response.json({})}
+        if(u===path+'/action-logs')return Response.json({list:[{id:'1',action:2,message:'裸金属重启',created_at:'1795490087'}]})
+        if(u==='/v1/cloud/quotes/bare-metal-renewal'&&b.id===m.id)return Response.json({list:[{tenancy_months:3,quote:{total:'2700'}}]})
+        if(u==='/v1/cloud/ips')return Response.json({list:m.public_ips.map((address,i)=>({id:String(501+i),address,server_id:m.id,status:2,resource_type:2,expire_at:m.expire_at}))})
+        if(u==='/v1/cloud/ips/502'&&options.method==='DELETE'){m.public_ips.pop();return Response.json({})}
+        if(u==='/v1/cloud/quotes/ip'&&b.resource_type===2&&b.server_id===m.id)return Response.json({quote:{total:300}})
+        if((u==='/v1/cloud/renewals'&&b.resource_id===m.id||['/v1/cloud/purchases/ip','/v1/cloud/ips/501/change'].includes(u)&&b.server_id===m.id)&&b.resource_type===2)
+          return Response.json({order:{order_id:'2013000000000000412',amount:2700}})
+        throw Error('Unexpected metal request')
+      }
+      if(globalThis.testDetail){
+        const id='2013000000000000123',path='/v1/cloud/servers/'+id
+        const server={id,name:'demo-vps',image_id:'d13',status:1,region_name:'Los Angeles',created_at:'1795490087',expire_at:'1798082087',auto_renew:true,cpu:4,memory:8,system_disk_gb:100,
+          network:{bandwidth:1000,bandwidth_type_name:'Global BGP',public_ips:[{address:'192.0.2.15',is_main:true,status:2,interface_name:'eth0',expire_at:'1798082087'}],
+          private_ips:[{address:'10.0.0.15',interface_name:'eth1'}],traffic:{quota:1,unit:2,used_gb:'200',reset_at:'1798082087'}},
+          disks:[{id:'31',name:'disk-01',disk_type:1,size_gb:100}]}
+        const ipId='2013000000000000621'
+        if(!globalThis.privateWrites)server.network.private_ips=[]
+        if(globalThis.multiIp){
+          server.network.public_ips.unshift(...Array.from({length:11},(_,i)=>({address:'192.0.2.'+(101+i),is_main:false,status:2})))
+          server.public_ips=['192.0.2.15','','192.0.2.101']
+          server.network.private_ips=[{address:'10.0.0.1'}]
+        }
+        if(globalThis.ipChanged)server.network.public_ips[0].address='192.0.2.31'
+        if(globalThis.ipAdded)server.network.public_ips.push({address:'192.0.2.32',is_main:false,status:2})
+        if(url.pathname==='/v1/cloud/ips'&&url.searchParams.get('server_id')===id)return Response.json({list:[{id:ipId,address:'192.0.2.15',status:2,server_id:id,resource_type:1}]})
+        if(url.pathname==='/v1/cloud/ips/'+ipId+'/change'||url.pathname==='/v1/cloud/purchases/ip'){
+          const b=JSON.parse(options.body),change=url.pathname.endsWith('/change')
+          if(!globalThis.ipApprove||options.method!=='POST'||b.server_id!==id||b.resource_type!==1||'type' in b||'ip_id' in b||(change?'quantity' in b:b.quantity!==1))throw Error('Invalid IP purchase')
+          if(change)globalThis.ipChanged=true
+          else globalThis.ipAdded=true
+          return Response.json({order:{order_id:change?'712':'713',payment_status:2,amount:'500'}})
+        }
+        if(globalThis.installed)server.image_id='2013000000000000009'
+        if(url.pathname==='/v1/cloud/quotes/server-renewal'){
+          if(options.method!=='POST'||JSON.parse(options.body).id!==id)throw Error('Wrong renewal target')
+          return Response.json({list:[{tenancy_months:'1',quote:{total:1000}},{tenancy_months:'3',quote:{subtotal:3000,discount:300,total:2700}}]})
+        }
+        if(url.pathname==='/v1/cloud/renewals'){
+          const body=JSON.parse(options.body)
+          if(!globalThis.maintenanceApprove||options.method!=='POST'||body.resource_id!==id||body.resource_type!==1||body.tenancy_months!=='3')throw Error('Wrong renewal')
+          return Response.json({order:{order_id:'2013000000000000412',resource_id:id,amount:2700,status:0,payment_status:2}})
+        }
+        if(url.pathname===path+'/reinstall'){
+          const body=JSON.parse(options.body)
+          if(!globalThis.maintenanceApprove||options.method!=='POST'||body.image_id!=='2013000000000000009'||body.password.user!=='root'||body.password.type!==2||body.password.ssh_key!=='882'||'password' in body.password)throw Error('Wrong reinstall')
+          globalThis.installed=true
+          return Response.json({code:12156200})
+        }
+        const second={id:'52',name:'desktop-win',status:5,image_id:'w19',network:{traffic:{quota:0}}}
+        if(url.pathname==='/v1/cloud/servers')return Response.json({list:[server,second],total:2})
+        if(url.pathname==='/v1/cloud/servers/52')return Response.json({server:second})
+        if(url.pathname==='/v1/cloud/servers/52/security-groups')return Response.json({total:0})
+        if(url.pathname===path){
+          if(globalThis.failDetail){globalThis.failDetail=false;return new Response(null,{status:503})}
+          return Response.json({server})
+        }
+        if(url.pathname===path+'/security-groups')return Response.json({list:[{id:'1',name:'default'}]})
+        if(url.pathname===path+'/key-pairs')return Response.json({total:'0'})
+        if(url.pathname===path+'/action-logs')return Response.json({list:[{id:'12',action:2,message:'修改实例名称',created_at:1795490087}]})
+        if(url.pathname==='/v1/cloud/disks'&&url.searchParams.get('server_id')===id){
+          const list=[{id:'31',name:'disk-01',server_id:id,disk_type:1,size_gb:100,status:4,auto_renew:true,expire_at:'1798082087'}]
+          if(globalThis.diskFixture?.server_id===id)list.push(globalThis.diskFixture)
+          return Response.json({list})
+        }
+        const systemDisk={id:'31',name:'disk-01',server_id:id,disk_type:1,status:4}
+        if(url.pathname==='/v1/cloud/disks')return Response.json({list:[systemDisk,{...systemDisk,id:'99',server_id:'52',name:'disk-02'},{...systemDisk,id:'101',disk_type:2,name:'data-only'}]})
+        if(url.pathname==='/v1/cloud/disks/31')return Response.json({disk:systemDisk})
+        if(url.pathname==='/v1/cloud/backups'){
+          const list=[{id:'601',instance:{id,name:server.name},region_name:'Los Angeles',disk_id:'31',disk:{id:'31',name:'disk-01',size:'100',type:1,status:4},remark:globalThis.backupNote,status:globalThis.backupRestored?3:1,created_at:'1795490087',expired_at:'2000000000'}]
+          if(!globalThis.backupDeleted)list.push({id:'602',instance:{id:'52',name:'data-vps'},region_name:'Los Angeles',disk_id:'99',disk:{id:'99',name:'data-disk',size:'120',type:2,status:8},status:1,created_at:'1751110000',expired_at:'2000000000'})
+          return Response.json({list})
+        }
+        if(url.pathname==='/v1/cloud/backups/601'&&options.method==='PUT'){globalThis.backupNote=JSON.parse(options.body).remark;return Response.json({})}
+        if(url.pathname==='/v1/cloud/backups/601/restore'&&options.method==='POST'){globalThis.backupRestored=true;return Response.json({})}
+        if(url.pathname==='/v1/cloud/backups/602'&&options.method==='DELETE'){globalThis.backupDeleted=true;return Response.json({})}
+        if(url.pathname==='/v1/cloud/quotes/backup'){
+          const body=JSON.parse(options.body)
+          if(body.disk_id!=='31'||body.retention_days!=='7')throw Error('Wrong backup quote')
+          return Response.json({quote:{total:500}})
+        }
+        if(url.pathname==='/v1/cloud/purchases/snapshot'){
+          const b=JSON.parse(options.body)
+          if(!globalThis.fixtureApprove||b.disk_id!=='31'||b.retention_days!=='7'||options.method!=='POST')throw Error('Wrong snapshot purchase')
+          return Response.json({order:{order_id:'2013000000000000876',amount:500,status:5,payment_status:2}})
+        }
+        if(url.pathname==='/v1/cloud/purchases/2013000000000000876')return Response.json({order:{order_id:'2013000000000000876',amount:500,status:7,payment_status:2,resource_status:1}})
+        if(url.pathname==='/v1/cloud/quotes/snapshot'){
+          const body=JSON.parse(options.body)
+          if(body.disk_id!=='31'||body.retention_days!=='7')throw Error('Wrong snapshot quote')
+          return Response.json({quote:{total:500}})
+        }
+        if(url.pathname==='/v1/cloud/snapshots'){
+          const list=[{id:'78',name:'其他磁盘快照',disk_id:'99',created_at:1700000000,expire_at:2100000000,status:2}]
+          if(!globalThis.snapshotDeleted)list.push({id:'79',name:globalThis.snapshotName||'当前磁盘快照',disk_id:'31',created_at:1795490087,expire_at:2000000000,status:globalThis.rollingBack?3:1})
+          return Response.json({list})
+        }
+        if(url.pathname==='/v1/cloud/snapshots/79'&&options.method==='PUT'){globalThis.snapshotName=JSON.parse(options.body).name;return Response.json({})}
+        if(url.pathname==='/v1/cloud/snapshots/79/rollback'&&options.method==='POST'&&globalThis.snapshotApprove){globalThis.rollingBack=true;return Response.json({})}
+        if(url.pathname==='/v1/cloud/snapshots/79'&&options.method==='DELETE'&&globalThis.snapshotApprove){globalThis.snapshotDeleted=true;return Response.json({})}
+        if(['/v1/cloud/quotes/ip','/v1/cloud/quotes/server-traffic-package'].includes(url.pathname)){
+          const b=JSON.parse(options.body)
+          if(b.server_id!==id||(url.pathname.endsWith('/ip')?b.resource_type!==1||(b.type===6?b.ip_id!==ipId||'quantity' in b:b.type!==1||![1,2].includes(b.quantity)):b.traffic!==50||b.unit!==1))throw Error('Wrong target')
+          return Response.json({quote:{total:'500'}})
+        }
+      }
       if(['/v1/cloud/products/vps','/v1/cloud/bandwidth-types','/v1/cloud/key-pairs','/v1/cloud/backups','/v1/cloud/snapshots','/v1/cloud/bare-metals','/v1/cloud/products/bare-metals'].includes(url.pathname))return Response.json({list:[],total:0})
-      if(url.pathname==='/v1/cloud/disks')return Response.json({list:[{id:'14',name:'示例云硬盘',size_gb:80,status:4}]})
+      if(url.pathname==='/v1/cloud/disks')return Response.json({list:[{id:'14',name:'示例云硬盘',size_gb:80,disk_type:2,status:4,server_id:'12'}]})
       if(url.pathname==='/v1/cloud/servers')return Response.json({list:[],total:0})
       throw new Error('Unexpected fixture path')
     }
@@ -167,6 +1038,11 @@ try{
   assert.deepEqual(await desktop.evaluate(()=>globalThis.fixturePaths),['/v1/cloud/user/info','/v1/cloud/user/info','/v1/cloud/user/info','/v1/cloud/servers'])
   const headerEmail=page.locator('.console-head .account-email')
   const serverFilter=page.getByRole('textbox',{name:'搜索服务器名称或公网 IP'})
+  if(process.env.TERMDESK_METAL_ONLY)return testMetal(desktop,page,click)
+  if(process.env.TERMDESK_ORDERS_ONLY)return testOrders(desktop,page,click)
+  if(process.env.TERMDESK_DISK_ONLY)return testDisks(desktop,page,click)
+  if(process.env.TERMDESK_DETAIL_ONLY==='addresses')return testVpsAddresses(desktop,page,click,serverFilter)
+  if(process.env.TERMDESK_DETAIL_ONLY)return testServerDetails(desktop,page,click,page.getByRole('navigation',{name:'VMRack 资源导航'}),serverFilter)
   await serverFilter.fill('retain-filter')
   const libraryTab=page.getByRole('tab',{name:'主机库',exact:true})
   await libraryTab.click()
@@ -343,7 +1219,7 @@ try{
     await rechargeDialog.getByRole('button',{name:action}).click()
     await page.getByText(message,{exact:true}).waitFor()
   }
-  await page.keyboard.press('Escape')
+  await escapeAfterTips(page)
   await click('查看收款信息')
   await rechargeDialog.getByText(fixtureAddress,{exact:true}).waitFor()
   assert.equal(await desktop.evaluate(()=>fixturePaths.length),beforeRecharge+1)
@@ -357,7 +1233,8 @@ try{
   await page.clock.setSystemTime(new Date())
   assert.deepEqual(await desktop.evaluate(()=>globalThis.openedUrls),[])
   await click('订单列表')
-  await page.getByRole('row').filter({hasText:'2013000000000000021'}).getByText('99.98 USDT').waitFor()
+  await page.getByRole('table',{name:'平台订单'}).waitFor()
+  assert.equal(await page.getByRole('row').filter({hasText:'2013000000000000021'}).count(),0)
   const buyFrom=async(section,action,title,serverType)=>{
     await nav.getByRole('button',{name:section,exact:true}).click()
     const selected=nav.getByRole('button',{name:section,exact:true})
@@ -466,12 +1343,11 @@ try{
     assert.equal(await selected.getAttribute('aria-current'),'page')
   }
   assert.equal(await nav.getByRole('button',{name:'公有镜像',exact:true}).count(),0)
-  await buyFrom('云服务器','购买公网 IP','普通公网 IP','VPS')
-  await buyFrom('云服务器','购买流量包','VPS 流量包')
   await buyFrom('裸金属','购买公网 IP','普通公网 IP','裸金属')
-  await buyFrom('快照','购买快照','快照')
-  await buyFrom('备份','购买备份','备份')
+  await buyFrom('快照','创建快照','快照')
+  await buyFrom('备份','创建备份','备份')
   assert.ok(!(await desktop.evaluate(()=>fixturePaths)).some(p=>(p.startsWith('/v1/cloud/purchases/')&&p!=='/v1/cloud/purchases/digital-wallet')||p.startsWith('/v1/cloud/quotes/')))
+  await testServerDetails(desktop,page,click,nav,serverFilter)
   await buyFrom('裸金属','购买裸金属','自定义裸金属')
   await desktop.evaluate(()=>{globalThis.longMetalList=true})
   // Re-enter the console to obtain a fresh product catalog for the long-list case.
@@ -643,12 +1519,12 @@ try{
   await desktop.evaluate(()=>{globalThis.keyCatalog='empty'})
   await keyPicker.click()
   await page.getByText('暂无密钥，可在「SSH 密钥」页导入公钥。').waitFor()
-  await page.keyboard.press('Escape')
+  await escapeAfterTips(page)
   await desktop.evaluate(()=>{globalThis.keyCatalog='error'})
   await keyPicker.focus()
   await page.keyboard.press('ArrowDown')
   await page.getByText('读取失败，重新打开可重试。').waitFor()
-  await page.keyboard.press('Escape')
+  await escapeAfterTips(page)
   await desktop.evaluate(()=>{globalThis.keyCatalog='ok'})
   await keyPicker.click()
   await page.getByRole('option',{name:'fixture key'}).click()
@@ -656,7 +1532,7 @@ try{
   await desktop.evaluate(()=>{globalThis.keyCatalog='empty'})
   await keyPicker.click()
   await page.getByText('暂无密钥，可在「SSH 密钥」页导入公钥。').waitFor()
-  await page.keyboard.press('Escape')
+  await escapeAfterTips(page)
   await keyPicker.getByText('选择当前账号的密钥').waitFor()
   assert.ok(await config.getByRole('button',{name:'获取报价'}).isDisabled())
   await desktop.evaluate(()=>{globalThis.keyCatalog='ok'})
@@ -759,18 +1635,20 @@ try{
   await desktop.evaluate(()=>{globalThis.fixtureApprove=true})
   await click('获取报价')
   await click('核对并下单')
-  await page.getByText('交付成功',{exact:true}).waitFor()
+  await page.getByRole('dialog',{name:'订单详情'}).getByText('交付成功',{exact:true}).waitFor()
   await page.locator('.receipt').getByText('已完成',{exact:true}).waitFor()
   assert.equal(await charges(),1)
   const confirmations=await desktop.evaluate(()=>globalThis.fixtureConfirmations)
   assert.equal(confirmations.length,3)
   assert.ok(confirmations.slice(1).every(c=>c.defaultId===0&&c.message.includes('$ 10.99')&&c.detail.includes('容量（GB）  60')))
   await click('刷新订单状态')
+  await click('关闭弹窗')
   await click('云硬盘')
   await click('订单列表')
   await page.getByRole('row').filter({hasText:'2013000000000000009'}).getByRole('button').click()
-  await page.getByText('交付成功',{exact:true}).waitFor()
+  await page.getByRole('dialog',{name:'订单详情'}).getByText('交付成功',{exact:true}).waitFor()
   assert.equal(await charges(),1)
-  console.log('PASS: quoted checkout, explicit consent, status and encrypted order history')
+  console.log('PASS: quoted checkout, explicit consent, status and online order list')
   console.log('PASS: encrypted account cache, local token reads and one account refresh per console entry')
-}finally{await desktop?.close();await rm(dir,{force:true,recursive:true})}
+}
+try{await run()}finally{await desktop?.close();await rm(dir,{force:true,recursive:true})}

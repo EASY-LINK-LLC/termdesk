@@ -60,7 +60,7 @@ test('diagnostics whitelist excludes authentication objects, payloads and nonfin
   assert.deepEqual(cleanMetrics({ fps: 30, rttMs: null, transport: 'tcp+udp', username: 'secret-user', password: 'secret', data: Buffer.alloc(4), bandwidthKbps: Infinity }), { fps: 30, rttMs: null, transport: 'tcp+udp' })
   const windows = { engine: 'mstscax', udp: null, qualityLevel: 3, rttRaw: 250, bandwidthRaw: 5000000, urcpRequested: true, hardwareDecodeRequested: false }
   assert.deepEqual(cleanMetrics({ ...windows, password: 'secret', credential: { password: 'secret' } }), windows)
-  assert.deepEqual(cleanMetrics({textPasteStage:'keys-sent'}), {textPasteStage:'keys-sent'})
+  assert.deepEqual(cleanMetrics({textPasteStage:'keys-sent'}), {})
   assert.deepEqual(cleanMetrics({textPasteStage:'arbitrary text'}), {})
   assert.deepEqual(cleanMetrics({ownedDesktop:true}), {ownedDesktop:true})
   assert.deepEqual(cleanMetrics({ownedDesktop:false}), {ownedDesktop:false})

@@ -1,12 +1,20 @@
 import { existsSync } from 'node:fs'
 import { configureWindowsStorage, clearWindowsTemp, terminalSettingsFile } from './windowsStorage'
+import {backupCommand,parseBackupCommand} from './vmrackBackup'
+import {withVmrackLogin,type WebFetch} from './vmrackWebSession'
+import type {BackupResult} from '../shared/vmrackBackup'
+import {enablePrivateIp} from './vmrackPrivateIp'
 import {confirmMetalPurchase} from './vmrackMetalConfirm'
+import {confirmVmrack} from './vmrackConfirmation'
+import rollbackPage from './vmrackRollbackConfirm.html?asset'
 import {createRecharge} from './vmrackRecharge'
-import {PurchaseSession,purchaseCatalog,lookupOrder} from './vmrackPurchase'
+import {PurchaseSession,purchaseCatalog,lookupOrder,listOrders} from './vmrackPurchase'
 import {purchaseNames,purchaseFields,fixedSettings} from '../shared/vmrackPurchase'
-import {formatVmrackBalance} from '../shared/vmrack'
-import {listResources,editResource,createResource} from './vmrackResources'
-import {newAccountCache,accountInfo,saveAccount,savedProfile,renameAccount,removeAccount,getVmrackUserInfo,listVmrack,makeProfile,readVmrackRecord,vmrackDocument} from './vmrack'
+import {formatVmrackBalance,vmrackRegionLabel} from '../shared/vmrack'
+import {metalDetail,metalIps,metalUrl,metalWebAction,metalId,metalLimits,parseMetalAction} from './vmrackMetal'
+import {serverDetail,serverRows,serverCommand,serverWebUrl,reinstallServer} from './vmrackDetail'
+import {snapshotCommand,diskCommand,listResources,editResource,createResource,firewallDetail,firewallBindings,firewallCommand} from './vmrackResources'
+import {vmrackSites,newAccountCache,accountInfo,connectionInfo,saveAccount,savedProfile,renameAccount,removeAccount,getVmrackUserInfo,listVmrack,makeProfile,readVmrackRecord,vmrackDocument} from './vmrack'
 import { app, BrowserWindow, ipcMain, dialog, shell, powerMonitor, safeStorage } from 'electron'
 import { execFile } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -23,7 +31,7 @@ import type { LinuxAccountInput, LinuxAccountResult } from '../shared/linuxAccou
 import { listFidoCredentials, rememberFidoCredentials, type StoredResidentCredential } from './fidoCredentials'
 import { isFidoReference } from '../shared/vault'
 import type { HardwareIdentity } from './fidoAgent'
-import { matchFido, manageFido, signFido, waitForFido } from './fido'
+import { matchFido, manageFido, signFido, waitForFido, type SubmitFidoPin } from './fido'
 import { Vault } from './vault'
 import { takeVaultPrivateKey } from './vaultInput'
 import { SecureNative, validPair, type HardwareKey, type PivPrompt } from './secureNative'
@@ -76,7 +84,7 @@ interface SecurityFlow {
  passwordSwitch?:Awaited<ReturnType<WorkspaceDatabase['preparePasswordSwitch']>>
 }
 let flow:SecurityFlow|undefined
-interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; removalSerial?:number; elevationTarget?:string; promptId?:string; selectDevice?:(serial:number)=>void; fidoAbort?:AbortController; cancelled?:boolean }
+interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; removalSerial?:number; elevationTarget?:string; promptId?:string; selectDevice?:(serial:number)=>void; fidoAbort?:AbortController; submitFidoPin?:SubmitFidoPin; cancelled?:boolean }
 let securityOwner:SecurityRequest|undefined
 // All TermDesk windows share the same physical reader.
 let keyReadyAt = 0
@@ -165,7 +173,8 @@ async function confirmUnlocked(context:WindowContext,revision:number,options:Ele
 const lockedChannels=new Set(['security:begin','security:end','security:focus','security:status','security:setup','security:unlock','security:pair','security:hardware','security:cancel','security:select-device','database:select','database:import','security:lock','window:bootstrap','window:geometry','window:titlebar-colors','vault:available','serial:close','ssh:resize','ssh:close','ssh:cancel-scan','files:cancel','rdp:info','rdp:activate','rdp:bounds','rdp:close','rdp:release-input','rdp:present','rdp:obstruct'])
 // Accepted background reads/writes finish normally; user-granted capabilities and
 // clipboard/external-open actions must not survive a lock/unlock boundary.
-const epochBoundChannels=new Set(['vmrack:recharge','vmrack:recharge-history','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:order-history','vmrack:catalog','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
+const metalChannels=['vmrack:metal-detail','vmrack:metal-ips','vmrack:metal-logs','vmrack:metal-command','vmrack:metal-open','vmrack:metal-limits'] as const
+const epochBoundChannels=new Set([...metalChannels,'vmrack:metal-web','vmrack:metal-reinstall','vmrack:metal-renewal-quotes','vmrack:backup-command','vmrack:snapshot-command','vmrack:enable-private-ip','vmrack:disk-command','vmrack:disk-renewal-quotes','vmrack:reinstall','vmrack:renewal-quotes','vmrack:detail','vmrack:server-rows','vmrack:server-command','vmrack:server-web','vmrack:recharge','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:orders','vmrack:catalog','vmrack:firewall-detail','vmrack:firewall-bindings','vmrack:firewall-command','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:manage','vault:yubikey-hosts','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
 const keyTasks = [
  ['security:prepare-key','manage'],['security:register-key','manage'],['security:confirm-key','manage'],
  ['security:rename-key','manage'],['security:remove-key','manage'],['security:verify-switch','password']
@@ -239,6 +248,7 @@ function releaseAccountOperations(ids:Set<string>) {
 }
 function loginHardware(context:WindowContext,revision:number,entries:StoredResidentCredential[]):HardwareIdentity {
  const root=fidoRoot(),runtime=fidoRuntime()
+ const operationSignal=(signal:AbortSignal)=>process.platform==='win32'?AbortSignal.any([signal,platformAccess.signal]):signal
  const unlocked=async(signal:AbortSignal)=>{
   if(!await waitForUnlock(context,revision,signal))throw new Error('窗口已关闭或操作已取消')
   requireCurrent(context,revision)
@@ -248,17 +258,17 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
    if(keyCoolingDown(context,revision))throw new Error('YubiKey 正在准备，请稍后重试')
   },
   publicKey:entry.publicKey!,touchOnly:!entry.requiresPin,sudo:true,
-  waitForDevice:async signal=>{await unlocked(signal);return waitForFido(root,runtime,signal)},
+  waitForDevice:async signal=>{await unlocked(signal);return waitForFido(root,runtime,operationSignal(signal))},
   sign:async(pin,challenge,signal,touch)=>{
    await unlocked(signal)
    signal.throwIfAborted()
-   return signFido(entry,pin,challenge,root,runtime,signal,touch)
+   return signFido(entry,pin,challenge,root,runtime,operationSignal(signal),touch)
   }
  })
  const hardware=identity(entries[0])
  if(entries.length>1)hardware.select=async(pin,signal)=>{
   await unlocked(signal)
-  const matched=await matchFido(entries,pin,root,runtime,signal)
+  const matched=await matchFido(entries,pin,root,runtime,operationSignal(signal))
   signal.throwIfAborted()
   return identity(matched)
  }
@@ -465,32 +475,30 @@ app.whenReady().then(async () => {
     for(const other of contexts.values())if(other!==context&&alive(other))other.window.webContents.send('vmrack:changed')
   }
   guardedHandle('vmrack:connection',()=>accountInfo(platformRecord()))
-  guardedHandle('vmrack:developer',()=>shell.openExternal('https://www.vmrack.net/zh-CN/developer'))
+  guardedHandle('vmrack:developer',(_event,region='la')=>shell.openExternal(vmrackSites(region).website+'/zh-CN/developer'))
   const platformSignal=()=>AbortSignal.any([platformAccess.signal,AbortSignal.timeout(60000)])
   const recharging=new Set<string>()
   const metalLabels=new WeakMap<WindowContext,{scope:string;catalogs:Map<string,Map<string,string>>}>()
   const purchases=new WeakMap<WindowContext,PurchaseSession>()
-  for(const channel of ['vmrack:recharge','vmrack:recharge-history','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:order-history','vmrack:catalog'] as const){
+  for(const channel of ['vmrack:metal-renewal-quotes','vmrack:disk-renewal-quotes','vmrack:renewal-quotes','vmrack:recharge','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:orders','vmrack:catalog'] as const){
     guardedHandle(channel,async(event,expected:unknown,id:unknown,arg:unknown,values:unknown)=>{
       const context=check(event),revision=context.revision,epoch=securityRevision
       const profile=savedProfile(checkPlatformRevision(expected),id)
       const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
-      if(channel==='vmrack:recharge-history')return profile.recharges??[]
       if(channel==='vmrack:recharge'){
         if(recharging.has(profile.revision))throw new Error('此账号正在创建充值单，请稍候')
         recharging.add(profile.revision)
         try{
           const receipt=await createRecharge(profile,arg,values,platformSignal())
           verify()
-          const latest=platformRecord(),target=savedProfile(latest,id)
-          const {id:orderId,network,amount,expires}=receipt
-          target.recharges=[{id:orderId,network,amount,expires},...(target.recharges??[]).filter(r=>r.id!==orderId)].slice(0,50)
-          try{security.write(vmrackDocument,JSON.stringify(latest))}
-          catch{throw new Error('充值单 '+orderId+' 已返回，但未保存。请先核对该单，请勿重复转账。')}
           return receipt
         }finally{recharging.delete(profile.revision)}
       }
-      if(channel==='vmrack:order-history')return profile.purchaseOrderIds??[]
+      if(channel==='vmrack:orders'){
+        const result=await listOrders(profile,arg,values,platformSignal())
+        verify()
+        return result
+      }
       const scope=JSON.stringify([revision,epoch,expected,id])
       if(channel==='vmrack:order'||channel==='vmrack:catalog'){
         const result=channel==='vmrack:order'?await lookupOrder(profile,arg,platformSignal()):await purchaseCatalog(profile,arg,platformSignal())
@@ -504,17 +512,29 @@ app.whenReady().then(async () => {
       }
       const session=purchases.get(context)??new PurchaseSession()
       purchases.set(context,session)
+      if(channel==='vmrack:renewal-quotes'||channel==='vmrack:disk-renewal-quotes'||channel==='vmrack:metal-renewal-quotes'){
+        const result=await session.renewals(profile,scope,arg,platformSignal(),fetch,channel==='vmrack:metal-renewal-quotes'?'metal':channel==='vmrack:disk-renewal-quotes'?'disk':'server')
+        verify();return result
+      }
       if(channel==='vmrack:quote'){
         const result=await session.quote(profile,scope,arg,values,platformSignal())
         verify();return result
       }
       const customPassword=channel==='vmrack:purchase-with-password'
       if(customPassword&&typeof values!=='string')throw new Error('缺少服务器登录密码')
-      const order=await session.submit(profile,scope,arg,async quote=>{
+      return session.submit(profile,scope,arg,async quote=>{
+        if(quote.kind==='renewal'){
+          const reply=await confirmUnlocked(context,revision,{
+            type:'question',message:'续费'+(quote.resource==='disk'?'云硬盘':quote.resource==='metal'?'裸金属':'云服务器')+' '+quote.months+' 个月，预计支付 '+formatVmrackBalance(quote.total)+'？',
+            detail:[connectionInfo(profile).account,vmrackRegionLabel(profile.region)+' · '+(quote.resource==='disk'?'云硬盘':quote.resource==='metal'?'裸金属':'实例')+' ID '+quote.resourceId,'从账户余额支付，实际金额以平台下单时计价为准。'].join('\n'),
+            buttons:['取消','确认续费'],defaultId:0,cancelId:0,noLink:true
+          },false)
+          return reply.response===1
+        }
         if(quote.kind==='metal'){
           const v=quote.values,labels=metalLabels.get(context)
           const label=(catalog:string,id:string)=>(labels?.scope===scope&&labels.catalogs.get(catalog)?.get(id))||id
-          const model={account:[profile.alias||'VMRack 账号',profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3),'洛杉矶'].join(' · '),
+          const model={account:[profile.alias||'VMRack 账号',profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3),vmrackRegionLabel(profile.region)].join(' · '),
             amount:formatVmrackBalance(quote.total),term:v.tenancy_months+' 个月',rows:[
               ['机器规格',label('metalProducts',v.product_id)],['公网线路',label('lines',v.bandwidth_type_id)+' · '+v.bandwidth+' Mbps'],
               ['附加 IPv4',v.additional_ip_count+' 个'],['系统镜像',label('metalImages',v.image_id)],
@@ -528,24 +548,183 @@ app.whenReady().then(async () => {
           return f.label+'  '+(f.options?.find(o=>o.value===v)?.label??v)
         })
         if(quote.kind==='vps'&&!quote.values.key_pair_id)config.push('登录方式  '+(customPassword?'自定义密码':'平台生成密码'))
-        const detail=[profile.alias||'VMRack 账号',profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3),'洛杉矶',...config,fixedSettings(quote.kind),'从账户余额支付，最终金额由 VMRack 在下单时计算。'].filter(Boolean).join('\n')
-        const reply=await confirmUnlocked(context,revision,{type:'question',message:'购买'+purchaseNames[quote.kind]+'，报价 '+formatVmrackBalance(quote.total)+'？',detail,buttons:['取消','确认下单'],defaultId:0,cancelId:0},false)
+        const detail=[profile.alias||'VMRack 账号',profile.accessKey.slice(0,3)+'••••'+profile.accessKey.slice(-3),vmrackRegionLabel(profile.region),...config,fixedSettings(quote.kind),'从账户余额支付，最终金额由 VMRack 在下单时计算。'].filter(Boolean).join('\n')
+        const reply=await confirmUnlocked(context,revision,{type:'question',message:(quote.kind==='ipChange'?'':'购买')+purchaseNames[quote.kind]+'，报价 '+formatVmrackBalance(quote.total)+'？',detail,buttons:['取消','确认下单'],defaultId:0,cancelId:0},false)
         return reply.response===1
       },verify,platformSignal,fetch,customPassword?values:undefined)
-      if(order){
-        // The platform may have accepted the order even if the renderer subsequently closed.
-        if(epoch===securityRevision&&!security.status().locked){
-          const latest=platformRecord(),target=latest.accounts.find(a=>a.revision===profile.revision)
-          if(target){
-            target.purchaseOrderIds=[order.id,...(target.purchaseOrderIds??[]).filter(i=>i!==order.id)].slice(0,50)
-            try{security.write(vmrackDocument,JSON.stringify(latest))}
-            catch{throw new Error('已取得订单 '+order.id+'，但未保存到本地。请用此订单号查询，请勿重复下单。')}
-          }
-        }
-      }
-      return order
     })
   }
+  const enablingPrivateIp=new Set<string>()
+  guardedHandle('vmrack:enable-private-ip',async(event,expected:unknown,account:unknown,id:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),account)
+    const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+    if(typeof id!=='string'||!/^[1-9]\d{0,19}$/.test(id))throw new Error('服务器 ID 无效')
+    if(enablingPrivateIp.has(id))throw new Error('正在启用内网 IP，请稍候')
+    enablingPrivateIp.add(id)
+    try{
+      let result:Awaited<ReturnType<typeof enablePrivateIp>>='cancelled'
+      await confirmUnlocked(context,revision,async signal=>{
+        result=await enablePrivateIp(context.window,profile,id,signal,verify)
+        return result!=='cancelled'
+      },false)
+      verify()
+      return result
+    }finally{enablingPrivateIp.delete(id)}
+  })
+  for(const channel of metalChannels){
+    guardedHandle(channel,async(event,expected:unknown,account:unknown,raw:unknown,arg:unknown)=>{
+      const context=check(event),revision=context.revision,epoch=securityRevision
+      const profile=savedProfile(checkPlatformRevision(expected),account),id=metalId(raw)
+      const result=channel==='vmrack:metal-detail'?await metalDetail(profile,id,platformSignal())
+        :channel==='vmrack:metal-ips'?await metalIps(profile,id,platformSignal())
+        :channel==='vmrack:metal-logs'?await serverRows(profile,id,'logs',platformSignal(),fetch,true)
+        :channel==='vmrack:metal-command'?await serverCommand(profile,id,arg,platformSignal(),fetch,true)
+        :channel==='vmrack:metal-limits'?await metalLimits(await metalDetail(profile,id,platformSignal()),platformSignal(),fetch,profile.region)
+        :await shell.openExternal(metalUrl(id,arg,profile.region))
+      requireCurrent(context,revision,epoch)
+      checkPlatformRevision(expected)
+      return result
+    })
+  }
+  const metalPending=new Set<string>()
+  guardedHandle('vmrack:metal-web',async(event,expected:unknown,account:unknown,raw:unknown,input:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),account),id=metalId(raw),cmd=parseMetalAction(input)
+    const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+    const key=profile.revision+'/'+id
+    if(metalPending.has(key))throw new Error('该裸金属正在进行官网操作，请稍候')
+    metalPending.add(key)
+    try{
+      let result:Awaited<ReturnType<typeof metalWebAction>>=null
+      await confirmUnlocked(context,revision,async signal=>{
+        result=await withVmrackLogin(context.window,profile.region,signal,web=>metalWebAction(profile,id,cmd,signal,web,async(target,price)=>{
+          verify()
+          const upgrade=cmd.type==='upgrade'
+          const reply=await dialog.showMessageBox(context.window,{
+            signal,type:upgrade?'question':'warning',defaultId:0,cancelId:0,noLink:true,
+            message:upgrade?'升级裸金属带宽，预计支付 '+formatVmrackBalance(price!)+'？':'确认删除附加公网 IP？',
+            detail:[connectionInfo(profile).account,target,upgrade?'将从登录账号余额扣款。':'删除后地址将失效，现有连接可能中断。请同步更新系统配置和 DNS。'].join('\n'),
+            buttons:['取消',upgrade?'确认升级带宽':'确认删除 IP']
+          })
+          return reply.response===1
+        },verify))??null
+        return result!==null
+      },false)
+      verify()
+      return result
+    }finally{metalPending.delete(key)}
+  })
+  const reinstalling=new Set<string>()
+  for(const channel of ['vmrack:reinstall','vmrack:metal-reinstall'])guardedHandle(channel,async(event,expected:unknown,account:unknown,id:unknown,input:unknown)=>{
+    const metal=channel==='vmrack:metal-reinstall'
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),account)
+    const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+    if(typeof id!=='string')throw new Error('服务器 ID 无效')
+    const key=profile.revision+'/'+id
+    if(reinstalling.has(key))throw new Error('此实例正在提交重装，请稍候')
+    reinstalling.add(key)
+    try{
+      return await reinstallServer(profile,id,input,async summary=>{
+        const reply=await confirmUnlocked(context,revision,{
+          type:'warning',message:metal?'重装裸金属可能清空本地磁盘，确认继续？':'重装系统将清空系统盘，确认继续？',
+          detail:[connectionInfo(profile).account,summary.server,'目标镜像  '+summary.image,'登录方式  '+summary.login,
+            '重装会中断服务，系统盘数据将永久丢失。请确认已完成备份。'].join('\n'),
+          buttons:['取消','确认重装'],defaultId:0,cancelId:0,noLink:true
+        },false)
+        return reply.response===1
+      },verify,platformSignal,fetch,metal)
+    }finally{reinstalling.delete(key)}
+  })
+  for(const channel of ['vmrack:detail','vmrack:server-rows','vmrack:server-command','vmrack:server-web'] as const){
+    guardedHandle(channel,async(event,expected:unknown,account:unknown,id:unknown,arg:unknown)=>{
+      const context=check(event),revision=context.revision,epoch=securityRevision
+      const profile=savedProfile(checkPlatformRevision(expected),account)
+      const result=channel==='vmrack:detail'?await serverDetail(profile,id,platformSignal())
+        :channel==='vmrack:server-rows'?await serverRows(profile,id,arg,platformSignal())
+        :channel==='vmrack:server-command'?await serverCommand(profile,id,arg,platformSignal())
+        :await shell.openExternal(serverWebUrl(id,arg,profile.region))
+      requireCurrent(context,revision,epoch)
+      checkPlatformRevision(expected)
+      return result
+    })
+  }
+  const pendingBackups=new Set<string>()
+  guardedHandle('vmrack:backup-command',async(event,expected:unknown,account:unknown,rawId:unknown,input:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),account)
+    const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+    const {id,command}=parseBackupCommand(rawId,input)
+    const key=profile.revision+'/'+id
+    if(pendingBackups.has(key))throw new Error('该备份正在操作中，请稍候')
+    pendingBackups.add(key)
+    try{
+      let result:BackupResult={submitted:false}
+      await confirmUnlocked(context,revision,async signal=>{
+        const run=(web?:WebFetch)=>backupCommand(profile,id,command,async(target,price)=>{
+          verify()
+          const restore=command.type==='restore',renew=command.type==='renew'
+          const reply=await dialog.showMessageBox(context.window,{
+            signal,type:renew?'question':'warning',defaultId:0,cancelId:0,noLink:true,
+            message:renew?'续费备份 '+command.days+' 天，预计支付 '+formatVmrackBalance(price!)+'？':restore?'确认恢复到源磁盘？':'确认永久删除此备份？',
+            detail:[connectionInfo(profile).account,target,renew?'将从登录账号的余额扣款。':restore?'恢复会覆盖源磁盘当前数据，备份后的修改将丢失，服务可能中断。':'此操作无法撤销，删除后无法再从此备份恢复。'].join('\n'),
+            buttons:['取消',renew?'确认续费备份':restore?'确认覆盖源磁盘':'确认删除备份'],
+            ...(!renew&&!restore?{checkboxLabel:'我了解删除后无法恢复',checkboxChecked:false}:{})
+          })
+          if(reply.response!==1)return false
+          if(!renew&&!restore&&!reply.checkboxChecked)throw new Error('未勾选删除确认，备份已保留')
+          return true
+        },verify,signal,fetch,web)
+        result=command.type==='renew'?await withVmrackLogin(context.window,profile.region,signal,run)??{submitted:false}:await run()
+        return result.submitted
+      },false)
+      verify()
+      return result
+    }finally{pendingBackups.delete(key)}
+  })
+  const pendingSnapshots=new Set<string>()
+  guardedHandle('vmrack:snapshot-command',async(event,expected:unknown,account:unknown,id:unknown,command:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),account)
+    const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+    if(typeof id!=='string')throw new Error('快照 ID 无效')
+    const key=profile.revision+'/'+id
+    if(pendingSnapshots.has(key))throw new Error('该快照正在操作中，请稍候')
+    pendingSnapshots.add(key)
+    try{
+      const submitted=await snapshotCommand(profile,id,command,async target=>{
+        const {id,name,time,diskId,serverId}=target
+        const account=connectionInfo(profile).account
+        if(serverId){
+          // The instance name is optional. Permission to read a snapshot does not imply access to instance details.
+          const server=await serverDetail(profile,serverId,platformSignal()).catch(()=>undefined)
+          verify()
+          const reply=await confirmUnlocked(context,revision,signal=>confirmVmrack(context.window,signal,{
+            page:rollbackPage,title:'回滚快照',width:520,height:482,frameless:true,
+            fields:{account,region:vmrackRegionLabel(profile.region),time,snapshot:name,snapshotId:id,diskId,serverId,
+              instance:server?.name&&server.name!==serverId?server.name:'—'}
+          }),false)
+          return reply.response===1
+        }
+        const reply=await confirmUnlocked(context,revision,{
+          type:'warning',message:'确认永久删除此快照？',
+          detail:[account,'快照  '+name+' · '+id,'快照时间  '+time,'来源硬盘 ID  '+diskId,'删除后无法再使用此快照恢复数据。'].join('\n'),
+          buttons:['取消','确认删除'],defaultId:0,cancelId:0,noLink:true
+        },false)
+        return reply.response===1
+      },verify,platformSignal)
+      verify()
+      return submitted
+    }finally{pendingSnapshots.delete(key)}
+  })
+  guardedHandle('vmrack:disk-command',async(event,expected:unknown,account:unknown,id:unknown,command:unknown)=>{
+    const context=check(event),revision=context.revision,epoch=securityRevision
+    const profile=savedProfile(checkPlatformRevision(expected),account)
+    const verify=()=>{requireCurrent(context,revision,epoch);checkPlatformRevision(expected)}
+    await diskCommand(profile,id,command,platformSignal(),fetch,verify)
+    verify()
+  })
   guardedHandle('vmrack:list',async(event,expected:unknown,id:unknown)=>{
     const context=check(event),revision=context.revision,epoch=securityRevision
     const profile=savedProfile(checkPlatformRevision(expected),id)
@@ -554,6 +733,18 @@ app.whenReady().then(async () => {
     checkPlatformRevision(expected)
     return servers
   })
+  for(const channel of ['vmrack:firewall-detail','vmrack:firewall-bindings','vmrack:firewall-command'] as const){
+    guardedHandle(channel,async(event,expected:unknown,account:unknown,id:unknown,command:unknown)=>{
+      const context=check(event),revision=context.revision,epoch=securityRevision
+      const profile=savedProfile(checkPlatformRevision(expected),account)
+      const result=channel==='vmrack:firewall-detail'?await firewallDetail(profile,id,platformSignal())
+        :channel==='vmrack:firewall-bindings'?await firewallBindings(profile,id,platformSignal())
+        :await firewallCommand(profile,id,command,platformSignal())
+      requireCurrent(context,revision,epoch)
+      checkPlatformRevision(expected)
+      return result
+    })
+  }
   for(const channel of ['vmrack:resources','vmrack:create-resource','vmrack:edit-resource'] as const){
     guardedHandle(channel,async(event,expected:unknown,account:unknown,kind:unknown,id:unknown,edit:unknown)=>{
       const context=check(event),revision=context.revision,epoch=securityRevision
@@ -838,7 +1029,7 @@ app.whenReady().then(async () => {
    if(action==='receive-files')return rdp.invoke('save-clipboard-files',{id,directory})
    if(!Array.isArray(input.names)||!input.names.length||input.names.length>64)throw new Error('每次请选择 1 至 64 个文件或目录')
    const paths=input.names.map((name:unknown)=>join(directory,localFileName(name)))
-   return rdp.invoke('drop-files',{id,paths})
+   return rdp.invoke('send-local-files',{id,paths})
   })
   guardedHandle('rdp:obstruct',(event,value)=>{const context=check(event,true);if(typeof value!=='boolean')throw new Error('无效视图状态');context.rendererObstructed=value;context.rdp.setObstructed(value||context.modalDepth>0)})
   ipcMain.on('rdp:file-drag',(event,id)=>{try{check(event).rdp.startFileDrag(idOf(id))}catch{}})
@@ -918,20 +1109,38 @@ app.whenReady().then(async () => {
    if(removed)notifyVaultChanged(context)
    return removed
   })
-  guardedHandle('fido:manage', async (_event, input) => {
+  guardedHandle('fido:pin', (event,id,fields)=>{
+   const owner=securityOwner
+   if(!owner?.submitFidoPin||owner.context!==check(event)||owner.promptId!==id||
+      !current(owner.context,owner.revision)||owner.cancelled||owner.fidoAbort?.signal.aborted)
+    throw new Error('本次 YubiKey 操作已结束，请重新读取')
+   owner.submitFidoPin(fields)
+   owner.submitFidoPin=undefined
+  })
+  guardedHandle('fido:manage', async (_event, action) => {
    const accessRevision=securityRevision
    const owner=securityOwner!
    const controller=new AbortController()
    owner.fidoAbort=controller
    const {touch}=beginKeyPrompt()
    const root=fidoRoot()
-   const snapshot=await manageFido(input,root,fidoRuntime(),controller.signal,touch)
+   const started=performance.now()
+   const snapshot=await manageFido(action,root,fidoRuntime(),controller.signal,touch,stage=>{
+    if(securityOwner!==owner||owner.cancelled||!owner.promptId||controller.signal.aborted)return
+    debugLog?.write('fido.discovery',{windowId:owner.context.window.webContents.id,stage,ms:Math.round(performance.now()-started)})
+    if(stage!=='pcsc'&&stage!=='hid')sendKeyPrompt(owner,{id:owner.promptId,stage:'fido',phase:stage})
+   },(serials,submit)=>{
+    if(securityOwner!==owner||owner.cancelled||!owner.promptId||controller.signal.aborted)return
+    owner.submitFidoPin=submit
+    sendKeyPrompt(owner,{id:owner.promptId,stage:'fido-devices',action,serials})
+   })
    requireCurrent(owner.context,owner.revision,accessRevision)
    if(controller.signal.aborted)throw new Error('已取消 YubiKey 操作')
    try { rememberFidoCredentials(security,snapshot.entries) }
-   catch { throw new Error(input.action==='create'?'凭据已在钥匙上创建，数据库保存失败。请重新读取钥匙。':'凭据已读取，数据库保存失败。请重新读取钥匙。') }
+   catch { throw new Error(action==='create'?'凭据已在钥匙上创建，数据库保存失败。请重新读取钥匙。':'凭据已读取，数据库保存失败。请重新读取钥匙。') }
   })
   guardedHandle('vault:list',(event,includeFido)=>{check(event);return vault.list(includeFido===true)})
+  guardedHandle('vault:yubikey-hosts',()=>vault.yubiKeyHostIds(readWorkspace()?.hosts??[]))
   guardedHandle('vault:host',(event,host)=>{check(event);return vault.forHost(validHost(host))})
   guardedHandle('vault:save',async(event,input)=>{const {keyFiles}=check(event);if(!input||!['key','password'].includes(input.kind))throw new Error('凭据类型无效');let key:Buffer|undefined;try{if(input.kind==='key')key=takeVaultPrivateKey(input,keyFiles,true);else if(input.privateKey!==undefined||input.keyToken!==undefined&&input.keyToken!=='')throw new Error('密码凭据不能导入私钥');return await vault.save({kind:input.kind,name:input.name,username:input.username,password:input.password,privateKey:key?.toString('utf8'),passphrase:input.passphrase})}finally{key?.fill(0)}})
   guardedHandle('vault:update',async(event,id,input)=>{const {keyFiles}=check(event);idOf(id);if(!input||typeof input!=='object'||Array.isArray(input))throw new Error('凭据格式无效');let key:Buffer|undefined;try{key=takeVaultPrivateKey(input,keyFiles);return await vault.update(id,{expectedRevision:input.expectedRevision,name:input.name,username:input.username,password:input.password,privateKey:key?.toString('utf8'),passphrase:input.passphrase})}finally{key?.fill(0)}})

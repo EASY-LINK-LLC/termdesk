@@ -23,6 +23,8 @@ export interface PivChoice { serial:number; role?:KeyRole; backupNumber?:number 
 export type YubiKeyPromptEvent =
   | { stage: 'cooldown'; until: number }
   | { id:string; stage:'devices'; choices:PivChoice[]; selected?:number }
+  | { id:string; stage:'fido'; phase:'waiting'|'connecting'|'reading' }
+  | { id:string; stage:'fido-devices'; serials:number[]; action:'read'|'create' }
   | { id: string; stage: 'insert'; role: YubiKeyRole; removalSerial?: number; elevationTarget?: string }
   | { id: string; stage: 'touch' | 'closed' }
   | { id: string; stage: 'failed'; message: string }

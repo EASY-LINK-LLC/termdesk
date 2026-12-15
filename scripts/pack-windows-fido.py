@@ -34,8 +34,10 @@ def verified_archive(url, expected):
 
 def assemble(target):
     helper = target / "credentials.py"
-    if not helper.is_file():
-        raise FileNotFoundError(helper)
+    reader = target / "windows_reader.py"
+    for script in (helper, reader):
+        if not script.is_file():
+            raise FileNotFoundError(script)
     CACHE.mkdir(parents=True, exist_ok=True)
     # Match the Scripts/python.exe layout used by the development environment.
     runtime = target / "runtime" / "Scripts"
@@ -63,9 +65,9 @@ def assemble(target):
         check = (
             "import runpy, sys, _cffi_backend, smartcard.scard; "
             "from fido2.pcsc import CtapPcscDevice; "
-            "runpy.run_path(sys.argv[1])"
+            "runpy.run_path(sys.argv[1]); runpy.run_path(sys.argv[2])['_winscard']()"
         )
-        subprocess.run([runtime / "python.exe", "-I", "-B", "-c", check, helper], check=True)
+        subprocess.run([runtime / "python.exe", "-I", "-B", "-c", check, helper, reader], check=True)
     print("Packaged Windows x64 FIDO2 runtime")
 
 

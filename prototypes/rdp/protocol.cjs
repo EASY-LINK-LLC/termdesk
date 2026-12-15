@@ -122,9 +122,6 @@ function cleanMetrics(source) {
   const result = {}
   if (typeof source?.ownedDesktop === 'boolean') result.ownedDesktop = source.ownedDesktop
   if (typeof source?.desktopCursorChanged === 'boolean') result.desktopCursorChanged = source.desktopCursorChanged
-  if (['keyboard', 'context-menu', 'cancelled', 'published', 'changed', 'keys-sent', 'send-failed',
-    'unsupported', 'not-authorized', 'interface-unavailable', 'sync-unavailable'].includes(source?.textPasteStage))
-    result.textPasteStage = source.textPasteStage
   const allowed = ['fps', 'frames', 'frameMs', 'renderMs', 'rttMs', 'bandwidthKbps', 'bytesReceived', 'bytesSent', 'queueDepth', 'coalescedUpdates', 'cpuPercent', 'memoryMB', 'transport', 'decoder', 'backendVersion', 'rendererKind', 'udpNegotiated', 'engine', 'udp', 'qualityLevel', 'rttRaw', 'bandwidthRaw', 'urcpRequested', 'hardwareDecodeRequested', 'desktopWidth', 'desktopHeight', 'viewportWidth', 'viewportHeight', 'requestedDesktopWidth', 'requestedDesktopHeight', 'displayUpdateAccepted']
   for (const key of allowed) {
     const value = source?.[key]
