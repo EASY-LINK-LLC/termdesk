@@ -74,11 +74,16 @@ const bridge:RdpPrototypeApi|undefined=api?{
  // Authentication also selects the session for its certificate prompt. Bounds
  // below still require the independent desktop tab to be visible.
  activate:id=>id&&(props.visible||props.setupTarget)?api.activate(id):Promise.resolve(),
+ close:id=>{owned.delete(id);return api.close(id)},
  bounds:input=>api.bounds({...input,visible:input.visible&&props.visible,focused:input.focused&&props.visible}),
  suspend:async()=>{},
 }:undefined
 const target=computed(()=>({...props.host}))
-function state(value:string){connected.value=value==='connected';reveal.value=false;emit('state',value==='certificate-required'?'error':value as import('../../../shared/ssh').SessionState)}
+function state(value:string){
+ if(value==='closed'||value==='error'||value==='certificate-required')owned.delete(sessionId.value)
+ connected.value=value==='connected';reveal.value=false
+ emit('state',value==='certificate-required'?'error':value as import('../../../shared/ssh').SessionState)
+}
 watch(()=>props.setupTarget,target=>{if(!target&&!props.visible)reveal.value=false})
 watch(()=>props.visible,value=>{
  if(!value){

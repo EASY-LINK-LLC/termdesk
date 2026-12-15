@@ -15,7 +15,7 @@ mkdirSync(dirname(output),{recursive:true})
 const assemblies=['mscorlib','System','System.Core','Microsoft.CSharp','System.Windows.Forms','System.Drawing','System.Web.Extensions']
 const common=[compiler,'/noconfig','/nostdlib+','/nologo','/langversion:5','/optimize+','/debug-','/warn:4','/deterministic+',...assemblies.map(name=>`/reference:${join(references,name+'.dll')}`)]
 const env={...process.env,DOTNET_ROOT:join(tools,'dotnet'),DOTNET_ROLL_FORWARD:'Major',DOTNET_CLI_TELEMETRY_OPTOUT:'1',DOTNET_NOLOGO:'1'}
-execFileSync(dotnet,[...common,'/target:exe','/platform:x64',`/out:${output}`,`/win32manifest:${join(native,'app.manifest')}`,...['RdpHost.cs','DisplaySize.cs','ClipboardFiles.cs','NativeFileDropTarget.cs'].map(name=>join(native,name))],{stdio:'inherit',env})
+execFileSync(dotnet,[...common,'/target:exe','/platform:x64',`/out:${output}`,`/win32manifest:${join(native,'app.manifest')}`,...['RdpHost.cs','DisplaySize.cs','TextPaste.cs','ClipboardFiles.cs','NativeFileDropTarget.cs'].map(name=>join(native,name))],{stdio:'inherit',env})
 const pluginDir=join(root,'prototypes/rdp/file-plugin')
 execFileSync(dotnet,[...common,'/target:winexe','/platform:anycpu','/out:'+join(pluginDir,'TermDeskFiles.exe'),join(pluginDir,'TermDeskFiles.cs')],{stdio:'inherit',env})
 console.log('Built Windows RDP helper and TermDeskFiles.exe')

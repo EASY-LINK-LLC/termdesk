@@ -5,7 +5,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
@@ -92,15 +91,6 @@ namespace TermDesk.RdpPrototype
             return ReadRect(raw);
         }
 
-        internal static Rectangle[] Overlays(Dictionary<string, object> value)
-        {
-            object raw;
-            if (!value.TryGetValue("overlays", out raw)) return new Rectangle[0];
-            object[] items = raw as object[];
-            if (items == null || items.Length > 2) throw new InvalidDataException();
-            return Array.ConvertAll(items, ReadRect);
-        }
-
         private static Rectangle ReadRect(object raw)
         {
             Dictionary<string, object> rectangle = raw as Dictionary<string, object>;
@@ -119,15 +109,39 @@ namespace TermDesk.RdpPrototype
     {
         internal const int WsChild = 0x40000000, WsPopup = unchecked((int)0x80000000), WsClipChildren = 0x02000000, WsClipSiblings = 0x04000000;
         internal const uint GaRoot = 2;
+        internal const int WsExToolWindow = 0x80, WsExAppWindow = 0x40000;
+        internal const uint GwOwner = 4, GwPrevious = 3;
+        [DllImport("user32.dll")] internal static extern IntPtr GetWindow(IntPtr handle, uint command);
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
+        internal static bool IsTopmost(IntPtr window) { return (GetWindowLong(window, -20) & 8) != 0; }
+
+        internal static void BindOwner(IntPtr window, IntPtr owner)
+        {
+            // WinForms may have installed a hidden taskbar owner. Use only
+            // the workspace HWND authenticated at process startup.
+            const int GwlpHwndParent = -8;
+            if (GetWindow(window, GwOwner) != owner) SetWindowLongPtr(window, GwlpHwndParent, owner);
+            if (GetWindow(window, GwOwner) != owner) throw new NativeFailure("parent-owner-unavailable");
+        }
+        [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr window, ref NativePoint point);
+        [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr window, out NativeRect rect);
+        [StructLayout(LayoutKind.Sequential)] private struct NativeRect { internal int Left, Top, Right, Bottom; }
+
+        internal static DesktopSurface Placement(IntPtr owner, Rectangle rect, bool visible, bool locked, bool covered)
+        {
+            NativeRect client;
+            NativePoint origin = new NativePoint();
+            if (!visible || locked || !IsWindowVisible(owner) || IsIconic(owner) ||
+                !GetClientRect(owner, out client) || !ClientToScreen(owner, ref origin)) return new DesktopSurface();
+            return DesktopSurface.Place(visible, locked, true, covered, origin.X, origin.Y,
+                client.Right, client.Bottom, rect.X, rect.Y, rect.Width, rect.Height);
+        }
+
         [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr window);
         [DllImport("user32.dll")] internal static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")] internal static extern bool IsWindowVisible(IntPtr window);
-        [DllImport("user32.dll")] internal static extern IntPtr GetTopWindow(IntPtr parent);
-        internal const uint RdwInvalidate = 0x0001, RdwNoErase = 0x0020, RdwAllChildren = 0x0080, RdwUpdateNow = 0x0100;
-        [DllImport("user32.dll")] internal static extern bool RedrawWindow(IntPtr window, IntPtr rect, IntPtr region, uint flags);
-        [DllImport("user32.dll")] internal static extern bool RedrawWindow(IntPtr window, ref NativeRect rect, IntPtr region, uint flags);
-        [DllImport("user32.dll")] internal static extern int SetWindowRgn(IntPtr window, IntPtr region, bool redraw);
-        [DllImport("gdi32.dll")] internal static extern bool DeleteObject(IntPtr handle);
+        internal const uint SwpNoSize = 1, SwpNoMove = 2, SwpNoActivate = 16, SwpNoOwnerZOrder = 512;
         [DllImport("user32.dll", SetLastError = true)] internal static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll")] internal static extern bool IsWindowEnabled(IntPtr window);
         [DllImport("user32.dll")] internal static extern bool IsIconic(IntPtr window);
@@ -138,11 +152,16 @@ namespace TermDesk.RdpPrototype
         [DllImport("user32.dll")] internal static extern IntPtr GetFocus();
         [DllImport("user32.dll")] internal static extern IntPtr SetFocus(IntPtr window);
         [DllImport("user32.dll")] internal static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] internal static extern bool IsClipboardFormatAvailable(uint format);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern uint RegisterClipboardFormat(string name);
+        [DllImport("user32.dll")] internal static extern IntPtr GetClipboardOwner();
+        [DllImport("kernel32.dll")] internal static extern uint GetCurrentProcessId();
         [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
         [DllImport("user32.dll")] internal static extern IntPtr GetWindowDpiAwarenessContext(IntPtr window);
         [DllImport("user32.dll", SetLastError = true)] internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")] internal static extern bool AreDpiAwarenessContextsEqual(IntPtr first, IntPtr second);
-        [DllImport("user32.dll")] internal static extern bool GetClientRect(IntPtr window, out NativeRect rectangle);
+        [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CursorInfo info);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(NativePoint point);
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out NativePoint point);
         [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr window, ref NativePoint point);
         [DllImport("user32.dll")] internal static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
@@ -155,8 +174,23 @@ namespace TermDesk.RdpPrototype
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool Process32Next(IntPtr snapshot, ref ProcessEntry entry);
         [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
 
-        [StructLayout(LayoutKind.Sequential)] internal struct NativeRect { internal int Left, Top, Right, Bottom; }
         [StructLayout(LayoutKind.Sequential)] private struct NativePoint { internal int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CursorInfo
+        {
+            internal int Size, Flags;
+            internal IntPtr Cursor;
+            internal NativePoint Position;
+        }
+
+        internal static IntPtr DesktopCursor(IntPtr desktop)
+        {
+            CursorInfo info = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
+            if (!GetCursorInfo(ref info) || (info.Flags & 1) == 0) return IntPtr.Zero;
+            IntPtr hit = WindowFromPoint(info.Position);
+            return hit == desktop || IsChild(desktop, hit) ? info.Cursor : IntPtr.Zero;
+        }
 
         internal static IntPtr ClientCursorPosition(IntPtr window, IntPtr fallback)
         {
@@ -234,7 +268,7 @@ namespace TermDesk.RdpPrototype
             {
                 string name, documentation, helpFile; int helpContext;
                 library.GetDocumentation(index, out name, out documentation, out helpContext, out helpFile);
-                if (name != interfaceName) continue;
+                if (!String.Equals(name, interfaceName, StringComparison.OrdinalIgnoreCase)) continue;
                 ITypeInfo info; library.GetTypeInfo(index, out info);
                 IntPtr attributePointer = IntPtr.Zero;
                 try
@@ -248,7 +282,7 @@ namespace TermDesk.RdpPrototype
                         {
                             FUNCDESC descriptor = (FUNCDESC)Marshal.PtrToStructure(descriptorPointer, typeof(FUNCDESC));
                             string[] names = new string[1]; int count; info.GetNames(descriptor.memid, names, 1, out count);
-                            if (count == 0 || names[0] != member || descriptor.invkind != kind || descriptor.cParams != parameters) continue;
+                            if (count == 0 || !String.Equals(names[0], member, StringComparison.OrdinalIgnoreCase) || descriptor.invkind != kind || descriptor.cParams != parameters) continue;
                             IntPtr unknown = target == IntPtr.Zero ? Marshal.GetIUnknownForObject(control) : target;
                             if (target != IntPtr.Zero) Marshal.AddRef(unknown);
                             try { Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unknown, ref attribute.guid, out instance)); }
@@ -434,37 +468,42 @@ namespace TermDesk.RdpPrototype
         private ComVtable native;
         private NativeFileDropTarget fileDropTarget;
         private volatile bool requestedVisible, locked, closing, clipboardEnabled;
-        private bool requestedFocus, connected, warned, inputConnected, boundsReceived, started, transportReady;
-        private bool captureReported;
+        private bool requestedFocus, connected, warned, inputBlocked, boundsReceived, started, transportReady;
+        private bool captureReported, cursorChanged;
+        private IntPtr firstDesktopCursor;
         private bool manualClipboardConfigured, manualClipboardAvailable, localInputReleased, clipboardPasteIntercepted;
         private int pending, clipboardExportPending;
         private readonly object clipboardExportLock = new object();
         private ClipboardExport activeClipboardExport;
         private volatile int clipboardGeneration;
-        private uint clipboardSourceSequence, contextMenuSequence;
+        private uint clipboardSourceSequence;
+        private readonly System.Windows.Forms.Timer pasteTimer = new System.Windows.Forms.Timer { Interval = 40 };
+        private TextPaste textPaste;
+        private bool publishingText;
+        private static readonly uint FileGroup = Native.RegisterClipboardFormat("FileGroupDescriptor");
+        private static readonly uint FileGroupW = Native.RegisterClipboardFormat("FileGroupDescriptorW");
         private Rectangle requestedBounds;
-        private Rectangle[] requestedOverlays = new Rectangle[0], appliedOverlays = new Rectangle[0];
-        private Size clippedSize;
+        private bool startupCovered, shown;
+        private DisplaySize requestedDisplay;
 
         private long lastActivity = -500;
         private readonly DisplayResize displayResize = new DisplayResize();
-        private readonly DisplayRepaint displayRepaint = new DisplayRepaint();
-        private Size lastVisibleViewport = Size.Empty;
 
         internal HostForm(IntPtr parent, Dictionary<string, object> packet)
         {
             parentWindow = parent; threadId = Native.GetCurrentThreadId(); requestedBounds = Wire.Rect(packet);
-            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopLevel = false; AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.FromArgb(19, 20, 29);
             ImeMode = ImeMode.NoControl;
-            desktop = new RdpControl { Dock = DockStyle.Fill, Enabled = false, ImeMode = ImeMode.NoControl };
+            desktop = new RdpControl { Dock = DockStyle.None, Enabled = false, ImeMode = ImeMode.NoControl };
             desktop.Sink = new RdpEvents(this);
             ((System.ComponentModel.ISupportInitialize)desktop).BeginInit();
             Controls.Add(desktop);
             ((System.ComponentModel.ISupportInitialize)desktop).EndInit();
             CreateControl();
+            Native.BindOwner(Handle, parentWindow);
             if (desktop.Handle == IntPtr.Zero) throw new NativeFailure("unavailable-activex-window");
-            // Cross-process child windows must use the exact parent's DPI context.
+            // The viewport and owner must use the same physical pixel coordinates.
             if (!Native.AreDpiAwarenessContextsEqual(Native.GetWindowDpiAwarenessContext(Handle), Native.GetWindowDpiAwarenessContext(parent))) throw new NativeFailure("unavailable-dpi-context");
             native = new ComVtable(desktop.Ocx);
             dynamic control = desktop.Ocx;
@@ -518,24 +557,77 @@ namespace TermDesk.RdpPrototype
                 Wire.Send(new { type = "local-files-dropped", paths = paths });
             });
             Application.AddMessageFilter(this);
+            pasteTimer.Tick += delegate { AdvanceTextPaste(); };
             timer = new System.Windows.Forms.Timer { Interval = 250 };
             timer.Tick += delegate
             {
                 if (!Native.IsWindow(parentWindow)) { Shutdown("parent-closed"); return; }
-                // The foreground root stays Electron when focus moves from the
-                // native desktop to its toolbar; Chromium blur is not sufficient.
-                if ((captureReported || pressedKeys.Count != 0 || pressedButtons.Count != 0) && (!DesktopHasFocus() || !ViewIsForeground())) ReleaseInput();
+                // The workspace and the desktop have independent foreground roots.
+                if ((captureReported || pressedKeys.Count != 0 || pressedButtons.Count != 0) && (!DesktopHasFocus() || !ViewIsForeground())) ReleaseInput(false);
                 if (!closing) ApplyVisibility();
+                if (!closing && connected && !cursorChanged && CanReceiveInput()) ObserveDesktopCursor();
             };
             timer.Start();
-            Wire.Send(new { type = "metrics", engine = "mstscax", transport = (string)null, udp = (bool?)null, rttMs = (int?)null, bandwidthKbps = (int?)null, urcpRequested = urcp, hardwareDecodeRequested = hardware, keyboardRedirected = true, textProcessingRequested = textProcessing, nativeFileDrop = fileDropTarget.Available });
+            Wire.Send(new { type = "metrics", engine = "mstscax", ownedDesktop = true, transport = (string)null, udp = (bool?)null, rttMs = (int?)null, bandwidthKbps = (int?)null, urcpRequested = urcp, hardwareDecodeRequested = hardware, keyboardRedirected = true, textProcessingRequested = textProcessing, nativeFileDrop = fileDropTarget.Available });
             ClipboardCapabilities();
+        }
+
+        // WM_SETCURSOR is forwarded up the parent chain. Stop at our host
+        // boundary so Chromium cannot supply its arrow for mstscax children.
+        // FALSE lets the original child finish handling its own client cursor.
+        protected override void WndProc(ref Message message)
+        {
+            const int WmSetCursor = 0x0020, HtClient = 1;
+            if (message.Msg == WmSetCursor && (message.LParam.ToInt64() & 0xffff) == HtClient &&
+                desktop != null && desktop.IsHandleCreated &&
+                (message.WParam == desktop.Handle || Native.IsChild(desktop.Handle, message.WParam)) &&
+                CanReceiveInput())
+            {
+                message.Result = IntPtr.Zero;
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        // Observe only the actual pointer over the foreground desktop. Never
+        // export positions or handles, or poll after detecting a shape change.
+        private void ObserveDesktopCursor()
+        {
+            if (!desktop.IsHandleCreated) return;
+            IntPtr cursor = Native.DesktopCursor(desktop.Handle);
+            if (cursor == IntPtr.Zero || cursor == firstDesktopCursor) return;
+            cursorChanged = firstDesktopCursor != IntPtr.Zero;
+            firstDesktopCursor = cursor;
+            Wire.Send(new { type = "metrics", desktopCursorChanged = cursorChanged });
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
         {
-            get { CreateParams value = base.CreateParams; value.Parent = parentWindow; value.Style = (value.Style & ~Native.WsPopup) | Native.WsChild | Native.WsClipChildren | Native.WsClipSiblings; return value; }
+            get
+            {
+                // WS_POPUP gives mstscax a native top-level presentation surface.
+                // The verified workspace is its owner, never its drawing parent.
+                CreateParams value = base.CreateParams;
+                value.Parent = parentWindow;
+                value.Style = (value.Style & ~Native.WsChild) | Native.WsPopup | Native.WsClipChildren | Native.WsClipSiblings;
+                value.ExStyle = (value.ExStyle & ~Native.WsExAppWindow) | Native.WsExToolWindow;
+                return value;
+            }
+        }
+
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (!closing && requestedVisible && !locked) Wire.Send(new { type = "desktop-focus", focused = true });
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (closing) return;
+            Wire.Send(new { type = "desktop-focus", focused = false });
+            ReleaseInput(false);
         }
 
         internal void Start()
@@ -583,11 +675,22 @@ namespace TermDesk.RdpPrototype
             {
                 bool visible = Wire.Boolean(value, "visible"), focus = Wire.Boolean(value, "focused");
                 Rectangle rectangle = Wire.Rect(value);
-                requestedOverlays = Wire.Overlays(value);
+                startupCovered = value.ContainsKey("startupCovered") && Wire.Boolean(value, "startupCovered");
+                if (visible)
+                {
+                    requestedDisplay = DisplaySize.FromViewport(
+                        value.ContainsKey("displayWidth") ? Wire.Integer(value, "displayWidth", 1, 8192) : rectangle.Width,
+                        value.ContainsKey("displayHeight") ? Wire.Integer(value, "displayHeight", 1, 8192) : rectangle.Height);
+                }
                 if (!visible || !focus) ReleaseInput();
                 if (closing) return;
                 requestedBounds = rectangle; requestedVisible = visible; requestedFocus = focus; boundsReceived = true;
-                ApplyVisibility(value.ContainsKey("repaint") && Wire.Boolean(value, "repaint"));
+                ApplyVisibility();
+            }
+            else if (type == "input-blocked")
+            {
+                inputBlocked = Wire.Boolean(value, "blocked");
+                if (inputBlocked) ReleaseInput(false);
             }
             else if (type == "suspend")
             {
@@ -599,8 +702,8 @@ namespace TermDesk.RdpPrototype
             {
                 clipboardEnabled = Wire.Boolean(value, "enabled");
                 if (locked) clipboardEnabled = false;
-                if (clipboardEnabled && contextMenuSequence != 0) PrepareContextMenu();
-                else if (!clipboardEnabled) contextMenuSequence = 0;
+                if (clipboardEnabled) AdvanceTextPaste();
+                else CancelTextPaste();
             }
             else if (type == "clipboard-sync")
             {
@@ -717,19 +820,20 @@ namespace TermDesk.RdpPrototype
                 {
                     // SendKeys is atomic and does not combine the sequence
                     // with the physical Ctrl key held by the local user.
-                    try { native.Keys(new[] { 0x001d0001, 0x002f0001, unchecked((int)0xc02f0001), unchecked((int)0xc01d0001) }, new[] { false, false, true, true }); }
-                    catch { Wire.Send(new { type = "clipboard-error", request = "paste", code = "clipboard-transfer-failed" }); }
+                    SendPaste();
                 }
                 else native.Keys(new[] { 0x001d0001, 0x00380001, 0x01530001, unchecked((int)0xc1530001), unchecked((int)0xc0380001), unchecked((int)0xc01d0001) }, new[] { false, false, false, true, true, true });
                 Activity();
             }
             else if (type == "release-capture") ReleaseCapture();
             else if (type == "release-input") ReleaseInput();
+            else if (type == "position") ApplyVisibility();
             else if (type == "sync-focus")
             {
                 // Electron may blur merely because focus entered this child HWND.
                 // Only the native foreground root can distinguish that from another app.
-                if (!CanReceiveInput() || !DesktopHasFocus()) ReleaseInput();
+                if (shown) EnsureDesktopOrder();
+                if (!CanReceiveInput() || !DesktopHasFocus()) ReleaseInput(false);
                 else ReportCapture(); // Electron cleared its own capture flag on blur.
             }
             else if (type == "disconnect") Shutdown("requested");
@@ -738,7 +842,7 @@ namespace TermDesk.RdpPrototype
 
         private bool CanReceiveInput()
         {
-            return !localInputReleased && requestedFocus && ViewIsForeground();
+            return (connected || !startupCovered) && !localInputReleased && requestedFocus && ViewIsForeground();
         }
 
         private bool ViewIsForeground()
@@ -748,14 +852,17 @@ namespace TermDesk.RdpPrototype
 
         private bool ParentIsForeground()
         {
-            return !closing && !locked && Native.IsWindowVisible(parentWindow) && Native.IsWindowEnabled(parentWindow) && !Native.IsIconic(parentWindow) && Native.GetAncestor(Native.GetForegroundWindow(), Native.GaRoot) == parentWindow;
+            IntPtr root = Native.GetAncestor(Native.GetForegroundWindow(), Native.GaRoot);
+            return !closing && !locked && !inputBlocked && Native.IsWindowVisible(parentWindow) &&
+                Native.IsWindowEnabled(parentWindow) && !Native.IsIconic(parentWindow) &&
+                (root == parentWindow || (root == Handle && requestedVisible && Visible));
         }
 
         private bool ClipboardAllowed() { return connected && clipboardEnabled && manualClipboardAvailable && ViewIsForeground(); }
 
         private bool NativeDropAllowed()
         {
-            return connected && manualClipboardAvailable && !closing && !locked && requestedVisible && Visible && Native.IsWindowVisible(parentWindow) && Native.IsWindowEnabled(parentWindow) && !Native.IsIconic(parentWindow);
+            return connected && manualClipboardAvailable && !closing && !locked && !inputBlocked && requestedVisible && Visible && Native.IsWindowVisible(parentWindow) && Native.IsWindowEnabled(parentWindow) && !Native.IsIconic(parentWindow);
         }
 
         private void ClipboardCapabilities()
@@ -837,135 +944,64 @@ namespace TermDesk.RdpPrototype
             Wire.Send(new { type = "input-released" });
         }
 
-        // The borderless host and its ActiveX child share the same client origin.
-        // Chromium paints in the parent window, so only its rectangles need offsetting.
-        private void RedrawOverlay(Rectangle box, bool local)
+        private void EnsureDesktopOrder()
         {
-            box.Intersect(ClientRectangle);
-            if (box.Width <= 0 || box.Height <= 0) return;
-            if (local) box.Offset(Bounds.Location);
-            Native.NativeRect area = new Native.NativeRect { Left = box.Left, Top = box.Top, Right = box.Right, Bottom = box.Bottom };
-            uint flags = Native.RdwInvalidate | Native.RdwNoErase | Native.RdwAllChildren;
-            // Never synchronously wait on the cross-process Electron parent.
-            Native.RedrawWindow(local ? parentWindow : desktop.Handle, ref area, IntPtr.Zero, local ? flags : flags | Native.RdwUpdateNow);
+            // Keep the desktop immediately above its owner and below any toolbar,
+            // modal or other application already higher in the stack. Never use TOPMOST.
+            IntPtr above = Native.GetWindow(parentWindow, Native.GwPrevious);
+            if (above == Handle || above == IntPtr.Zero || Native.IsTopmost(above)) return;
+            Native.SetWindowPos(Handle, above, 0, 0, 0, 0,
+                Native.SwpNoSize | Native.SwpNoMove | Native.SwpNoActivate | Native.SwpNoOwnerZOrder);
         }
 
-        // Return true only when restoring the whole desktop, never for a toolbar.
-        private bool ApplyOverlayRegion()
+        private void ApplyVisibility()
         {
-            if (requestedOverlays.SequenceEqual(appliedOverlays) &&
-                (requestedOverlays.Length == 0 || clippedSize == ClientSize)) return false;
-            bool fullChange = appliedOverlays.Length != 0 && clippedSize != ClientSize ||
-                appliedOverlays.Contains(ClientRectangle) || requestedOverlays.Contains(ClientRectangle);
-            IntPtr region = IntPtr.Zero;
-            if (requestedOverlays.Length > 0)
-            {
-                using (Region clip = new Region(ClientRectangle))
-                using (Graphics graphics = CreateGraphics())
-                {
-                    foreach (Rectangle overlay in requestedOverlays) clip.Exclude(overlay);
-                    region = clip.GetHrgn(graphics);
-                }
-            }
-            // Form.Region requests an automatic redraw of the visible HWND.
-            // SetWindowRgn lets us update the clip without erasing the desktop.
-            if (Native.SetWindowRgn(Handle, region, fullChange) == 0)
-            {
-                // On success Windows takes ownership of the HRGN.
-                if (region != IntPtr.Zero) Native.DeleteObject(region);
-                Fatal("overlay-clip-failed");
-                return false;
-            }
-            Rectangle[] previous = appliedOverlays;
-            appliedOverlays = requestedOverlays;
-            clippedSize = ClientSize;
-            if (fullChange) return true;
-            foreach (Rectangle box in previous.Except(appliedOverlays)) RedrawOverlay(box, false);
-            foreach (Rectangle box in appliedOverlays.Except(previous)) RedrawOverlay(box, true);
-            return false;
-        }
-
-        private void ApplyVisibility(bool repaint = false)
-        {
-            Native.NativeRect client;
-            if (!Native.GetClientRect(parentWindow, out client)) { Shutdown("parent-closed"); return; }
-            Rectangle bounds = Rectangle.Intersect(new Rectangle(0, 0, client.Right, client.Bottom), requestedBounds);
-            bool show = !locked && requestedVisible && bounds.Width > 0 && bounds.Height > 0 && Native.IsWindowVisible(parentWindow) && !Native.IsIconic(parentWindow);
-            bool input = show && requestedFocus && Native.IsWindowEnabled(parentWindow) && Native.GetAncestor(Native.GetForegroundWindow(), Native.GaRoot) == parentWindow;
-            if (inputConnected && !input) ReleaseInput();
-            if (closing) return;
-            inputConnected = input;
-            // Hidden renderer bounds are a 1x1 sentinel, not a desktop resize.
-            // Preserve the ActiveX surface until the real viewport is visible.
+            DesktopSurface target = Native.Placement(parentWindow, requestedBounds, requestedVisible, locked, !connected && startupCovered);
+            bool show = target.Visible;
             if (show)
             {
+                // The native owner clips the already full-size ActiveX at startup.
+                // Neither window is layered and neither needs a custom region.
+                Rectangle bounds = new Rectangle(target.X, target.Y, target.Width, target.Height);
                 if (Bounds != bounds) Bounds = bounds;
-                if (ApplyOverlayRegion()) repaint = true;
-                if (closing) return;
+                Rectangle content = new Rectangle(Point.Empty, requestedBounds.Size);
+                if (desktop.Bounds != content) desktop.Bounds = content;
             }
-            // AxHost layout must follow the embedded HWND, including high-DPI
-            // transitions. Do not retain the default WinForms control size.
-            if (show && desktop.Bounds != ClientRectangle) desktop.Bounds = ClientRectangle;
-            // Keep the visible surface hit-testable after the local escape chord;
-            // only an actual mouse press can recapture it. Bounds never steal focus.
-            desktop.Enabled = show && Native.IsWindowEnabled(parentWindow);
-            Visible = show;
-            // Chromium can reorder its compositor HWND after the tab's DOM update.
-            // Reassert only the selected visible child, without activating it or
-            // taking keyboard focus. The existing timer also covers late reorders.
-            if (show && Native.GetTopWindow(parentWindow) != Handle)
+            if (shown != show)
             {
-                if (Native.SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)) repaint = true;
+                shown = show;
+                if (!show) ReleaseInput();
+                if (closing) return;
+                desktop.Enabled = show;
+                Visible = show;
             }
+            if (show) EnsureDesktopOrder();
             if (!show) displayResize.Cancel();
             if (locked) PauseDialogs();
             else if (show) ResumeDialogs();
             else if (pausedDialogs.Count == 0 && (boundsReceived || started)) CancelDialogs();
             if (show && connected)
             {
-                if (lastVisibleViewport != desktop.ClientSize)
-                {
-                    lastVisibleViewport = desktop.ClientSize;
-                    RefreshSmartSizing();
-                }
-                displayResize.Observe(DisplaySize.FromViewport(desktop.ClientSize.Width, desktop.ClientSize.Height), activityClock.ElapsedMilliseconds);
+                displayResize.Observe(requestedDisplay, activityClock.ElapsedMilliseconds);
                 DisplaySize updated;
                 if (displayResize.TryTake(activityClock.ElapsedMilliseconds, out updated)) UpdateDisplay(updated);
             }
-            // Repaint the actual ActiveX children without clearing the current
-            // image, stealing focus or renegotiating the remote display size.
-            if (displayRepaint.Observe(show && (connected || transportReady), input, repaint, activityClock.ElapsedMilliseconds))
-                Native.RedrawWindow(desktop.Handle, IntPtr.Zero, IntPtr.Zero,
-                    Native.RdwInvalidate | Native.RdwNoErase | Native.RdwAllChildren | Native.RdwUpdateNow);
             // Wait for the first explicit foreground-tab intent instead of racing a
             // self-signed certificate dialog against the initial asynchronous bounds.
-            if (!started && boundsReceived && CanReceiveInput())
+            if (!started && boundsReceived && requestedFocus && !localInputReleased && ViewIsForeground())
             {
                 started = true; Wire.State("connecting", "starting");
                 try
                 {
-                    DisplaySize size = DisplaySize.FromViewport(desktop.ClientSize.Width, desktop.ClientSize.Height);
+                    DisplaySize size = requestedDisplay;
                     dynamic control = desktop.Ocx;
                     control.DesktopWidth = size.Width; control.DesktopHeight = size.Height;
-                    displayResize.Reset(size); lastVisibleViewport = desktop.ClientSize;
+                    displayResize.Reset(size);
                     Wire.Send(new { type = "metrics", desktopWidth = size.Width, desktopHeight = size.Height, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height });
                     control.Connect();
                 }
                 catch { Fatal("activex-connect-failure"); }
             }
-        }
-
-        private void RefreshSmartSizing()
-        {
-            // Re-evaluate local scaling after AxHost changes size. This remains
-            // active while a display request is pending or unsupported remotely.
-            try
-            {
-                dynamic advanced = ((dynamic)desktop.Ocx).AdvancedSettings9;
-                try { advanced.SmartSizing = false; }
-                finally { advanced.SmartSizing = true; }
-            }
-            catch { /* Retain the previously enabled SmartSizing and connection. */ }
         }
 
         private void UpdateDisplay(DisplaySize size)
@@ -980,7 +1016,6 @@ namespace TermDesk.RdpPrototype
                 accepted = true;
             }
             catch { /* Unsupported server/control: keep local fitting; never reconnect. */ }
-            RefreshSmartSizing();
             Wire.Send(new { type = "metrics", requestedDesktopWidth = size.Width, requestedDesktopHeight = size.Height, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height, displayUpdateAccepted = accepted });
         }
 
@@ -1001,24 +1036,82 @@ namespace TermDesk.RdpPrototype
             return manualClipboardAvailable;
         }
 
-        private void PrepareContextMenu()
+        private bool SendPaste()
         {
-            uint sequence = contextMenuSequence;
-            contextMenuSequence = 0;
-            if (sequence == 0 || !CanReceiveInput() || !connected || !clipboardEnabled ||
-                sequence != Native.GetClipboardSequenceNumber()) return;
+            try { native.Keys(new[] { 0x001d0001, 0x002f0001, unchecked((int)0xc02f0001), unchecked((int)0xc01d0001) }, new[] { false, false, true, true }); return true; }
+            catch { Wire.Send(new { type = "clipboard-error", request = "paste", code = "clipboard-transfer-failed" }); return false; }
+        }
+
+        private static bool HasLocalText()
+        {
+            // Format checks don't open the clipboard or materialize delayed data.
+            return Native.IsClipboardFormatAvailable(13) && !Native.IsClipboardFormatAvailable(15) &&
+                !Native.IsClipboardFormatAvailable(FileGroupW) && !Native.IsClipboardFormatAvailable(FileGroup);
+        }
+
+        private static bool OwnsClipboard()
+        {
+            uint process;
+            IntPtr owner = Native.GetClipboardOwner();
+            return owner != IntPtr.Zero && Native.GetWindowThreadProcessId(owner, out process) != 0 && process == Native.GetCurrentProcessId();
+        }
+
+        private void BeginTextPaste(bool keyboard)
+        {
+            textPaste = new TextPaste(Native.GetClipboardSequenceNumber(), keyboard, activityClock.ElapsedMilliseconds);
+            Wire.Send(new { type = "metrics", textPasteStage = keyboard ? "keyboard" : "context-menu" });
+            pasteTimer.Start();
+            // Right-click needs formats before the remote menu opens. Defer
+            // keyboard handling until we leave the physical key message.
+            if (!keyboard) AdvanceTextPaste();
+        }
+
+        private void CancelTextPaste(bool completed = false)
+        {
+            if (textPaste != null && !completed && !closing) Wire.Send(new { type = "metrics", textPasteStage = "cancelled" });
+            textPaste = null;
+            pasteTimer.Stop();
+        }
+
+        private bool PublishText()
+        {
             try
             {
-                // Publish formats before the remote menu opens. Never send V,
-                // open files, or read the text into the application.
-                if (!Clipboard.ContainsText(TextDataFormat.UnicodeText) ||
-                    Clipboard.ContainsFileDropList() || Clipboard.ContainsData("FileGroupDescriptorW") ||
-                    Clipboard.ContainsData("FileGroupDescriptor")) return;
-                if (sequence != Native.GetClipboardSequenceNumber() || !CanReceiveInput() || !clipboardEnabled) return;
-                if (EnsureClipboard() && native.SyncClipboard(true)) return;
+                return EnsureClipboard() && HasLocalText() && !OwnsClipboard() && ClipboardAllowed() && native.SyncClipboard(true);
             }
-            catch { }
-            Wire.Send(new { type = "clipboard-error", request = "context-menu", code = manualClipboardAvailable ? "clipboard-not-ready" : "clipboard-unsupported" });
+            catch { return false; }
+        }
+
+        private void AdvanceTextPaste()
+        {
+            TextPaste pendingPaste = textPaste;
+            if (pendingPaste == null || publishingText) return;
+            TextPaste.Result result;
+            publishingText = true;
+            try
+            {
+                result = pendingPaste.Advance(activityClock.ElapsedMilliseconds,
+                    connected && CanReceiveInput() && captureReported, clipboardEnabled && DesktopHasFocus(),
+                    Native.GetClipboardSequenceNumber(), PublishText);
+            }
+            finally { publishingText = false; }
+            if (textPaste != pendingPaste || result == TextPaste.Result.Waiting) return;
+            CancelTextPaste(true);
+            string stage = result == TextPaste.Result.Published ? "published" : result == TextPaste.Result.Changed ? "changed" : "cancelled";
+            if (result == TextPaste.Result.Paste && DesktopHasFocus() && CanReceiveInput() && ClipboardAllowed())
+            {
+                stage = SendPaste() ? "keys-sent" : "send-failed";
+                Activity();
+            }
+            else if (result == TextPaste.Result.NotReady || result == TextPaste.Result.Changed)
+            {
+                if (result == TextPaste.Result.NotReady)
+                    stage = !manualClipboardConfigured ? "unsupported" : !clipboardEnabled ? "not-authorized" :
+                        !manualClipboardAvailable ? "interface-unavailable" : "sync-unavailable";
+                Wire.Send(new { type = "clipboard-error", request = "paste", code = result == TextPaste.Result.Changed ?
+                    "clipboard-local-changed" : manualClipboardConfigured ? "clipboard-not-ready" : "clipboard-unsupported" });
+            }
+            Wire.Send(new { type = "metrics", textPasteStage = stage });
         }
 
         public bool PreFilterMessage(ref Message message)
@@ -1031,11 +1124,8 @@ namespace TermDesk.RdpPrototype
             {
                 localInputReleased = false; requestedFocus = true;
                 if (!captureReported || !clipboardEnabled) ReportCapture();
-                if (connected && id == 0x204)
-                {
-                    contextMenuSequence = Native.GetClipboardSequenceNumber();
-                    if (clipboardEnabled) PrepareContextMenu();
-                }
+                CancelTextPaste();
+                if (connected && id == 0x204 && HasLocalText() && !OwnsClipboard()) BeginTextPaste(false);
             }
             if (!CanReceiveInput()) return true;
             if (keyboard && !captureReported && DesktopHasFocus()) ReportCapture();
@@ -1047,12 +1137,25 @@ namespace TermDesk.RdpPrototype
             bool controlOnly = (Control.ModifierKeys & (Keys.Control | Keys.Alt | Keys.Shift)) == Keys.Control;
             if ((id == 0x101 || id == 0x105) && clipboardCopyKeys.Remove(virtualKey)) Wire.Send(new { type = "clipboard-intent", direction = "to-local" });
             if ((id == 0x101 || id == 0x105) && virtualKey == (int)Keys.V && clipboardPasteIntercepted) { clipboardPasteIntercepted = false; return true; }
+            if ((id == 0x100 || id == 0x104) && virtualKey != (int)Keys.V && textPaste != null) CancelTextPaste();
             if (connected && controlOnly && (id == 0x100 || id == 0x104) && DesktopHasFocus() &&
                 (virtualKey == (int)Keys.C || virtualKey == (int)Keys.X || virtualKey == (int)Keys.V))
             {
                 // Ctrl+V can precede clipboard-enable after Alt+Tab. Reassert
                 // capture before sending the intent on the same ordered pipe.
                 if (!clipboardEnabled) ReportCapture();
+                if (virtualKey == (int)Keys.V && HasLocalText())
+                {
+                    // A remote copy that already belongs to this control should
+                    // use the editor's own clipboard without a reverse transfer.
+                    if (OwnsClipboard()) return false;
+                    if (!clipboardPasteIntercepted || (message.LParam.ToInt64() & 0x40000000) == 0)
+                    {
+                        clipboardPasteIntercepted = true;
+                        BeginTextPaste(true);
+                    }
+                    return true;
+                }
                 if (!EnsureClipboard())
                 {
                     if (virtualKey == (int)Keys.V && (message.LParam.ToInt64() & 0x40000000) == 0)
@@ -1116,7 +1219,7 @@ namespace TermDesk.RdpPrototype
             lastActivity = activityClock.ElapsedMilliseconds; Wire.Send(new { type = "activity" });
         }
 
-        private void ReleaseInput()
+        private void ReleaseInput(bool clearFocus = true)
         {
             if (captureReported) { captureReported = false; Wire.Send(new { type = "input-capture-lost" }); }
             bool released = true;
@@ -1135,12 +1238,12 @@ namespace TermDesk.RdpPrototype
                 catch { released = false; }
             }
             pressedKeys.Clear();
-            clipboardCopyKeys.Clear(); clipboardPasteIntercepted = false; contextMenuSequence = 0;
+            clipboardCopyKeys.Clear(); clipboardPasteIntercepted = false; CancelTextPaste();
             List<PressedMouseButton> buttons = new List<PressedMouseButton>(pressedButtons.Values);
             pressedButtons.Clear();
             foreach (PressedMouseButton button in buttons) if (Native.IsWindow(button.Window)) Native.SendMessage(button.Window, button.UpMessage, button.ReleaseFlags, Native.ClientCursorPosition(button.Window, button.Position));
             IntPtr focus = Native.GetFocus();
-            if (desktop.IsHandleCreated && (focus == desktop.Handle || Native.IsChild(desktop.Handle, focus))) Native.SetFocus(IntPtr.Zero);
+            if (clearFocus && desktop.IsHandleCreated && (focus == desktop.Handle || Native.IsChild(desktop.Handle, focus))) Native.SetFocus(IntPtr.Zero);
             if (!released && !closing) Fatal("input-release-failed");
         }
 
@@ -1202,6 +1305,7 @@ namespace TermDesk.RdpPrototype
             try { dynamic control = desktop.Ocx; if (control.Connected != 0) control.Disconnect(); } catch { }
             try { if (native != null) native.Password(""); } catch { }
             Application.RemoveMessageFilter(this);
+            pasteTimer.Dispose();
             clipboardEnabled = false;
             if (fileDropTarget != null) { fileDropTarget.Dispose(); fileDropTarget = null; }
             desktop.Dispose(); if (native != null) { native.Dispose(); native = null; }

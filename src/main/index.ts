@@ -351,6 +351,7 @@ function clearResources(context:WindowContext){
 function createWindow(host?:Host):WindowContext {
  if(contexts.size>=MAX_WINDOWS)throw new Error('最多打开 8 个工作区窗口，请先关闭不需要的窗口')
  const window=new BrowserWindow({ width:1440,height:920,minWidth:900,minHeight:640,title:host?'TermDesk · '+host.name:'TermDesk',backgroundColor:'#13141D',titleBarStyle:process.platform==='darwin'?'hiddenInset':process.platform==='win32'?'hidden':'default',...(process.platform==='darwin'?{trafficLightPosition:{x:18,y:17}}:{}),...(process.platform==='win32'?{titleBarOverlay:{color:'#141729',symbolColor:'#8d91a5',height:48},autoHideMenuBar:true}:{}),webPreferences:{preload:join(__dirname,'../preload/index.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true} })
+ window.webContents.setWindowOpenHandler(()=>({action:'deny'}))
  if(process.platform==='win32')window.setMenu(null)
  let context:WindowContext
  const services=createServices(()=>context,window,0)
@@ -369,7 +370,6 @@ function createWindow(host?:Host):WindowContext {
    event.preventDefault();if(!input.isAutoRepeat&&!context.windowTransitioning&&alive(context)){beginGeometry();window.setFullScreen(!window.isFullScreen())}
   }
  })
- window.webContents.setWindowOpenHandler(()=>({action:'deny'}))
  window.webContents.on('will-navigate',event=>event.preventDefault())
  if(debugLog){
   const windowId=window.webContents.id

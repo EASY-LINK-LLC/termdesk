@@ -1,4 +1,6 @@
 import { createApp, h } from 'vue'
+import { ConfigProvider } from 'reka-ui'
+import { rdpPortal } from '../../../prototypes/rdp/renderer/controlsWindow'
 import App from './App.vue'
 import SecurityGate from './components/SecurityGate.vue'
 import { platform, windowsTitleBarOverlay } from './platform'
@@ -12,4 +14,6 @@ if(windowsTitleBarOverlay){
  stopWindowGeometry=window.termdesk?.window?.onGeometry(state=>{root.dataset.windowFullscreen=String(state.fullscreen)})
 }
 if(import.meta.hot)import.meta.hot.dispose(()=>stopWindowGeometry?.())
-createApp({ render: () => h(SecurityGate, null, { default: () => h(App) }) }).mount('#app')
+createApp({ render: () => h(SecurityGate, null, {
+  default: () => h(ConfigProvider, { teleportTo: rdpPortal.value }, { default: () => h(App) })
+}) }).mount('#app')

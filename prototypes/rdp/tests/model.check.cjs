@@ -50,6 +50,22 @@ function fixture(options = {}) {
 }
 const settled = () => new Promise(resolve => setImmediate(resolve))
 
+test('repeated security notifications keep the live surface active', async () => {
+  const {model, calls, connect, emit} = fixture()
+  await connect()
+  emit({id:model.state.tabs[0].id,type:'state',state:'connected'})
+  await settled()
+  const activations = calls.activate.length, layouts = calls.bounds.length
+  emit({type:'lock',locked:false})
+  await settled()
+  assert.equal(calls.activate.length,activations)
+  assert.equal(calls.bounds.length,layouts)
+  emit({type:'lock',locked:true})
+  await settled()
+  assert.equal(calls.bounds.at(-1).visible,false)
+  assert.equal(calls.activate.at(-1),null)
+})
+
 test('opens the toolbar on connection and preserves a manual collapse per tab', async () => {
   const { model, connect, emit } = fixture()
   await connect()
@@ -104,6 +120,71 @@ test('closing the last connection returns to a form that cannot be cancelled int
   assert.equal(model.state.tabs.length, 0)
   assert.deepEqual(calls.close, ['session-1'])
   assert.equal(calls.activate.at(-1), null)
+  model.dispose()
+})
+
+test('closing or failing a backend clears local input without sending more native layouts',async()=>{
+  for(const state of ['closed','error','certificate-required']){
+    const cleared=[]
+    const {model,calls,connect,emit}=fixture({onDeactivate:id=>cleared.push(id)})
+    await connect()
+    await settled()
+    const id=model.active().id
+    emit({id,type:'state',state})
+    await settled()
+    model.selectTab(model.active().key)
+    model.closeTab(model.active().key)
+    assert.ok(cleared.includes(id))
+    assert.equal(calls.bounds.length,0)
+    model.dispose()
+  }
+})
+
+test('Windows connection progress does not repeatedly activate an already selected tab',async()=>{
+  const {model,calls,connect,emit}=fixture()
+  await connect()
+  await settled()
+  const id=model.active().id
+  calls.activate.length=0
+  for(const state of ['connecting','connecting','connected']){
+    emit({id,type:'state',state})
+    await settled()
+  }
+  assert.deepEqual(calls.activate,[])
+  model.dispose()
+})
+
+test('an obsolete desktop layout cannot reshow the previous tab or report an error after disconnect',async()=>{
+  const notices=[]
+  const {model,api,connect,emit}=fixture({onNotice:message=>notices.push(message)})
+  await connect()
+  const a=model.active()
+  await connect()
+  const b=model.active()
+  await settled()
+  const sent=[]
+  let finish
+  api.bounds=request=>{
+    if(request.visible){sent.push(request.id);return Promise.resolve()}
+    if(!finish)return new Promise(resolve=>{finish=resolve})
+    return Promise.resolve()
+  }
+  const view={rect:{x:10,y:48,width:800,height:600},visible:true,focused:true}
+  const pending=model.presentation([{...view,id:a.id,visible:false},{...view,id:b.id}])
+  model.selectTab(a.key)
+  finish()
+  await pending
+  assert.deepEqual(sent,[])
+  finish=undefined
+  const back=model.presentation([{...view,id:b.id,visible:false},{...view,id:a.id}])
+  model.selectTab(b.key)
+  model.selectTab(a.key)
+  finish()
+  await back
+  assert.deepEqual(sent,[])
+  api.bounds=async()=>{emit({id:a.id,type:'state',state:'closed'});throw new Error('unknown-session')}
+  await model.presentation([{...view,id:a.id}])
+  assert.deepEqual(notices,[])
   model.dispose()
 })
 

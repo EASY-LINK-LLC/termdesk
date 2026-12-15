@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { SftpFileTarget } from '../../shared/sftpWorkspace'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { independentSurface, rdpPortal } from '../../../prototypes/rdp/renderer/controlsWindow'
 import { Cloud, ShieldCheck, ChevronRight, Terminal, Server, KeyRound, Trash2, FolderSync, Settings2, Search, Plus, Folder, LayoutGrid, List, X, Pencil, Copy, Check, Ellipsis, PanelsTopLeft, Rows2, Square, LockKeyhole } from '@lucide/vue'
 import { MAX_GROUP_DEPTH, groupId, groupRows, type GroupRow } from '../../shared/hostGroups'
 import Button from './components/ui/Button.vue'
@@ -78,7 +79,7 @@ const tabSearchOpen=ref(false),tabQuery=ref(''),tabChoice=ref(0)
 const tabResults=computed(()=>[{id:'library',name:'主机库',detail:'主机与分组'},{id:'sftp',name:'SFTP',detail:'文件管理'},...tabs.value.map(t=>({id:t.id,name:terminalTabName(t),detail:t.host.protocol==='serial'?t.host.address+' · '+t.host.serial?.baudRate+' baud':t.host.username+'@'+t.host.address+':'+t.host.port}))].filter(t=>(t.name+' '+t.detail).toLowerCase().includes(tabQuery.value.toLowerCase())))
 function openTabSearch(){tabQuery.value='';tabChoice.value=0;tabSearchOpen.value=true}
 function jumpTab(id:string){tabSearchOpen.value=false;if(id==='library')returnToLibrary();else if(id==='sftp')navigate('sftp');else activateTab(id)}
-function moveTabChoice(delta:number){const count=tabResults.value.length;if(count)tabChoice.value=(tabChoice.value+delta+count)%count;void nextTick(()=>document.querySelector('.tab-jump-row.highlighted')?.scrollIntoView({block:'nearest'}))}
+function moveTabChoice(delta:number){const count=tabResults.value.length;if(count)tabChoice.value=(tabChoice.value+delta+count)%count;void nextTick(()=>(rdpPortal.value||document).querySelector('.tab-jump-row.highlighted')?.scrollIntoView({block:'nearest'}))}
 watch(tabQuery,()=>tabChoice.value=0)
 let pendingSaves = 0
 const loaded = ref(false), loadFailed = ref(false), saving = ref(false), saveError = ref('')
@@ -216,7 +217,7 @@ watch(preparingHostEdit, (pending, _, onCleanup) => {
     document.removeEventListener('keydown', onKey, true)
   })
 })
-const rdpObstructed=computed(()=>editing.value||groupDialog.value||Boolean(removingGroup.value)||deleting.value||tabSearchOpen.value||Boolean(tabMenuId.value)||Boolean(renamingTab.value))
+const rdpObstructed=computed(()=>!independentSurface.value&&(editing.value||groupDialog.value||Boolean(removingGroup.value)||deleting.value||tabSearchOpen.value||Boolean(tabMenuId.value)||Boolean(renamingTab.value)))
 watch(rdpObstructed,value=>{void window.termdesk?.rdp?.obstruct(value).catch(()=>{})},{flush:'sync'})
 let saveQueue = Promise.resolve()
 const quickTarget=computed(()=>parseQuickConnect(query.value))

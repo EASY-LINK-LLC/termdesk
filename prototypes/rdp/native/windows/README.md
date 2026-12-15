@@ -1,8 +1,8 @@
 # Windows RDP 原型辅助程序
 
-这是正式应用与独立原型共用的 Windows 原生后端，正式主机库、Vault 和 IPC 适配由 Electron 主进程负责。一个 helper 只拥有一个原生 RDP 控件和一条连接；画面由系统 `MsTscAx.dll` 直接绘制在自己的子 HWND 中，没有模拟桌面、外部 mstsc 窗口抓取或截图帧循环。
+这是正式应用与独立原型共用的 Windows 原生后端，正式主机库、Vault 和 IPC 适配由 Electron 主进程负责。一个 helper 只拥有一个原生 RDP 控件和一条连接；画面由系统 `MsTscAx.dll` 在独立的无边框原生宿主中绘制，没有模拟桌面、外部 mstsc 窗口抓取或截图帧循环。
 
-已用微软 Roslyn 4.8.0 和官方 .NET Framework 4.8 引用程序集在 Mac 交叉编译为 Windows x64 PE，兼容 C# 5 语法。**尚无 Windows 实际运行、控件创建或远端连接验收证据**；按用户约定留待实际使用。
+已用微软 Roslyn 4.8.0 和官方 .NET Framework 4.8 引用程序集在 Mac 交叉编译为 Windows x64 PE，兼容 C# 5 语法。用户反馈 0.2.7.4 在 Windows 真机上复测时，切换软件引起的黑屏暂未复现。其他功能仍按下列步骤分别验收。
 
 ## 构建与部署
 
@@ -40,6 +40,12 @@ npm run rdp:prototype
 
 文本/文件双向复制粘贴、`Ctrl+Alt+Shift` 释放到本机、文件条拖出及原生 OLE 拖入须按 [输入与文件互通](../../../../docs/RDP_INTERACTION.md) 逐项验收。已有用户复制粘贴反馈来自 Mac 原型，不能作为 Windows 客户端原生验收。
 
+## 窗口与焦点
+
+0.2.7.4 测试包使用工作区拥有的 WS_POPUP 宿主。安装包由正式应用管理，原型使用相同的 Windows 辅助程序。主窗口移动时发送不带坐标的 `position`，原生端从已校验的所有者读取物理屏幕坐标和客户区边界。切换应用不改变显示状态。`desktop-focus` 只报告宿主激活状态，用于区分点击远程桌面和切到其他软件。远程键鼠及剪贴板操作还要检查实际焦点和输入权限。
+
+建议真机复测覆盖窗口相互遮挡、切换连接搜索、最小化恢复、锁定、跨屏拖动及键鼠焦点，详见 [正式 RDP 说明](../../../../docs/RDP.md)。
+
 ## JSONL 协议
 
 Electron **主进程直接启动 exe**，不经过 PowerShell/Shell，`windowsHide:true`、stdin/stdout 重定向。helper 不接受 argv 配置。父窗口必须属于直接启动 helper 的进程，否则 `parent-owner-mismatch`。主进程持有会话与窗口所有权，不将 PID/HWND 选择权交给渲染页。
@@ -50,7 +56,7 @@ Electron **主进程直接启动 exe**，不经过 PowerShell/Shell，`windowsHi
 {"type":"connect","host":"rdp.example.invalid","port":3389,"username":"operator","domain":"","password":"<runtime stdin only>","width":1600,"height":900,"parentHandle":"0x1234","rect":{"x":0,"y":48,"width":1200,"height":700},"network":"auto"}
 ```
 
-`parentHandle` 是父窗口 HWND 的十六进制文本。`rect` 使用父 HWND 客户区的**物理像素**，不是未转换的 CSS DIP；由主进程将经过校验的实际标签区域转换后提交。初始子窗口隐藏并报告 `connecting/awaiting-bounds`；收到活动前台标签的 visible/focused bounds 后才真正调用 Connect，避免证书窗口先于标签意图到达。后台新标签可保持待启动，激活后开始连接。初始远端分辨率在首次可见 bounds 到达后、调用 Connect 前，按实际控件 ClientSize 的物理像素确定；单边不超过 8192、总像素不超过 16Mi，超限按比例收缩。控件显式填满宿主 ClientRectangle，避免保留 WinForms 默认大小。自 Windows 0.1.9 起，连接后先保持 SmartSizing 本地适应，视口稳定约 250ms 后调用 IMsRdpClient9.UpdateSessionDisplaySettings 请求更新远程分辨率；连续尺寸合并为最新值并去重，隐藏/最小化/锁定取消待发更新。服务器/控件拒绝更新时保持本地缩放，不断开重连。显示尺寸纯计算回归可执行 tests/run-display-size.ps1；诊断保留初始 desktopWidth/desktopHeight、当前 viewportWidth/viewportHeight，以及 requestedDesktopWidth/requestedDesktopHeight 和 displayUpdateAccepted。最后一项仅表示调用未抛异常，不证明远端已应用。
+`parentHandle` 是父窗口 HWND 的十六进制文本。`rect` 使用父 HWND 客户区的**物理像素**，不是未转换的 CSS DIP；由主进程将经过校验的实际标签区域转换后提交。初始宿主隐藏并报告 `connecting/awaiting-bounds`；收到活动前台标签的 visible/focused bounds 后才真正调用 Connect，避免证书窗口先于标签意图到达。后台新标签可保持待启动，激活后开始连接。初始远端分辨率在首次可见 bounds 到达后、调用 Connect 前，按实际控件 ClientSize 的物理像素确定；单边不超过 8192、总像素不超过 16Mi，超限按比例收缩。控件从启动时就使用完整视口。等待登录时宿主仅露出一个像素，手动登录或登录成功后展示完整区域。自 Windows 0.1.9 起，连接后先保持 SmartSizing 本地适应，视口稳定约 250ms 后调用 IMsRdpClient9.UpdateSessionDisplaySettings 请求更新远程分辨率；连续尺寸合并为最新值并去重，隐藏/最小化/锁定取消待发更新。服务器/控件拒绝更新时保持本地缩放，不断开重连。显示尺寸纯计算回归可执行 tests/run-display-size.ps1；诊断保留初始 desktopWidth/desktopHeight、当前 viewportWidth/viewportHeight，以及 requestedDesktopWidth/requestedDesktopHeight 和 displayUpdateAccepted。最后一项仅表示调用未抛异常，不证明远端已应用。
 
 后续支持：
 
@@ -67,8 +73,8 @@ Electron **主进程直接启动 exe**，不经过 PowerShell/Shell，`windowsHi
 
 上述仅为基础控制示例；剪贴板/文件命令字段与回复以 [RdpHost.cs](RdpHost.cs) 为准，操作规则与授权边界见 [输入与文件互通](../../../../docs/RDP_INTERACTION.md)。中文输入走系统控件原生 IME，不使用 Mac 的 Unicode 输入 IPC。
 
-- `bounds.focused` 表示主进程允许当前选中、可见的 surface 接收输入，不表示 Chromium DOM 已有焦点；不能仅依赖 `document.hasFocus()` 或 Electron 焦点事件判断外部子 HWND。helper 仍校验父窗口实际处于前台、未最小化、未被原生模态窗口禁用。bounds 更新不调用 Focus，键鼠消息只由用户点击后实际命中的控件处理，避免工具栏操作或布局更新强抢焦点。侧栏、全屏、显示器 DPI、DOM 弹窗/菜单遮挡或标签变化时，调用方负责同步物理矩形和显隐；CSS 遮罩无法覆盖原生子 HWND。
-- `suspend` 锁定时释放跟踪中的按键/鼠标、隐藏禁用子 HWND，并关闭 helper 线程的可见原生认证对话。释放失败则明确断开，防止恢复后保留修饰键。解锁不会自行夺焦点，需主进程重新下发 focused bounds。原生输入每 500ms 至多发一次 `activity`，主进程可据此更新原型的闲置状态。
+- `bounds.focused` 表示主进程允许当前选中、可见的 surface 接收输入，不表示 Chromium DOM 已有焦点；不能仅依赖 `document.hasFocus()` 或 Electron 焦点事件判断宿主焦点。helper 仍校验工作区或原生宿主实际处于前台、工作区可见、未最小化、未被原生模态窗口禁用。bounds 更新不调用 Focus，键鼠消息只由用户点击后实际命中的控件处理，避免工具栏操作或布局更新强抢焦点。侧栏、全屏、显示器 DPI、DOM 弹窗/菜单遮挡或标签变化时，调用方负责同步物理矩形和显隐；CSS 遮罩无法覆盖原生子 HWND。
+- `suspend` 锁定时释放跟踪中的按键/鼠标、隐藏宿主并禁用控件，并关闭 helper 线程的可见原生认证对话。释放失败则明确断开，防止恢复后保留修饰键。解锁不会自行夺焦点，需主进程重新下发 focused bounds。原生输入每 500ms 至多发一次 `activity`，主进程可据此更新原型的闲置状态。
 - `ctrl-alt-del` 通过非脚本 `SendKeys` 发送一组控件内的原子扫描码序列，不使用系统全局 SendInput；远端实际效果仍待 Windows 验收。
 - `release-input` 幂等释放已跟踪按键/鼠标，不改变正常会话连接状态；用于窗口失焦、隐藏或证书对话引起的焦点切换。若控件拒绝释放，沿用 `input-release-failed` 明确断开，避免遗留修饰键。
 - 本地工具栏与诊断的指针按下主动释放远端输入；helper 另复用 250ms 定时器检查实际桌面 HWND/后代的焦点，释放已按输入。鼠标跟踪包括左/右/中键双击及两个侧键，释放保留当前客户区坐标（查询失败退回末次位置）与侧键身份，不统一向 `(0,0)` 释放。该原生路径尚待上述真机场景验证。
@@ -103,4 +109,4 @@ stdout 仅为受控 JSONL，包括 `state`、`activity`、`metrics`、输入捕�
 
 ## 可见性与焦点恢复
 
-隐藏视图保留最后的控件尺寸，但释放按键与捕获，取消待提交的分辨率更新；恢复时先等 Renderer 提交最新可见 bounds。sync-focus 用原生前台根窗口和实际控件焦点区分“进入 RDP 子 HWND”与“切到其他应用”，不主动设焦点。捕获失去通过 input-capture-lost 上报；显式返回本机的组合键仍使用 input-released，后台迟到事件不能激活另一标签。Windows COM/IME/DPI/层级实际效果仍须实机验证。
+隐藏视图保留最后的控件尺寸，但释放按键与捕获，取消待提交的分辨率更新；恢复时先等 Renderer 提交最新可见 bounds。sync-focus 用原生前台根窗口和实际控件焦点区分“进入 RDP 宿主”与“切到其他应用”，不主动设焦点。捕获失去通过 input-capture-lost 上报；显式返回本机的组合键仍使用 input-released，后台迟到事件不能激活另一标签。Windows COM/IME/DPI/层级实际效果仍须实机验证。

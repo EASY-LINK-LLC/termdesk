@@ -44,11 +44,12 @@ function boundsRequest(value, content) {
   const height = Math.max(0, Math.min(content.height - y, Math.round(rect.height)))
   const overlays = []
   if (value.overlays !== undefined) {
-    if (!Array.isArray(value.overlays) || value.overlays.length > 2) throw new Error('invalid-overlays')
+    const floating = value.floating === true
+    if (!Array.isArray(value.overlays) || value.overlays.length > (floating ? 8 : 2)) throw new Error('invalid-overlays')
     for (const box of value.overlays) {
       if (!box || !['x', 'y', 'width', 'height'].every(key => Number.isSafeInteger(box[key])) || box.width < 0 || box.height < 0) throw new Error('invalid-overlays')
       const left = Math.max(0, box.x), top = Math.max(0, box.y)
-      const right = Math.min(width, box.x + box.width), bottom = Math.min(height, box.y + box.height)
+      const right = Math.min(floating ? content.width : width, box.x + box.width), bottom = Math.min(floating ? content.height : height, box.y + box.height)
       if (right > left && bottom > top) overlays.push({ x: left, y: top, width: right - left, height: bottom - top })
     }
   }
@@ -119,6 +120,11 @@ class JsonLineDecoder {
 }
 function cleanMetrics(source) {
   const result = {}
+  if (typeof source?.ownedDesktop === 'boolean') result.ownedDesktop = source.ownedDesktop
+  if (typeof source?.desktopCursorChanged === 'boolean') result.desktopCursorChanged = source.desktopCursorChanged
+  if (['keyboard', 'context-menu', 'cancelled', 'published', 'changed', 'keys-sent', 'send-failed',
+    'unsupported', 'not-authorized', 'interface-unavailable', 'sync-unavailable'].includes(source?.textPasteStage))
+    result.textPasteStage = source.textPasteStage
   const allowed = ['fps', 'frames', 'frameMs', 'renderMs', 'rttMs', 'bandwidthKbps', 'bytesReceived', 'bytesSent', 'queueDepth', 'coalescedUpdates', 'cpuPercent', 'memoryMB', 'transport', 'decoder', 'backendVersion', 'rendererKind', 'udpNegotiated', 'engine', 'udp', 'qualityLevel', 'rttRaw', 'bandwidthRaw', 'urcpRequested', 'hardwareDecodeRequested', 'desktopWidth', 'desktopHeight', 'viewportWidth', 'viewportHeight', 'requestedDesktopWidth', 'requestedDesktopHeight', 'displayUpdateAccepted']
   for (const key of allowed) {
     const value = source?.[key]

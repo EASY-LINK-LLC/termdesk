@@ -9,19 +9,23 @@ internal static class DisplaySizeTest
     }
     private static int Main()
     {
-        DisplayRepaint paint = new DisplayRepaint();
-        if (paint.Observe(false, false, true, 0)) throw new Exception("Repainted a hidden desktop");
-        if (!paint.Observe(true, true, false, 10) || !paint.Observe(true, true, false, 260) ||
-            paint.Observe(true, true, false, 510)) throw new Exception("Expected one initial paint and one follow-up");
-        if (paint.Observe(true, false, false, 600) || !paint.Observe(true, true, false, 610))
-            throw new Exception("Switching back to the foreground did not repaint");
-        if (!paint.Observe(true, true, false, 860)) throw new Exception("Missing foreground follow-up");
-        for (int i = 0; i < 10; i++)
-            if (paint.Observe(true, true, false, 900 + 25 * i)) throw new Exception("Same-window focus scheduled a full repaint");
-        if (!paint.Observe(true, true, true, 1200) || paint.Observe(false, false, false, 1210) ||
-            paint.Observe(false, false, false, 1500) || !paint.Observe(true, false, false, 1510))
-            throw new Exception("Minimize/restore did not cancel and resume painting");
-        Console.WriteLine("PASS native repaint: foreground, toolbar changes, idle, minimize/restore");
+        for (int i = 0; i < 100; i++)
+        {
+            int origin = -1920 + i * 35;
+            DesktopSurface view = DesktopSurface.Place(true, false, true, false, origin, -80, 1200, 800, 10, 48, 1180, 742);
+            if (!view.Visible || view.X != origin + 10 || view.Y != -32 || view.Width != 1180 || view.Height != 742)
+                throw new Exception("Wrong physical placement across monitors");
+        }
+        DesktopSurface clipped = DesktopSurface.Place(true, false, true, false, 300, 400, 900, 640, 10, 48, 1180, 742);
+        if (clipped.Width != 890 || clipped.Height != 592) throw new Exception("Desktop exceeded its owner");
+        DesktopSurface starting = DesktopSurface.Place(true, false, true, true, 30, 40, 900, 640, 10, 48, 880, 582);
+        if (starting.Width != 1 || starting.Height != 1) throw new Exception("Startup desktop was exposed");
+        if (DesktopSurface.Place(false, false, true, false, 0, 0, 900, 640, 10, 48, 880, 582).Visible ||
+            DesktopSurface.Place(true, true, true, false, 0, 0, 900, 640, 10, 48, 880, 582).Visible ||
+            DesktopSurface.Place(true, false, false, false, 0, 0, 900, 640, 10, 48, 880, 582).Visible ||
+            DesktopSurface.Place(true, false, true, false, 0, 0, 900, 0, 10, 48, 880, 582).Visible)
+            throw new Exception("Inactive, locked or minimized workspace exposed desktop");
+        Console.WriteLine("PASS owned desktop placement: 100 moves, negative origin, clipping, startup, lock, minimize");
         // Identical logical viewport at 100%, 125%, 150% and 200% Windows DPI.
         Equal(1440, 864); Equal(1800, 1080); Equal(2160, 1296); Equal(2880, 1728);
         Equal(3840, 2160);
@@ -35,6 +39,11 @@ internal static class DisplaySizeTest
         DisplayResize resize = new DisplayResize();
         resize.Reset(DisplaySize.FromViewport(1440, 864));
         DisplaySize update;
+        for (int i = 0; i < 100; i++)
+        {
+            resize.Observe(DisplaySize.FromViewport(1440, 864), i * 250);
+            if (resize.TryTake(i * 250, out update)) throw new Exception("Unchanged viewport scheduled an update");
+        }
         resize.Observe(DisplaySize.FromViewport(1800, 1080), 0);
         if (resize.TryTake(249, out update)) throw new Exception("Resize was not debounced");
         resize.Observe(DisplaySize.FromViewport(2160, 1296), 100);

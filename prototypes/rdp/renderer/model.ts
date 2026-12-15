@@ -1,14 +1,14 @@
 import type { RdpFrame } from './frames'
 
 export interface ViewRect { x: number; y: number; width: number; height: number }
-export interface PrototypeInfo { platform: string; backend: string; rendering: 'native' | 'frames'; available: boolean; reason?: string; versions?: Record<string, string> }
+export interface PrototypeInfo { platform: string; backend: string; rendering: 'native' | 'frames'; floatingControls?: boolean; available: boolean; reason?: string; versions?: Record<string, string> }
 export interface ConnectRequest { host: string; port: number; username: string; domain: string; password: string; width: number; height: number; network: 'auto' }
 export type PrototypeState = 'connecting' | 'connected' | 'closed' | 'error' | 'certificate-required'
 export interface ClipboardFile { index: number; name: string; size: number; directory: boolean }
 export type ClipboardState = 'busy' | 'ready' | 'error'
 export type SessionEvent = { id: string; type: 'fullscreen'; enabled: boolean } | { id: string; type: 'state'; state: PrototypeState; code?: string; message?: string } | { id: string; type: 'metrics'; metrics: Record<string, number | string | boolean | null> } | { id: string; type: 'activity' | 'input-released' } | { id: string; type: 'clipboard-files'; generation: number; files: ClipboardFile[] } | { id: string; type: 'clipboard-status'; state: ClipboardState; message?: string } | { id: string; type: 'frame'; frame: RdpFrame }
 export type PrototypeEvent = SessionEvent | { type: 'lock'; locked: boolean }
-export interface ViewPresentation { id: string; rect: ViewRect; overlays?: ViewRect[]; visible: boolean; focused: boolean }
+export interface ViewPresentation { id: string; rect: ViewRect; windowFrame?: { width: number; height: number; fullscreen: boolean }; overlays?: ViewRect[]; floating?: boolean; modal?: boolean; visible: boolean; focused: boolean }
 export type PrototypeInput = { id: string; kind: 'key'; scanCode: number; down: boolean; extended: boolean } | { id: string; kind: 'pointer'; x: number; y: number; flags: number } | { id: string; kind: 'text'; text: string }
 export interface RdpPrototypeApi {
   info(): Promise<PrototypeInfo>
@@ -53,8 +53,15 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
   const early = new Map<string, SessionEvent[]>(), earlyErrors = new Set<string>(), retired = new Set<string>()
   const change = () => { if (!disposed) options.onChange?.() }
   const active = () => state.tabs.find(tab => tab.key === state.activeKey)
+  const live = (tab: PrototypeTab) => tab.state === 'connecting' || tab.state === 'connected'
   const safe = (action: () => Promise<unknown>) => { try { void action().catch(() => {}) } catch { /* A closing backend is already hidden. */ } }
-  function deactivate(tab?: PrototypeTab) { if (!tab?.id || !api) return; options.onDeactivate?.(tab.id); safe(() => api.releaseInput(tab.id)); safe(() => api.bounds({ id: tab.id, rect: hiddenRect, visible: false, focused: false })) }
+  function deactivate(tab?: PrototypeTab) {
+    if (!tab?.id || !api) return
+    options.onDeactivate?.(tab.id)
+    if (!live(tab)) return
+    safe(() => api.releaseInput(tab.id))
+    safe(() => api.bounds({ id: tab.id, rect: hiddenRect, visible: false, focused: false }))
+  }
   function activateSelected() { if (!api || disposed) return; const tab = active(), id = !state.formOpen && !state.locked && tab?.id && ['connecting', 'connected'].includes(tab.state) ? tab.id : null, revision = ++activationRevision; activation = activation.catch(() => {}).then(async () => { if (disposed || revision !== activationRevision) return; await api.activate(id); if (id && !disposed && revision === activationRevision) options.onPresentationInvalidated?.() }).catch(() => { if (!disposed && revision === activationRevision) notify('会话选择更新失败。') }) }
   function rememberRetired(id: string) { retired.add(id); if (retired.size > 256) retired.delete(retired.values().next().value!); const events = early.get(id); if (events) for (const event of events) if (event.type === 'frame') earlyBytes -= event.frame.data.byteLength; early.delete(id); earlyErrors.delete(id) }
   function applyEvent(tab: PrototypeTab, event: SessionEvent) {
@@ -62,8 +69,11 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
       if (!states.includes(event.state) || (tab.state === 'error' || tab.state === 'certificate-required') && event.state === 'closed') return
       if (tab.state === 'connecting' && event.state === 'connected') tab.toolbarVisible = true
       tab.state = event.state; tab.code = (event.code || '').slice(0, 128); tab.message = (event.message || '').slice(0, 1024)
-      if (event.state === 'closed' || event.state === 'error' || event.state === 'certificate-required') { tab.clipboardFiles = []; tab.clipboardState = 'ready'; tab.clipboardMessage = ''; deactivate(tab) }
-      activateSelected()
+      if (!live(tab)) {
+        tab.clipboardFiles = []; tab.clipboardState = 'ready'; tab.clipboardMessage = ''
+        deactivate(tab)
+        if (active() === tab) activateSelected()
+      } else if (state.info?.platform !== 'win32') activateSelected()
       change()
     } else if (event.type === 'fullscreen') {
       tab.fullscreen = event.enabled
@@ -90,7 +100,7 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
   }
   function onEvent(event: PrototypeEvent) {
     if (disposed || !event) return
-    if (event.type === 'lock') { if (event.locked) clearLogins(); state.locked = event.locked; for (const tab of state.tabs) deactivate(tab); activateSelected(); change(); return }
+    if (event.type === 'lock') { if (event.locked === state.locked) return; if (event.locked) clearLogins(); state.locked = event.locked; for (const tab of state.tabs) deactivate(tab); activateSelected(); change(); return }
     if (typeof event.id !== 'string' || retired.has(event.id)) return
     const tab = state.tabs.find(tab => tab.id === event.id)
     if (tab) { applyEvent(tab, event); return }
@@ -154,10 +164,22 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
       try {
         while (!disposed && completed !== presentationRevision) {
           completed = presentationRevision
-          const selected = active(), requests = desiredPresentation.filter(request => state.tabs.some(tab => tab.id === request.id && ['connecting', 'connected'].includes(tab.state))).map(request => ({ ...request, visible: request.visible && selected?.id === request.id && !state.locked && !state.formOpen, focused: request.focused && selected?.id === request.id && !state.locked && !state.formOpen }))
-          for (const request of requests.filter(request => !request.visible)) try { await api.bounds({ ...request, focused: false }) } catch { /* A concurrent close invalidates this id. */ }
-          if (completed !== presentationRevision) continue
-          for (const request of requests.filter(request => request.visible)) { if (completed !== presentationRevision || disposed) break; try { await api.bounds(request) } catch { if (state.tabs.some(tab => tab.id === request.id)) notify('远程桌面视图更新失败。') } }
+          const selected = active(), selection = activationRevision
+          const current = () => !disposed && completed === presentationRevision && selection === activationRevision && active() === selected
+          const canShow = () => current() && selected && live(selected) && !state.locked && !state.formOpen
+          const visible = canShow() && desiredPresentation.find(request => request.visible && request.id === selected?.id)
+          for (const request of desiredPresentation) {
+            if (!current()) break
+            if (request === visible || !state.tabs.some(tab => tab.id === request.id && live(tab))) continue
+            try { await api.bounds({ ...request, visible: false, focused: false }) }
+            catch { /* A concurrent close invalidates this id. */ }
+          }
+          // A tab can change while a hide IPC is pending, before the next
+          // renderer layout has been scheduled.
+          if (visible && canShow()) {
+            try { await api.bounds(visible) }
+            catch { if (canShow()) notify('远程桌面视图更新失败。') }
+          }
         }
       } finally { presentationRunning = false }
     })()

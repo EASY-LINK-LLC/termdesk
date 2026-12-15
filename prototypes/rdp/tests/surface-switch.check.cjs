@@ -46,19 +46,51 @@ test('queued input and focus cannot cross an SSH tab switch', () => {
   context.state.value.locked = true
   assert.equal(context.inputReady(tab),false)
 })
-test('hiding sends native bounds without waiting for RAF; showing waits for DOM layout', () => {
+test('Windows restores after activation and DOM layout without a RAF, dropping superseded activations', async () => {
   const calls = []
+  const activations = [], layouts = []
   const context = handlers(['surfaceVisibility'], {
-    lastLayout:'old',form:{password:'temporary'},active:{value:{id:'session'}},
-    releaseAll:()=>calls.push('release'),syncBounds:()=>calls.push('hide-now'),
-    invalidateBounds:()=>{},scheduleBounds:()=>calls.push('after-layout'),api:{activate:async id=>calls.push(id)},
+    lastLayout:'old',form:{password:'temporary'},active:{value:{id:'session',state:'connected'}},
+    state:{value:{info:{platform:'win32'},locked:false}},props:{visible:false},disposed:false,visibilityRevision:0,
+    releaseAll:()=>calls.push('release'),syncBounds:()=>calls.push(context.props.visible?'show':'hide-now'),
+    nextTick:()=>new Promise(resolve=>layouts.push(resolve)),scheduleBounds:()=>calls.push('raf'),
+    api:{activate:id=>new Promise(resolve=>{calls.push(id);activations.push(resolve)})},
   })
   context.surfaceVisibility(false)
   assert.deepEqual(calls,['release','hide-now'])
   assert.equal(context.form.password,''); assert.equal(context.lastLayout,'')
   calls.length = 0
+  const switchTab = value=>{context.props.visible=value;context.surfaceVisibility(value)}
+  const settle = ()=>new Promise(resolve=>setImmediate(resolve))
+  switchTab(true)
+  activations.shift()()
+  await settle()
+  assert.deepEqual(calls,['session'])
+  layouts.shift()()
+  await settle()
+  assert.deepEqual(calls.splice(0),['session','show'])
+  switchTab(false);switchTab(true);switchTab(false);switchTab(true)
+  layouts.shift()();layouts.shift()();activations.shift()()
+  await settle()
+  assert.equal(calls.includes('show'),false)
+  activations.shift()()
+  await settle()
+  assert.deepEqual(calls,['release','hide-now','session','release','hide-now','session','show'])
+  context.active.value.state='closed'
+  switchTab(false);switchTab(true)
+  assert.equal(activations.length,0)
+})
+
+test('frame-based sessions keep their scheduled layout after a tab switch', async () => {
+  const calls=[]
+  const context=handlers(['surfaceVisibility'],{
+    visibilityRevision:0,lastLayout:'',active:{value:{id:'mac',state:'connected'}},
+    state:{value:{info:{platform:'darwin'}}},api:{activate:async id=>calls.push(id)},
+    invalidateBounds:()=>calls.push('invalidate'),scheduleBounds:()=>calls.push('raf'),
+  })
   context.surfaceVisibility(true)
-  assert.deepEqual(calls,['session','after-layout'])
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(calls,['mac','raf','invalidate'])
 })
 
 test('password change opens Windows security only for the original visible desktop after layout', async () => {
@@ -89,4 +121,26 @@ test('Chromium losing focus to a Windows child does not forcibly release native 
   context.state.value.info.rendering='frames'
   context.windowBlur()
   assert.equal(releases,1)
+})
+
+test('Windows focus and occlusion changes leave the selected desktop visible without DOM focus',async()=>{
+  const requests=[]
+  const tab={key:'k',id:'desktop',state:'connected'}
+  const viewport={getBoundingClientRect:()=>({left:10,top:48,width:800,height:600})}
+  const context=handlers(['windowBlur','windowFocus','visibility','syncBounds'],{
+    disposed:false,boundsFrame:0,lastLayout:'',state:{value:{info:{rendering:'native',floatingControls:true},activeKey:'k',tabs:[tab]}},
+    props:{visible:true,covered:false},document:{visibilityState:'hidden',hasFocus:()=>false},
+    window:{innerWidth:820,innerHeight:660},viewportElements:new Map([['k',viewport]]),
+    viewportFocus:{value:''},controlsRoot:{value:null},fullscreen:{value:false},manualLogin:{value:''},
+    model:{presentation:async values=>requests.push(...values),whenPresented:()=>Promise.resolve()},
+  })
+  for(let i=0;i<100;i++){
+    context.windowBlur()
+    context.visibility()
+    await context.syncBounds()
+    context.windowFocus()
+  }
+  assert.equal(requests.length,1)
+  assert.equal(requests[0].visible,true)
+  assert.equal(requests[0].focused,false)
 })

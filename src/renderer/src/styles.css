@@ -207,6 +207,9 @@ input,textarea,[contenteditable="true"],[contenteditable="plaintext-only"]{-webk
 .button.destructive{color:var(--destructive-foreground,var(--primary-foreground))}
 .input,select{border-color:var(--input-border,var(--border))}
 .input:hover:not(:disabled):not(:focus),select:hover:not(:disabled):not(:focus){border-color:var(--input-hover-border,var(--border))}
+/* The owned RDP window exposes just the dialog and toolbar. Leave the
+   desktop unfiltered and let the native input gate handle outside clicks. */
+:root[data-rdp-controls] .dialog-overlay{background:transparent;backdrop-filter:none}
 .dialog-content{background:var(--dialog-background,var(--card));color:var(--dialog-foreground,var(--foreground));overflow:hidden}
 .dialog-header,.dialog-footer{background:var(--dialog-header-background,var(--surface))}
 .dialog-content .input,.dialog-content select,.dialog-content textarea{color:var(--dialog-foreground,var(--foreground))}

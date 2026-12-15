@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { rdpPortal } from '../../../../../prototypes/rdp/renderer/controlsWindow'
 import { tipIcons } from '../../feedback'
 import { dismissTip, notify, pauseTip, resumeTip, tips, type TipTone } from '../../tips'
 
@@ -23,7 +24,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', escape, true))
 </script>
 
 <template>
-  <Teleport to="body">
+  <Teleport :to="rdpPortal || 'body'">
     <div class="tips-stack" aria-label="操作提示">
       <div v-for="tip in tips" :key="tip.id + ':' + tip.message"
         class="operation-tip feedback-tip" :class="tip.tone" :data-tone="tip.tone"

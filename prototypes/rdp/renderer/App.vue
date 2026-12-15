@@ -11,6 +11,7 @@ import { createPrototypeModel, hiddenRect, type ConnectRequest, type PrototypeTa
 import { DirtyRectPresenter, validateFrame, type RdpFrame } from './frames'
 import { createKeyboardInput, createWheelAccumulator, mapPointerButton, projectPointer, PTR_FLAGS_DOWN, PTR_FLAGS_MOVE } from './input'
 import { createMoveBatcher, type PointerPosition } from './inputQueue'
+import { controlsTarget, independentSurface, mountControls, panelSelector } from './controlsWindow'
 
 const props = withDefaults(defineProps<{ embedded?:boolean; covered?:boolean; setupTarget?:HTMLElement|null; bridge?:RdpPrototypeApi; target?:{name:string;address:string;port:number;username:string;domain?:string}; visible?:boolean }>(),{embedded:false,visible:true})
 const emit=defineEmits<{state:[value:string];session:[id:string];close:[]}>()
@@ -59,6 +60,44 @@ watch(() => {
 })
 watch(manualLogin, scheduleBounds)
 const canCommand = computed(() => !state.value.formOpen && !state.value.locked && props.visible && Boolean(api && active.value?.id && active.value.state === 'connected'))
+const controlsRoot = shallowRef<HTMLElement | null>(null)
+const controlsRetry = ref(0)
+watch([() => canCommand.value && state.value.info?.floatingControls, controlsRetry], ([enabled], _, cleanup) => {
+  if (!enabled) return
+  const owner = Symbol()
+  independentSurface.value = owner
+  let timer: ReturnType<typeof setTimeout>, attempts = 0
+  let unmount: (() => void) | undefined
+  function detached() {
+    unmount?.()
+    unmount = undefined
+    controlsRoot.value = null
+    attempts = 0
+    timer = setTimeout(openControls, 80)
+  }
+  function openControls() {
+    if (disposed || independentSurface.value !== owner) return
+    const root = controlsTarget()
+    if (!root) {
+      if (++attempts < 5) timer = setTimeout(openControls, 100 * attempts)
+      else notify('无法打开远程桌面工具栏，请点击工具栏按钮重试。', 'error')
+      return
+    }
+    controlsRoot.value = root
+    unmount = mountControls(root, scheduleBounds)
+    root.ownerDocument.defaultView?.addEventListener('pagehide', detached, { once: true })
+    invalidateBounds()
+  }
+  cleanup(() => {
+    clearTimeout(timer)
+    controlsRoot.value?.ownerDocument.defaultView?.removeEventListener('pagehide', detached)
+    unmount?.()
+    controlsRoot.value = null
+    if (independentSurface.value === owner) independentSurface.value = undefined
+    invalidateBounds()
+  })
+  openControls()
+})
 const fullscreen = computed(() => canCommand.value && state.value.tabs.some(tab => tab.key === state.value.activeKey && tab.fullscreen))
 const pinned = ref(true), toolbarOpen = ref(true)
 let hideTimer: ReturnType<typeof setTimeout>
@@ -74,7 +113,7 @@ function hideToolbarSoon() {
   }, 450)
 }
 function fullscreenTools() {
-  return active.value && viewportElements.get(active.value.key)?.parentElement?.querySelector<HTMLElement>('.rdp-session-toolbar')
+  return active.value && (controlsRoot.value || viewportElements.get(active.value.key)?.parentElement)?.querySelector<HTMLElement>('.rdp-session-toolbar')
 }
 function togglePin(event: MouseEvent) {
   pinned.value = !pinned.value
@@ -90,7 +129,22 @@ const diagnosticRows = computed(() => {
   const tab = active.value, info = state.value.info
   const rows: [string, string][] = [['平台', info?.platform || '—'], ['后端', info?.backend || '—'], ['绘制', info ? info.rendering === 'frames' ? 'Canvas RGBA 脏区（软件）' : '原生视图' : '—']]
   if (info?.versions) rows.push(...Object.entries(info.versions).map(([key, value]) => [key, value] as [string, string]))
-  if (tab) rows.push(['状态', stateNames[tab.state]], ['远程地址', `${tab.host}:${tab.port}`], ...Object.entries(tab.metrics).map(([key, value]) => [key, value === null ? '—' : String(value)] as [string, string]))
+  if (tab) {
+    const { textPasteStage, desktopCursorChanged, ownedDesktop, ...other } = tab.metrics
+    rows.push(['状态', stateNames[tab.state]], ['远程地址', `${tab.host}:${tab.port}`])
+    if (info?.platform === 'win32') {
+      const stages: Record<string, string> = {
+        keyboard: '已收到 Ctrl+V', 'context-menu': '已收到右键操作', published: '已提交右键同步请求',
+        'keys-sent': '已发送 Ctrl+V', 'send-failed': '发送 Ctrl+V 失败', cancelled: '已取消',
+        changed: '本机剪贴板已变化', unsupported: '不支持手动同步', 'not-authorized': '未取得会话授权',
+        'interface-unavailable': '同步接口不可用', 'sync-unavailable': '同步未就绪或被策略限制'
+      }
+      rows.push(['桌面宿主', ownedDesktop === true ? '独立原生窗口' : '等待系统确认'])
+      rows.push(['桌面指针', desktopCursorChanged === true ? '已检测到指针变化' : desktopCursorChanged === false ? '尚未检测到指针变化' : '等待鼠标移入远程桌面'])
+      rows.push(['文本粘贴', stages[String(textPasteStage)] || '未收到本机文本粘贴操作'])
+    }
+    rows.push(...Object.entries(other).map(([key, value]) => [key, value === null ? '—' : String(value)] as [string, string]))
+  }
   const frame = tab?.id ? localFrames.get(tab.id) : undefined
   if (frame) rows.push(['桌面像素', `${frame.width} × ${frame.height}`], ['已绘制帧', String(frame.frames)], ['最近绘制耗时', `${frame.renderMs.toFixed(2)} ms`])
   return rows
@@ -118,11 +172,14 @@ const vObserveOverlay = {
   beforeUnmount(element: HTMLElement) { observer?.unobserve(element) }
 }
 function nativeOverlayRects(viewport: HTMLElement, rect: DOMRect) {
-  const overlays = viewport.parentElement?.querySelectorAll<HTMLElement>('.rdp-overlays > *')
+  const root = controlsRoot.value || viewport.parentElement
+  const controls = '.rdp-overlays > *, .tips-stack:has(.operation-tip)'
+  const overlays = root?.querySelectorAll<HTMLElement>(controlsRoot.value ? controls + ', ' + panelSelector : controls)
+  const left = controlsRoot.value ? 0 : rect.left, top = controlsRoot.value ? 0 : rect.top
   return Array.from(overlays || [], element => {
     const box = element.getBoundingClientRect()
-    const x = Math.floor(box.left - rect.left), y = Math.floor(box.top - rect.top)
-    return { x, y, width: Math.ceil(box.right - rect.left) - x, height: Math.ceil(box.bottom - rect.top) - y }
+    const x = Math.floor(box.left - left), y = Math.floor(box.top - top)
+    return { x, y, width: Math.ceil(box.right - left) - x, height: Math.ceil(box.bottom - top) - y }
   })
 }
 function bindCanvas(key: string, element: unknown) {
@@ -166,16 +223,30 @@ function syncBounds(): Promise<void> {
   // owns a live desktop. The main process and HWND handle actual minimization.
   const native = state.value.info?.rendering === 'native'
   const canDisplay = native || document.visibilityState === 'visible'
-  const requests = state.value.tabs.filter(tab => tab.id).map(tab => {
+  // Pair the measured viewport with its window. A delayed toolbar measurement
+  // can arrive after the parent has already started another resize.
+  const windowFrame = native ? { width: window.innerWidth, height: window.innerHeight, fullscreen: fullscreen.value } : undefined
+  const requests = state.value.tabs.filter(tab => tab.id).flatMap(tab => {
     const element = viewportElements.get(tab.key), rect = element?.getBoundingClientRect()
-    const visible = Boolean(props.visible && canDisplay && rect && rect.width > 0 && rect.height > 0 && state.value.activeKey === tab.key && ['connecting', 'connected'].includes(tab.state) && !state.value.formOpen && !state.value.locked)
+    const selected = Boolean(props.visible && canDisplay && state.value.activeKey === tab.key && ['connecting', 'connected'].includes(tab.state) && !state.value.formOpen && !state.value.locked)
+    const visible = Boolean(selected && rect && rect.width >= 1 && rect.height >= 1)
+    if (native && selected && !visible) return []
     // ActiveX needs a visible, correctly sized HWND to begin connecting.
-    // Clip its blank surface so the themed connection panel stays visible.
-    const coverDesktop = props.covered || (tab.state === 'connecting' && manualLogin.value !== tab.key)
+    // Expose only a single pixel of the blank host until login.
+    const layer = visible && controlsRoot.value
+    const floating = Boolean(visible && state.value.info?.floatingControls && tab.state === 'connected')
+    const coverDesktop = (props.covered && !floating) || (tab.state === 'connecting' && manualLogin.value !== tab.key)
+    if (layer && rect) {
+      layer.style.setProperty('--rdp-left', rect.left + 'px')
+      layer.style.setProperty('--rdp-top', rect.top + 'px')
+      layer.style.setProperty('--rdp-width', rect.width + 'px')
+      layer.style.setProperty('--rdp-height', rect.height + 'px')
+    }
+    const modal = Boolean(layer && layer.querySelector(panelSelector))
     const overlays = visible && element && rect && native
-      ? coverDesktop ? [{ x: 0, y: 0, width: Math.floor(rect.width), height: Math.floor(rect.height) }] : nativeOverlayRects(element, rect)
+      ? coverDesktop ? [{ x: 0, y: 0, width: Math.floor(rect.width), height: Math.floor(rect.height) }] : floating && !layer ? [] : nativeOverlayRects(element, rect)
       : undefined
-    return { id: tab.id, overlays, rect: rect && visible ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.max(1, Math.floor(rect.width)), height: Math.max(1, Math.floor(rect.height)) } : hiddenRect, visible, focused: visible && !props.covered && viewportFocus.value === tab.key && document.hasFocus() }
+    return { id: tab.id, overlays, floating, modal, windowFrame, rect: rect && visible ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.max(1, Math.floor(rect.width)), height: Math.max(1, Math.floor(rect.height)) } : hiddenRect, visible, focused: visible && !props.covered && viewportFocus.value === tab.key && document.hasFocus() }
   })
   const layout = JSON.stringify(requests)
   if (layout === lastLayout) return model.whenPresented()
@@ -195,7 +266,14 @@ function openForm() { if(props.embedded)for(const tab of [...state.value.tabs]){
 function closeForm() { form.password = ''; revealPassword.value = false; model.closeForm() }
 function selectTab(key: string) { form.password = ''; model.selectTab(key); lastLayout = ''; scheduleBounds() }
 function closeTab(key: string) { const tab = state.value.tabs.find(tab => tab.key === key); if (tab?.id) { waitingFrames.delete(tab.id); presenters.delete(tab.id); localFrames.delete(tab.id); releaseInput(tab.id); keyboardInputs.delete(tab.id) } model.closeTab(key); if(props.embedded&&!creating.value)emit('close'); lastLayout = ''; scheduleBounds() }
-function toggleToolbar() { leaveViewport(); model.toggleToolbar() }
+function toggleToolbar() {
+  leaveViewport()
+  if (canCommand.value && state.value.info?.floatingControls && (!controlsRoot.value || controlsRoot.value.ownerDocument.defaultView?.closed)) {
+    controlsRetry.value++
+    if (active.value?.toolbarVisible) return
+  }
+  model.toggleToolbar()
+}
 function toggleDiagnostics() { leaveViewport(); model.toggleDiagnostics() }
 async function command(action: 'ctrl-alt-del' | 'fullscreen') {
   const tab = active.value
@@ -303,18 +381,41 @@ function blurViewport(tab: PrototypeTab, event?: FocusEvent) {
 function windowBlur() {
   // Moving focus into the Windows child HWND can blur Chromium too. The
   // native host checks the foreground window and releases keys on real blur.
-  if (state.value.info?.rendering !== 'native') releaseAll()
+  if (state.value.info?.rendering === 'native') return
+  releaseAll()
   scheduleBounds()
 }
-function visibility() { if (document.visibilityState !== 'visible') releaseAll(); lastLayout = ''; scheduleBounds() }
+function windowFocus() { if (state.value.info?.rendering !== 'native') scheduleBounds() }
+function visibility() {
+  if (state.value.info?.rendering === 'native') return
+  if (document.visibilityState !== 'visible') releaseAll()
+  invalidateBounds()
+}
+let visibilityRevision = 0
 function surfaceVisibility(value: boolean) {
+  const revision = ++visibilityRevision
   lastLayout = ''
   if (!value) {
     releaseAll(); form.password = ''
     // Native HWNDs outlive the DOM. Hide immediately, even if Chromium pauses RAF.
     void syncBounds()
   } else {
-    if (active.value?.id) void api?.activate(active.value.id).then(invalidateBounds).catch(() => {})
+    const tab = active.value
+    if (tab?.id && api && (tab.state === 'connecting' || tab.state === 'connected')) {
+      const id = tab.id
+      const activation = api.activate(id)
+      if (state.value.info?.platform === 'win32') {
+        // Chromium may pause RAF while the parent is covered. Present the
+        // selected HWND as soon as both activation and v-show have finished.
+        void Promise.all([activation, nextTick()]).then(() => {
+          if (disposed || revision !== visibilityRevision || !props.visible || active.value?.id !== id || state.value.locked) return
+          lastLayout = ''
+          return syncBounds()
+        }).catch(() => {})
+        return
+      }
+      void activation.then(invalidateBounds).catch(() => {})
+    }
     // The parent v-show must finish before measuring the restored viewport.
     scheduleBounds()
   }
@@ -332,11 +433,11 @@ defineExpose({windowsSecurity,connect:async()=>{await model.loadInfo();await sub
 function unload() { form.password = ''; releaseAll(); model.dispose(); if(!props.embedded)clearTips() }
 onMounted(() => {
   observer = new ResizeObserver(scheduleBounds); for (const element of viewportElements.values()) observer.observe(element)
-  window.addEventListener('resize', scheduleBounds); window.addEventListener('blur', windowBlur); window.addEventListener('focus', scheduleBounds); window.addEventListener('beforeunload', unload); document.addEventListener('visibilitychange', visibility)
+  window.addEventListener('resize', scheduleBounds); window.addEventListener('blur', windowBlur); window.addEventListener('focus', windowFocus); window.addEventListener('beforeunload', unload); document.addEventListener('visibilitychange', visibility)
   metricsTimer = window.setInterval(() => { metricTick.value++ }, 1000)
   void model.loadInfo(); if(!props.embedded)void nextTick(() => document.getElementById('rdp-host')?.focus())
 })
-onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password = ''; releaseAll(); moves.clear(); wheelAccumulators.clear(); cancelAnimationFrame(wheelFrame); model.dispose(); if(!props.embedded)clearTips(); observer?.disconnect(); cancelAnimationFrame(boundsFrame); clearInterval(metricsTimer); window.removeEventListener('resize', scheduleBounds); window.removeEventListener('blur', windowBlur); window.removeEventListener('focus', scheduleBounds); window.removeEventListener('beforeunload', unload); document.removeEventListener('visibilitychange', visibility); waitingFrames.clear(); presenters.clear(); localFrames.clear() })
+onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password = ''; releaseAll(); moves.clear(); wheelAccumulators.clear(); cancelAnimationFrame(wheelFrame); model.dispose(); if(!props.embedded)clearTips(); observer?.disconnect(); cancelAnimationFrame(boundsFrame); clearInterval(metricsTimer); window.removeEventListener('resize', scheduleBounds); window.removeEventListener('blur', windowBlur); window.removeEventListener('focus', windowFocus); window.removeEventListener('beforeunload', unload); document.removeEventListener('visibilitychange', visibility); waitingFrames.clear(); presenters.clear(); localFrames.clear() })
 </script>
 
 <template>
@@ -383,7 +484,8 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
               <div v-if="tab.state !== 'connecting'" class="rdp-state-actions"><Button @click="openForm"><RefreshCw/>{{embedded ? '重新连接' : '新建连接'}}</Button><Button @click="closeTab(tab.key)">关闭</Button></div>
             </div>
           </div>
-          <div class="rdp-overlays">
+          <Teleport :to="controlsRoot || 'body'" :disabled="!controlsRoot || state.activeKey !== tab.key">
+          <div class="rdp-overlays" :class="{ 'is-floating': controlsRoot, 'is-fullscreen': fullscreen }">
             <button v-if="fullscreen && !pinned && !tab.diagnosticsVisible" v-observe-overlay type="button" class="rdp-reveal" aria-label="显示全屏工具栏" @pointerenter="revealToolbar" @pointerleave="hideToolbarSoon" @focus="releaseToTools(tab)" @click="releaseToTools(tab)"></button>
             <nav v-observe-overlay v-if="fullscreen ? toolbarOpen : tab.toolbarVisible" @pointerenter="fullscreen && revealToolbar()" @pointerleave="fullscreen && hideToolbarSoon()" @focusout="fullscreen && hideToolbarSoon()" @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)" class="rdp-session-toolbar" aria-label="远程桌面工具栏" @pointerdown.capture="leaveViewport">
               <span class="rdp-toolbar-address"><Monitor/>{{tab.host}}:{{tab.port}}</span><span class="rdp-toolbar-space"/><span class="rdp-fit-label"><Maximize/>适应窗口</span>
@@ -395,6 +497,7 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
             </nav>
             <aside v-observe-overlay v-if="tab.diagnosticsVisible" :id="elementId('rdp-diagnostics')" class="rdp-diagnostics" aria-label="RDP 诊断" @pointerdown.capture="leaveViewport"><header><h2>诊断</h2><Button variant="ghost" size="icon-sm" aria-label="关闭诊断" @click="toggleDiagnostics"><X/></Button></header><dl><template v-for="([label, value], index) in diagnosticRows" :key="`${label}-${index}`"><dt>{{label}}</dt><dd>{{value}}</dd></template></dl><div v-if="tab.code" class="rdp-diagnostic-error"><strong>{{tab.code}}</strong><p>{{tab.message}}</p></div></aside>
           </div>
+          </Teleport>
         </div>
       </section>
       <div v-if="state.locked && !embedded" :id="elementId('rdp-pause-overlay')" class="rdp-pause-overlay" role="dialog" aria-modal="true" aria-labelledby="rdp-pause-title"><LockKeyhole/><h1 :id="elementId('rdp-pause-title')">原型已暂停</h1><Button :id="elementId('rdp-resume')" variant="primary" @click="resume">继续原型</Button></div>
@@ -407,14 +510,17 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
 .rdp-input-host{position:absolute;left:1px;top:1px;width:1px;height:1px;min-width:0;min-height:0;margin:0;padding:0;border:0;opacity:0;resize:none;overflow:hidden;pointer-events:none}
 .rdp-session-body{position:relative}
 .rdp-overlays{position:absolute;inset:8px 18px 18px;z-index:1;display:flex;flex-direction:column;align-items:flex-end;gap:8px;pointer-events:none}
+.rdp-overlays.is-fullscreen{inset:0 8px 8px}
+.rdp-overlays.is-floating{inset:auto;left:var(--rdp-left);top:var(--rdp-top);width:var(--rdp-width);height:var(--rdp-height);padding:8px;box-sizing:border-box}
+.rdp-overlays.is-floating.is-fullscreen{padding-top:0}
+.rdp-overlays.is-floating>.rdp-reveal{left:0;width:100%}
+.rdp-overlays.is-fullscreen .rdp-session-toolbar{position:relative;align-self:center}
 .rdp-overlays>*{pointer-events:auto;max-width:100%;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:var(--popover-shadow)}
 .rdp-overlays .rdp-diagnostics{flex:0 1 auto}
 .rdp-session-toolbar{max-height:50%;flex-direction:row;flex-wrap:wrap;height:auto;min-height:42px;padding-block:6px}.rdp-session-toolbar>.button{width:auto}
 .rdp-file-drag{cursor:grab;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 9px;border:1px dashed var(--border);border-radius:6px;font-size:11px;white-space:nowrap}.rdp-file-drag>svg{width:15px;height:15px;flex-shrink:0}
 .is-rdp-fullscreen .rdp-session-body{padding:0}
 .is-rdp-fullscreen .rdp-native-viewport{border-radius:0}
-.is-rdp-fullscreen .rdp-overlays{inset:0 8px 8px}
-.is-rdp-fullscreen .rdp-session-toolbar{position:relative;align-self:center}
 .is-rdp-fullscreen .rdp-pin[aria-pressed=true]{background:var(--primary-soft);color:var(--primary)}
 .rdp-overlays>.rdp-reveal{position:absolute;top:0;left:-8px;width:calc(100% + 16px);max-width:none;height:12px;min-height:0;padding:0;background:transparent;border:0;border-radius:0;box-shadow:none}
 </style>

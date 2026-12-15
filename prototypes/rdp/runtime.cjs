@@ -9,6 +9,7 @@ const { createFileChannel } = require('./files-channel.cjs')
 const { createClipboardController } = require('./clipboard.cjs')
 const { createFileDragController, saveClipboardFiles } = require('./file-drag.cjs')
 const { createCertificateTrustStore } = require('./certificate-trust.cjs')
+const { createControlsWindow } = require('./controls-window.cjs')
 
 
 function createRdpRuntime({ window, helperFile, helperTemp, dataPath, trustFile, pasteboardFile, dragBridgeFile, notify, activity = () => {}, selectOnConnect = true, trustStore }) {
@@ -16,13 +17,16 @@ const supported = ['win32', 'darwin'].includes(process.platform)
 let obstructed = false
 const sessions = new Map()
 const children = new Set()
-let suspended = false, disposed = false, selectedSessionId = null, certificateOwner = null
+let suspended = false, disposed = false, selectedSessionId = null, certificateOwner = null, ownerHidden = false
+const controls = process.platform === 'win32' ? createControlsWindow(window, () =>
+  !disposed && !suspended && !obstructed && [...sessions.values()].some(s => s.state === 'connected' && !s.closing)
+) : null
 let clipboardController, fileDrags, certificateTrust
 // The native window can already be fullscreen before a session is selected.
 let windowFullscreen = window.isFullScreen()
 let fullscreenSession = null
 function publishFullscreen(session) {
-  const enabled = Boolean(windowFullscreen && active(session))
+  const enabled = Boolean(windowFullscreen && (controls ? selectedSessionId === session.id && session.visible && !suspended : active(session)))
   if (Boolean(session.fullscreen) === enabled) return
   session.fullscreen = enabled
   emit({ id: session.id, type: 'fullscreen', enabled })
@@ -38,7 +42,7 @@ function restoreSessionWindow() {
   if (!window.isDestroyed()) window.setFullScreen(false)
 }
 function inputFocused(session) {
-  return active(session) && session.state === 'connected' && (process.platform === 'win32' ? session.inputCaptured === true : session.focused && window.isFocused())
+  return !session.modal && active(session) && session.state === 'connected' && (process.platform === 'win32' ? session.inputCaptured === true : session.focused && window.isFocused())
 }
 function refreshInputRouting() {
   const session = sessions.get(selectedSessionId)
@@ -49,7 +53,7 @@ function refreshInputRouting() {
 }
 function clipboardNotice(session, code) {
   const message = {
-    'clipboard-local-changed': '本机剪贴板已变化，已保留新内容，请重新复制远端文件。',
+    'clipboard-local-changed': '本机剪贴板已变化，已取消本次操作并保留新内容，请重试。',
     'clipboard-too-large': '文件清单或大小超过本次传输限制。',
     'clipboard-generation-changed': '远端复制内容已变化，请重新复制后重试。',
     'clipboard-not-ready': 'Windows 剪贴板同步未就绪，请检查远程桌面是否允许剪贴板重定向后重试。',
@@ -89,32 +93,62 @@ const messages = {
   'argv-not-supported': '原生 RDP 后端不接受命令行连接参数。',
   'native-ui-failure': 'Windows RDP 控件界面发生错误。'
 }
-function info() { return { platform: process.platform, backend: process.platform === 'win32' ? 'Microsoft RDP' : 'FreeRDP', rendering: process.platform === 'win32' ? 'native' : 'frames', available: supported && existsSync(helperFile), reason: supported && existsSync(helperFile) ? undefined : messages['backend-unavailable'], versions: { electron: process.versions.electron } } }
+function info() { return { platform: process.platform, floatingControls: Boolean(controls), backend: process.platform === 'win32' ? 'Microsoft RDP' : 'FreeRDP', rendering: process.platform === 'win32' ? 'native' : 'frames', available: supported && existsSync(helperFile), reason: supported && existsSync(helperFile) ? undefined : messages['backend-unavailable'], versions: { electron: process.versions.electron } } }
 function emit(event) { if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) notify(event) }
 function find(id) { if (typeof id !== 'string' || !sessions.has(id)) throw new Error('unknown-session'); return sessions.get(id) }
-function active(session) { return selectedSessionId === session.id && !suspended && !obstructed && session.visible && window && !window.isDestroyed() && !window.isMinimized() }
+function displayed(session) { return selectedSessionId === session.id && !suspended && !ownerHidden && (!obstructed || (controls && session.state === 'connected')) && session.visible && window && !window.isDestroyed() && !window.isMinimized() }
+function active(session) { return !obstructed && displayed(session) }
+function workspaceFocused(session) {
+  return window.isFocused() || Boolean(controls && session.desktopFocused && active(session))
+}
+// The selected Windows desktop can still be in view while another application
+// has focus. Only undo a throttling change made by this runtime.
+let drawingSession = null
+function keepDrawing(session, visible) {
+  if (!controls || window.isDestroyed() || window.webContents.isDestroyed()) return
+  const contents = window.webContents
+  if (visible && session.state === 'connected') {
+    if (drawingSession === null && contents.getBackgroundThrottling()) {
+      contents.setBackgroundThrottling(false)
+      drawingSession = session.id
+    }
+  } else if (drawingSession === session.id) {
+    drawingSession = null
+    contents.setBackgroundThrottling(true)
+  }
+}
 function nativeRect(session) {
   if (window.isDestroyed()) return session.rect
   const factor = screen.getDisplayMatching(window.getBounds()).scaleFactor
   if (process.platform === 'darwin') return { ...session.rect, scaleFactor: factor }
   return Object.fromEntries(Object.entries(session.rect).map(([key, value]) => [key, ['width', 'height'].includes(key) ? Math.max(1, Math.round(value * factor)) : Math.round(value * factor)]))
 }
-function nativeOverlays(session) {
-  if (process.platform !== 'win32' || !session.overlays?.length || window.isDestroyed()) return {}
-  const scale = screen.getDisplayMatching(window.getBounds()).scaleFactor
-  const originX = Math.round(session.rect.x * scale), originY = Math.round(session.rect.y * scale)
-  return { overlays: session.overlays.map(box => {
-    // Match nativeRect's rounded size exactly. Rounding the far edge relative
-    // to the origin can leave a white one-pixel strip at fractional DPI.
-    if (box.x === 0 && box.y === 0 && box.width === session.rect.width && box.height === session.rect.height) {
-      return { x: 0, y: 0, width: Math.round(box.width * scale), height: Math.round(box.height * scale) }
+// Focus and popup layout are independent of the native desktop. Only send
+// a Windows surface update when the effective host geometry/visibility changes.
+function sendBounds(session, visible, focused) {
+  // Hidden renderer views use a 1x1 placeholder. Freeze the last physical
+  // rectangle until a selected tab has a real viewport again, even across DPI changes.
+  const rect = controls && !visible && session.nativeRect ? session.nativeRect : nativeRect(session)
+  const packet = { type: 'bounds', rect, visible, focused }
+  if (controls) {
+    if (visible) {
+      // Local fitting (DPI or title bar changes) is independent of the server.
+      // Only the parent window's content size authorizes a new display request.
+      const { width, height } = session.surface
+      if (!session.viewport || session.viewport.width !== width || session.viewport.height !== height || session.state !== 'connected') {
+        session.viewport = { width, height, pixels: { width: rect.width, height: rect.height } }
+      }
+      packet.displayWidth = session.viewport.pixels.width
+      packet.displayHeight = session.viewport.pixels.height
+      if (session.state === 'connecting' && session.startupCovered) packet.startupCovered = true
     }
-    const left = session.rect.x + box.x, top = session.rect.y + box.y
-    const x = Math.max(0, Math.floor(left * scale) - originX), y = Math.max(0, Math.floor(top * scale) - originY)
-    const right = Math.min(Math.round(session.rect.width * scale), Math.ceil((left + box.width) * scale) - originX)
-    const bottom = Math.min(Math.round(session.rect.height * scale), Math.ceil((top + box.height) * scale) - originY)
-    return { x, y, width: right - x, height: bottom - y }
-  }) }
+    const layout = JSON.stringify(packet)
+    if (session.nativeLayout === layout) return
+    if (send(session, packet)) {
+      session.nativeLayout = layout
+      session.nativeRect = rect
+    }
+  } else send(session, packet)
 }
 function send(session, message) {
   if (session.closing) return false
@@ -128,6 +162,8 @@ function send(session, message) {
 }
 function abort(session, code) {
   if (session.closing) return
+  keepDrawing(session, false)
+  controls?.hide(session.id)
   state(session, 'error', code)
   session.visible = false; session.focused = false; session.inputCaptured = false; session.dropAuthorized = false
   refreshInputRouting()
@@ -156,9 +192,12 @@ function ack(session, seq) {
   send(session, { type: 'frame-ack', seq })
 }
 function hide(session) {
+  keepDrawing(session, false)
+  session.desktopFocused = false
+  controls?.hide(session.id)
   session.focused = false; session.inputCaptured = false
   send(session, { type: 'release-input' })
-  send(session, { type: 'bounds', rect: nativeRect(session), visible: false, focused: false })
+  sendBounds(session, false, false)
   if (session.pendingFrame) ack(session, session.pendingFrame)
   refreshInputRouting()
 }
@@ -181,15 +220,29 @@ function stop(session, announce = true) {
   if (announce) emit({ id: session.id, type: 'state', state: 'closed' })
 }
 function fail(session, code) { state(session, 'error', code); stop(session, false) }
-function applyBounds(session, repaint = false) {
+function syncInputBlock(session) {
+  if (!controls) return
+  const blocked = obstructed || Boolean(session.modal)
+  if (Boolean(session.inputBlocked) === blocked) return
+  if (blocked) session.inputCaptured = false
+  if (send(session, { type: 'input-blocked', blocked })) session.inputBlocked = blocked
+}
+function applyBounds(session) {
+  syncInputBlock(session)
   publishFullscreen(session)
-  // Windows child-HWND focus does not pass through Chromium's document.hasFocus().
+  // The Windows desktop has its own native focus, independent of Chromium.
   // The host separately checks the actual foreground root; this grants input
   // permission without programmatically stealing focus from local toolbar buttons.
-  const visible = active(session)
-  const focused = visible && (process.platform === 'win32' || session.focused && window.isFocused())
-  const refresh = repaint && visible && process.platform === 'win32' ? { repaint: true } : {}
-  send(session, { type: 'bounds', rect: nativeRect(session), ...nativeOverlays(session), visible, focused, ...refresh })
+  const visible = displayed(session)
+  keepDrawing(session, visible)
+  const focused = visible && (process.platform === 'win32' || !obstructed && session.focused && window.isFocused())
+  sendBounds(session, visible, focused)
+  syncControls(session)
+}
+function syncControls(session) {
+  if (!controls) return
+  if (active(session) && session.state === 'connected') controls.update(session, screen.getDisplayMatching(window.getBounds()).scaleFactor)
+  else controls.hide(session.id)
 }
 async function certificate(session, event) {
   const original = typeof event.fingerprint === 'string' ? event.fingerprint : ''
@@ -236,9 +289,15 @@ async function confirmPendingCertificate() {
 }
 function nativeEvent(session, event) {
   if (!event || typeof event !== 'object' || session.closing) return
+  if (controls && event.type === 'desktop-focus') {
+    session.desktopFocused = event.focused === true && active(session) && !session.inputBlocked
+    if (!session.desktopFocused) session.inputCaptured = false
+    refreshInputRouting()
+    return
+  }
   if (event.type === 'file-channel') { session.files?.observe(event.packet); return }
   if (event.type === 'input-released' || event.type === 'input-captured' || event.type === 'input-capture-lost') {
-    session.inputCaptured = event.type === 'input-captured' && active(session)
+    session.inputCaptured = event.type === 'input-captured' && !session.inputBlocked && active(session)
     if (!session.inputCaptured) session.focused = false
     if (event.type === 'input-released') emit({ id: session.id, type: event.type })
     refreshInputRouting()
@@ -260,6 +319,9 @@ function nativeEvent(session, event) {
     const mapped = { disconnected: 'closed', failed: 'error' }[event.state] ?? event.state
     if (['connecting', 'connected', 'closed', 'error', 'certificate-required'].includes(mapped)) {
       state(session, mapped, mapped === 'certificate-required' ? 'certificate-required' : event.code)
+      // Reveal the native desktop on login, without waiting for the first
+      // toolbar layout or the host's periodic visibility check.
+      if (controls && mapped === 'connected' && displayed(session)) applyBounds(session)
       if (['closed', 'error', 'certificate-required'].includes(mapped)) stop(session, false)
     }
   } else if (event.type === 'error') fail(session, event.code)
@@ -267,9 +329,10 @@ function nativeEvent(session, event) {
   else if (event.type === 'transport') emit({ id: session.id, type: 'metrics', metrics: cleanMetrics({ transport: event.actual ?? 'unknown', udpNegotiated: event.udpNegotiated ?? null }) })
   else if (event.type === 'ready') emit({ id: session.id, type: 'metrics', metrics: cleanMetrics({ backendVersion: event.version ?? 'unknown', rendererKind: event.rendererKind ?? event.rendering ?? 'unknown' }) })
   else if (event.type === 'certificate') void certificate(session, event).catch(() => {})
-  else if (event.type === 'activity' && active(session) && (session.focused || session.inputCaptured) && window.isFocused()) { activity(); emit({ id: session.id, type: 'activity' }) }
+  else if (event.type === 'activity' && active(session) && (session.focused || session.inputCaptured) && workspaceFocused(session)) { activity(); emit({ id: session.id, type: 'activity' }) }
 }
 function setSuspended(value) {
+  if (suspended === value) return
   if (value) restoreSessionWindow()
   suspended = value
   for (const session of sessions.values()) {
@@ -323,13 +386,22 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   fileDrags = createFileDragController({ bridge: dragBridge, handle: () => window.getNativeWindowHandle(), materialize: session => clipboardController.materialize(session), notify: clipboardNotice })
   listen(window.webContents, 'before-input-event', () => refreshInputRouting())
   
-  listen(window, 'blur', () => { for (const session of sessions.values()) { session.inputCaptured = false; send(session, { type: process.platform === 'win32' ? 'sync-focus' : 'release-input' }); applyBounds(session) }; refreshInputRouting() })
+  listen(window, 'blur', () => {
+    for (const session of sessions.values()) {
+      session.inputCaptured = false
+      if (controls) {
+        if (active(session)) send(session, { type: 'sync-focus' })
+      } else {
+        send(session, { type: 'release-input' })
+        applyBounds(session)
+      }
+    }
+    refreshInputRouting()
+  })
   listen(window, 'focus', () => {
     for (const session of sessions.values()) {
-      // Chromium also gets focus back when clicking the toolbar over ActiveX.
-      // Let the host distinguish that handoff from a foreground-window change.
-      applyBounds(session)
-      if (process.platform === 'win32' && active(session)) send(session, { type: 'sync-focus' })
+      if (!controls) applyBounds(session)
+      else if (active(session)) send(session, { type: 'sync-focus' })
     }
     refreshInputRouting()
     void confirmPendingCertificate().catch(() => {})
@@ -337,7 +409,28 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   listen(window, 'enter-full-screen', () => setWindowFullscreen(true))
   listen(window, 'leave-full-screen', () => setWindowFullscreen(false))
   listen(window, 'minimize', () => { for (const session of sessions.values()) hide(session) })
-  listen(window, 'restore', () => { for (const session of sessions.values()) applyBounds(session, true) })
+  listen(window, 'restore', () => {
+    if (controls && window.isVisible()) ownerHidden = false
+    for (const session of sessions.values()) applyBounds(session)
+  })
+  if (controls) {
+    let origin = window.getContentBounds()
+    const position = () => {
+      const current = window.getContentBounds()
+      const moved = current.x !== origin.x || current.y !== origin.y
+      origin = current
+      const session = sessions.get(selectedSessionId)
+      if (!session || !displayed(session)) return
+      // Only a signal crosses IPC. Win32 reads its owner's physical origin
+      // directly, so renderer coordinates cannot position a top-level window.
+      if (moved) send(session, { type: 'position' })
+      syncControls(session)
+    }
+    listen(window, 'move', position)
+    listen(window, 'moved', position)
+    listen(window, 'show', () => { ownerHidden = false; for (const session of sessions.values()) applyBounds(session) })
+    listen(window, 'hide', () => { ownerHidden = true; for (const session of sessions.values()) hide(session) })
+  }
   if (supported) {
     let previousScale = screen.getDisplayMatching(window.getBounds()).scaleFactor
     const updateNativeBounds = () => {
@@ -368,7 +461,16 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     const id = randomUUID(), rect = { x: 0, y: 48, width: 1, height: 1 }
     const session = { id, child, rect, host: request.host, port: request.port, endpoint: `${request.host}:${request.port}`, desktop: { width: request.width, height: request.height }, visible: false, focused: false, closing: false, pendingFrame: null, state: 'connecting', eventsThisSecond: 0, eventSecond: 0 }
     sessions.set(id, session)
-    if (selectOnConnect) selectedSessionId = id
+    if (selectOnConnect) {
+      const previous = sessions.get(selectedSessionId)
+      if (previous) {
+        previous.certAbort?.abort()
+        previous.visible = false
+        hide(previous)
+        publishFullscreen(previous)
+      }
+      selectedSessionId = id
+    }
     const decoder = process.platform === 'win32' ? new JsonLineDecoder(event => nativeEvent(session, event)) : new EnvelopeDecoder(event => nativeEvent(session, event))
     child.stdout.on('data', data => { try { decoder.write(data) } catch { fail(session, 'native-protocol-error') } })
     child.stderr.on('data', () => {}) // Native library diagnostics are never copied to UI/logs; may contain endpoint data.
@@ -379,6 +481,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     const parentHandle = (handle.length === 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0))).toString(16)
     const display = process.platform === 'darwin' ? { scaleFactor: screen.getDisplayMatching(window.getBounds()).scaleFactor } : {}
     send(session, { type: 'connect', ...request, ...display, parentHandle, rect, visible: false, focused: false })
+    syncInputBlock(session)
     request.password = ''; if (value && typeof value === 'object') value.password = ''
     session.connectTimer = setTimeout(() => fail(session, 'connect-timeout'), 45000)
     return { id }
@@ -397,18 +500,55 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     void confirmPendingCertificate().catch(() => {})
   }, true)
   register('bounds', value => {
+    // A native disconnect may finish before the renderer's last hide arrives.
+    if (value?.visible === false && typeof value.id === 'string' && !sessions.has(value.id)) return
     const session = find(value?.id), [width, height] = window.getContentSize()
     const bounds = boundsRequest(value, { width, height })
+    // Never let a background measurement replace the next tab's geometry,
+    // modal state or toolbar. Activation requests a fresh measurement.
+    if (controls && value.visible === true && (!bounds.visible || selectedSessionId !== session.id)) return
+    const floating = controls && value.floating === true ? bounds.overlays : undefined
+    const modal = Boolean(floating && value.modal === true)
+    if (controls && bounds.visible) {
+      const previous = session.surface
+      const fullscreen = session.state === 'connected' && windowFullscreen
+      const measured = value.windowFrame
+      // Electron rounds fractional DPI to DIPs. An older renderer measurement
+      // must not become the authoritative layout for a newly resized window.
+      const resized = measured && (Math.abs(measured.width - width) > 1 || Math.abs(measured.height - height) > 1)
+      // Keep a parked tab offscreen until the first current-size measurement.
+      if (resized && !session.visible && session.state === 'connected') return
+      const stale = measured && (measured.fullscreen !== fullscreen || resized)
+      const unchanged = previous && previous.width === width && previous.height === height && previous.fullscreen === fullscreen
+      // The Windows child owns actual keyboard capture. Only a change to
+      // modal state needs to revisit input routing for an unchanged desktop.
+      if (session.state === 'connected' && unchanged && !stale && active(session) &&
+          floating && session.controls && modal === session.modal) {
+        session.focused = bounds.focused
+        session.controls = floating
+        syncControls(session)
+        return
+      }
+      if (session.state === 'connected' && previous && (unchanged || stale)) {
+        bounds.rect = previous.rect
+      } else {
+        session.surface = { width, height, fullscreen, rect: bounds.rect }
+      }
+    }
+    const startupCovered = !floating && session.state === 'connecting' && bounds.overlays?.some(box =>
+      box.x === 0 && box.y === 0 && box.width === bounds.rect.width && box.height === bounds.rect.height)
     if (!bounds.visible && fullscreenSession === session.id && !window.isMinimized()) restoreSessionWindow()
     if (session.visible && !bounds.visible) hide(session)
-    Object.assign(session, bounds, { overlays: bounds.overlays }); applyBounds(session)
+    Object.assign(session, { rect: bounds.rect, visible: bounds.visible, focused: bounds.focused,
+      startupCovered, controls: floating, modal })
+    applyBounds(session)
     refreshInputRouting()
   }, true)
   register('close', id => { if (sessions.has(id)) stop(sessions.get(id)) }, true)
   register('suspend', value => { if (typeof value?.locked !== 'boolean') throw new Error('invalid-suspend'); setSuspended(value.locked) }, true)
   register('command', value => {
     const session = find(value?.id)
-    if (!active(session) || !window.isFocused()) return
+    if (session.inputBlocked || !active(session) || !workspaceFocused(session)) return
     if (value.action === 'fullscreen') {
       const enter = !window.isFullScreen()
       if (enter) fullscreenSession = session.id
@@ -416,15 +556,15 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     }
     else if (value.action === 'ctrl-alt-del') {
       // This explicit local action is allowed even while its toolbar owns focus.
-      send(session, { type: 'bounds', rect: nativeRect(session), ...nativeOverlays(session), visible: true, focused: true })
+      if (!controls) sendBounds(session, true, true)
       send(session, { type: 'key', action: 'ctrl-alt-del' })
-      applyBounds(session)
+      if (!controls) applyBounds(session)
     }
     else throw new Error('invalid-command')
   })
   register('input', value => {
     const session = find(value?.id)
-    if (!active(session) || !session.focused || !window.isFocused()) return
+    if (session.inputBlocked || !active(session) || !session.focused || !window.isFocused()) return
     const second = Math.floor(Date.now() / 1000)
     if (session.eventSecond !== second) { session.eventSecond = second; session.eventsThisSecond = 0 }
     if (++session.eventsThisSecond > 500) { send(session, { type: 'release-input' }); throw new Error('input-rate-limit') }
@@ -520,11 +660,25 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
 
   return {
     info, setSuspended,
-    setObstructed(value) { obstructed = value; for (const session of sessions.values()) { if (value) { session.certAbort?.abort(); hide(session) }; applyBounds(session) }; refreshInputRouting(); if (!value) void confirmPendingCertificate().catch(() => {}) },
+    setObstructed(value) {
+      if (obstructed === value) return
+      obstructed = value
+      for (const session of sessions.values()) {
+        if (value) {
+          session.certAbort?.abort()
+          session.inputCaptured = false
+          if (!controls || session.state !== 'connected') hide(session)
+        }
+        applyBounds(session)
+      }
+      refreshInputRouting()
+      if (!value) void confirmPendingCertificate().catch(() => {})
+    },
     invoke(method, value) { if(disposed) { if (['close','release-input','bounds','present','activate'].includes(method)) return; throw new Error('rdp-disposed') }; const entry = handlers.get(method); if (!entry) throw new Error('invalid-rdp-method'); if (suspended && !entry.allowSuspended) throw new Error('workspace-locked'); return entry.handler(value) },
     startFileDrag(id) { if (suspended || obstructed) return; startFileDrag(id) },
     async dispose() {
       if(disposed)return;disposed=true
+      controls?.dispose()
       for (const remove of listeners) remove()
       fileDrags?.dispose()
       if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.setIgnoreMenuShortcuts?.(false)

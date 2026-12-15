@@ -2,6 +2,7 @@
 import { computed, ref, useId, watch, type Component } from 'vue'
 import { Check, ChevronRight } from '@lucide/vue'
 import { securityState, securityPreview } from '../../security'
+import { rdpPortal } from '../../../../../prototypes/rdp/renderer/controlsWindow'
 import {
   DropdownMenuRoot, DropdownMenuTrigger, DropdownMenuPortal, DropdownMenuContent,
   DropdownMenuItem, DropdownMenuCheckboxItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubTrigger, DropdownMenuSubContent,
@@ -17,6 +18,15 @@ const locked=computed(()=>!securityPreview&&securityState.locked)
 const menuOwner=useId()
 const menuClasses=computed(()=>({'termdesk-tab-menu':props.appearance==='tabs','termdesk-host-menu':props.appearance==='hosts','termdesk-files-menu':props.appearance==='files','termdesk-dropdown-menu':!props.context}))
 watch(contextOpen,open=>emit('openChange',open),{flush:'sync'})
+// A click outside the shaped Windows menu may land in the native child
+// without a DOM pointer event. Close on focus leaving the owned window.
+watch(contextOpen,(open,_,cleanup)=>{
+  const popup=rdpPortal.value?.ownerDocument.defaultView
+  if(!open||!popup||props.appearance!=='tabs')return
+  const outside=(event:Event)=>{emit('interactOutside',event);contextOpen.value=false}
+  popup.addEventListener('blur',outside)
+  cleanup(()=>popup.removeEventListener('blur',outside))
+})
 watch(dropdownOpen,open=>emit('openChange',open),{flush:'sync'})
 watch(locked,value=>{if(value){contextOpen.value=false;dropdownOpen.value=false}},{flush:'sync'})
 function closeAutoFocus(event:Event){if(locked.value){event.preventDefault();return}emit('closeAutoFocus',event)}

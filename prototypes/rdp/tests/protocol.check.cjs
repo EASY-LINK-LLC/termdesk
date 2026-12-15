@@ -60,8 +60,23 @@ test('diagnostics whitelist excludes authentication objects, payloads and nonfin
   assert.deepEqual(cleanMetrics({ fps: 30, rttMs: null, transport: 'tcp+udp', username: 'secret-user', password: 'secret', data: Buffer.alloc(4), bandwidthKbps: Infinity }), { fps: 30, rttMs: null, transport: 'tcp+udp' })
   const windows = { engine: 'mstscax', udp: null, qualityLevel: 3, rttRaw: 250, bandwidthRaw: 5000000, urcpRequested: true, hardwareDecodeRequested: false }
   assert.deepEqual(cleanMetrics({ ...windows, password: 'secret', credential: { password: 'secret' } }), windows)
+  assert.deepEqual(cleanMetrics({textPasteStage:'keys-sent'}), {textPasteStage:'keys-sent'})
+  assert.deepEqual(cleanMetrics({textPasteStage:'arbitrary text'}), {})
+  assert.deepEqual(cleanMetrics({ownedDesktop:true}), {ownedDesktop:true})
+  assert.deepEqual(cleanMetrics({ownedDesktop:false}), {ownedDesktop:false})
+  assert.deepEqual(cleanMetrics({ownedDesktop:'untrusted'}), {})
 })
 test('numeric Windows error codes accept only bounded native reason families', () => {
   for (const code of ['rdp-disconnected-2825', 'rdp-disconnected-0', 'activex-fatal-2147483647']) assert.equal(nativeReasonCode(code), code)
   for (const code of ['rdp-disconnected-2147483648', 'rdp-disconnected--1', 'rdp-disconnected-01', 'rdp-disconnected-1\n', 'activex-fatal-1 password=secret', 'password-secret', null, {}, 2825]) assert.equal(nativeReasonCode(code), undefined)
+})
+
+test('desktop pointer diagnostic exposes only a boolean and floating panels stay bounded', () => {
+  assert.deepEqual(cleanMetrics({desktopCursorChanged:true,cursorHandle:123,x:12,y:23}),{desktopCursorChanged:true})
+  assert.deepEqual(cleanMetrics({desktopCursorChanged:false}),{desktopCursorChanged:false})
+  assert.deepEqual(cleanMetrics({desktopCursorChanged:'invalid'}),{})
+  const rect={x:0,y:0,width:800,height:600}
+  const view={rect,visible:true,floating:true,modal:true,overlays:Array(5).fill({x:400,y:300,width:300,height:200})}
+  assert.equal(boundsRequest(view,rect).overlays.length,5)
+  assert.throws(()=>boundsRequest({...view,overlays:Array(9).fill(rect)},rect),/invalid-overlays/)
 })
