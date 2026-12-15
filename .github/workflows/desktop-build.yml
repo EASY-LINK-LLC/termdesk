@@ -64,12 +64,20 @@ jobs:
           node prototypes/rdp/native/macos/build-pasteboard.mjs --arch arm64
           npm run package:mac -- --arm64
 
+      - name: Compile Windows RDP components
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./prototypes/rdp/native/windows/build.ps1
+
+      - name: Check Windows RDP display and clipboard
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./prototypes/rdp/native/windows/tests/run-display-size.ps1
+
       - name: Build Windows x64 installer ZIP
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          ./prototypes/rdp/native/windows/build.ps1
-          ./prototypes/rdp/native/windows/tests/run-display-size.ps1
           npm run package:win
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version

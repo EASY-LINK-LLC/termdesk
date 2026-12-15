@@ -20,7 +20,7 @@ $arguments = @(
     (Join-Path $PSScriptRoot 'RdpHost.cs'),
     (Join-Path $PSScriptRoot 'DisplaySize.cs'),
     (Join-Path $PSScriptRoot 'ClipboardSync.cs'),
-    (Join-Path $PSScriptRoot 'ClipboardFiles.cs'),
+    (Join-Path $PSScriptRoot 'ClipboardFiles.cs')
 )
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw ('Windows helper compilation failed with exit code ' + $LASTEXITCODE) }

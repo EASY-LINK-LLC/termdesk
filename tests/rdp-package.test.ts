@@ -1,10 +1,23 @@
 import {it,expect,afterEach} from 'vitest'
 import {createRequire} from 'node:module'
-import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises'
+import {mkdtemp,mkdir,readFile,readdir,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 const check=createRequire(import.meta.url)('../scripts/check-rdp-package.cjs')
 const roots:string[]=[]
+it('keeps Windows and cross-build helper sources in sync without a dangling PowerShell comma',async()=>{
+ const root=join(process.cwd(),'prototypes/rdp/native/windows')
+ const [names,ps,js]=await Promise.all([
+  readdir(root),readFile(join(root,'build.ps1'),'utf8'),readFile('scripts/build-rdp-windows.mjs','utf8')
+ ])
+ const expected=names.filter(name=>name.endsWith('.cs')).sort()
+ const args=ps.match(/\$arguments\s*=\s*@\(([\s\S]*?)\r?\n\)/)?.[1]
+ expect(args).toBeDefined()
+ expect(args).not.toMatch(/,\s*$/)
+ const sources=(value:string)=>Array.from(value.matchAll(/'([\w.-]+\.cs)'/g),m=>m[1]).sort()
+ expect(sources(args!)).toEqual(expected)
+ expect(sources(js.split('const pluginDir')[0]!)).toEqual(expected)
+})
 async function root(){const path=await mkdtemp(join(tmpdir(),'termdesk-rdp-package-'));roots.push(path);return path}
 afterEach(async()=>{await Promise.all(roots.splice(0).map(path=>rm(path,{recursive:true,force:true})))})
 async function mac(version:number,cpu=0x0100000c){
