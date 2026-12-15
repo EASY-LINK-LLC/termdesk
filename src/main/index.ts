@@ -291,9 +291,20 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
   const context=owner(),access=securityRevision
   const key=await vault.resolveCredential(host,id)
   requireCurrent(context,revision,access)
+  if(host.auth==='password' && key.password)return {password:key.password}
   if(!key.privateKey)throw new Error('登录私钥不可用')
   return {privateKey:key.privateKey,passphrase:key.passphrase}
- },security)
+ },security,async(host,port)=>{
+  requireCurrent(owner(),revision)
+  const updated=await vault.saveSshPort(host,port)
+  if (updated) {
+   const snapshot={data:updated,revision:++workspaceRevision}
+   for (const target of contexts.values()) if (alive(target)) {
+    target.window.webContents.send('workspace:changed',snapshot)
+    target.window.webContents.send('vault:changed')
+   }
+  }
+ })
  const files=new FileService(id=>sessions.getSftp(id),transfer=>{const context=owner();if(current(context,revision))window.webContents.send('files:event',transfer)},async(message,detail)=>{
   const context=owner();if(!await waitForUnlock(context,revision))return false
   const result=await confirmUnlocked(context,revision,{type:'warning',message,detail,buttons:['取消','确认'],defaultId:0,cancelId:0,noLink:true})
@@ -985,16 +996,21 @@ app.whenReady().then(async () => {
     try {
       const ids=validateAccountInput(input,context.sessions.host(sid).port)
       const revision=context.revision, access=securityRevision
-      const keys=await vault.accountPublicKeys(input.username,ids)
+      const keys=input.mode==='port' ? [] : await vault.accountPublicKeys(input.username,ids)
+      if (input.mode==='port') {
+        const host=context.sessions.host(sid)
+        if (input.username!==host.username) throw new Error('请使用当前登录账户验证新端口')
+        await vault.resolveCredential(host,input.credentialId)
+      }
       requireCurrent(context,revision,access)
       // The SSH session reads the password after its asynchronous target check.
       return await runAccountOperation(context,sid,()=>context.sessions.createAccount(sid,input,keys))
     } finally {
-      if (input && typeof input === 'object') input.rootPassword=''
+      if (input && typeof input === 'object' && input.mode!=='terminal' && input.mode!=='port') input.rootPassword=''
     }
   })
   guardedHandle('ssh:enable-account-su',(event,id,username)=>check(event).sessions.enableAccountSu(idOf(id),username))
-  guardedHandle('ssh:retry-account-key',(event,id,username,rootPassword)=>{const context=check(event),sid=idOf(id);return runAccountOperation(context,sid,()=>context.sessions.retryAccountKey(sid,username,rootPassword))})
+  guardedHandle('ssh:retry-account-key',(event,id,username,rootPassword,port)=>{const context=check(event),sid=idOf(id);return runAccountOperation(context,sid,()=>context.sessions.retryAccountKey(sid,username,rootPassword,port))})
   guardedHandle('ssh:operation',(event,id,kind,input)=>check(event).sessions.operation(idOf(id),kind,input))
   guardedHandle('ssh:cancel-scan',(event,id)=>check(event,true).sessions.cancelScan(idOf(id)))
   guardedHandle('ssh:history',async(event,id)=>{const {sessions}=check(event);try{return await readHistory(await sessions.getSftp(idOf(id)))}catch{throw new Error('无法读取命令历史，请检查连接与权限')}})

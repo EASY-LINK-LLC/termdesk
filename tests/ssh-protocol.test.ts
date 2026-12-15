@@ -158,7 +158,7 @@ it.each([['terminal',false],['sftp',false],['terminal',true],['sftp',true]] as c
  }finally{sessions.closeAll();spy.mockRestore();local.destroy();remote.destroy();server.close()}
 })
 
-it.each(['accepted','wrong-host','wrong-account','signed-login','software-login','signature-denied'])('checks the new SSH port before cutover: %s',async(mode)=>{
+it.each(['accepted','wrong-host','wrong-account','signed-login','software-login','password-login','signature-denied'])('checks the new SSH port before cutover: %s',async(mode)=>{
  const [local,remote]=pair()
  const hostKey=utils.generateKeyPairSync('ed25519')
  const parsed=utils.parseKey(hostKey.public)
@@ -168,6 +168,7 @@ it.each(['accepted','wrong-host','wrong-account','signed-login','software-login'
  const server=new Server({hostKeys:[hostKey.private]},connection=>{
   connection.on('error',()=>{})
   connection.on('authentication',ctx=>{
+   if (mode==='password-login' && ctx.method==='password' && ctx.username==='devops' && ctx.password==='test-only') return ctx.accept()
    if (ctx.method==='publickey' && ctx.username==='devops') {
     signed=Boolean(ctx.signature)
     if (signed && mode==='signature-denied') ctx.reject(['publickey'])
@@ -183,6 +184,10 @@ it.each(['accepted','wrong-host','wrong-account','signed-login','software-login'
  })
  try {
   const host={id:'lab',name:'lab',address:'localhost',port:22,username:'root',auth:'password' as const,group:'',tags:[],favorite:false,note:''}
+  if(mode==='password-login'){
+    await authenticateSshPort(host,32222,'devops',parsed.getPublicSSH(),{password:'test-only'},new AbortController().signal)
+    return
+  }
   if(mode==='software-login'){
     await authenticateSshPort(host,32222,'devops',parsed.getPublicSSH(),{privateKey:userKey.private},new AbortController().signal)
     expect(signed).toBe(true)

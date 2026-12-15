@@ -314,6 +314,31 @@ test('minimize and window blur release routing; Windows verifies native child fo
  await mock.call('close',id)
 })
 
+test('toolbar focus leaves repaint to the Windows host and restore refreshes only the selected desktop', async () => {
+  const mock = await bridge(), a = await mock.connect(), b = await mock.connect()
+  const view = { id: b.id, rect: { x: 10, y: 48, width: 800, height: 600 }, visible: true, focused: false,
+    overlays: [{ x: 8, y: 8, width: 550, height: 44 }] }
+  await mock.call('bounds', view)
+  const latest = child => child.writes.filter(packet => packet.type === 'bounds').at(-1)
+  mock.setFocused(false); mock.window.emit('blur')
+  assert.equal(latest(b.child).visible, true)
+  assert.equal(latest(b.child).repaint, undefined)
+  mock.setFocused(true); mock.window.emit('focus')
+  for (const event of ['focus', 'restore']) {
+    if (event === 'restore') {
+      mock.setMinimized(true); mock.window.emit('minimize')
+      assert.equal(latest(b.child).visible, false)
+      mock.setMinimized(false); mock.window.emit('restore')
+    }
+    assert.equal(latest(a.child).visible, false)
+    assert.equal(latest(a.child).repaint, undefined)
+    assert.equal(latest(b.child).repaint, event === 'restore' ? true : undefined)
+    assert.deepEqual(latest(b.child).rect, view.rect)
+    assert.deepEqual(latest(b.child).overlays, view.overlays)
+  }
+  await mock.call('close', a.id); await mock.call('close', b.id)
+})
+
 test('the connecting overlay covers the full physical viewport without blocking ActiveX startup', async () => {
   const mock = await bridge(), { id, child } = await mock.connect()
   const rect = { x: 11, y: 49, width: 801, height: 603 }
@@ -339,9 +364,11 @@ test('floating controls clip local input regions at display DPI without changing
   const layout = () => child.writes.filter(packet => packet.type === 'bounds').at(-1)
   await mock.call('bounds', { ...view, overlays: [{ x: 7, y: 7, width: 550, height: 44 }, { x: 510, y: 60, width: 310, height: 700 }] })
   assert.deepEqual(layout().overlays, [{ x: 8, y: 8, width: 688, height: 56 }, { x: 637, y: 75, width: 363, height: 675 }])
+  assert.equal(layout().repaint, undefined)
   assert.deepEqual(layout().rect, { x: 13, y: 60, width: 1000, height: 750 })
   await mock.call('bounds', { ...view, overlays: [] })
   assert.equal(layout().overlays, undefined)
+  assert.equal(layout().repaint, undefined)
   assert.equal(layout().visible, true)
   assert.equal(layout().rect.width, 1000)
 })
@@ -381,5 +408,28 @@ test('RDP port settings use the live native endpoint and cannot target a hidden 
   assert.ok(child.writes.some(packet=>packet.type==='key'&&packet.action==='ctrl-alt-del'))
   await mock.call('bounds',{id,visible:false,focused:false,rect:{x:0,y:0,width:1,height:1}})
   assert.throws(()=>mock.runtime.invoke('connected-port',id))
+  await mock.call('close',id)
+})
+
+test('returning from another Windows app rechecks native focus and delivers one paste after sync',async()=>{
+  const mock=await bridge(),{id,child}=await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  mock.native(child,{type:'input-captured'})
+  mock.setFocused(false);mock.window.emit('blur')
+  mock.native(child,{type:'input-capture-lost'})
+  const start=child.writes.length
+  mock.setFocused(true);mock.window.emit('focus')
+  assert(child.writes.slice(start).some(packet=>packet.type==='sync-focus'))
+  assert.equal(mock.menuRouting.at(-1),false)
+  mock.native(child,{type:'input-captured'})
+  mock.native(child,{type:'clipboard-intent',direction:'to-remote'})
+  await new Promise(resolve=>setTimeout(resolve,10))
+  const sync=child.writes.slice(start).find(packet=>packet.type==='clipboard-sync')
+  assert.equal(sync?.direction,'to-remote')
+  const pastes=()=>child.writes.filter(packet=>packet.type==='key'&&packet.action==='paste')
+  assert.equal(pastes().length,0)
+  mock.native(child,{...sync,success:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(pastes().length,1)
   await mock.call('close',id)
 })

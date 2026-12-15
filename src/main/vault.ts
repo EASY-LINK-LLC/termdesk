@@ -145,6 +145,33 @@ export class Vault {
   if(existing&&data.bindings.filter(b=>b.credential===existing.id).length===1){fresh.revision=(existing.revision??0)+1;fresh.id=existing.id;fresh.created=existing.created;fresh.name=existing.name;data.entries[data.entries.indexOf(existing)]=fresh}else data.entries.push(fresh)
   data.bindings=data.bindings.filter(b=>b.hostId!==host.id);data.bindings.push({hostId:host.id,endpoint:endpoint(host),credential:fresh.id,name:host.name,address:host.address});await this.write(data);return this.meta(fresh,data)
  })}
+ // A verified SSH listener move retains the original login and its recovery record.
+ saveSshPort(sessionHost:Host, port:number) {
+  return this.serial(async()=>{
+   if (sessionHost.id.startsWith('quick-')) return
+   const db=this.database
+   if (!db || !isSshHost(sessionHost) || !Number.isInteger(port) || port<20000 || port>59999) throw new Error('无法保存 SSH 端口')
+   const data=await this.read()
+   const workspace=parseWorkspace(JSON.parse(db.read('workspace-v1.json') ?? JSON.stringify(createEmptyWorkspace())))
+   const host=workspace.hosts.find(item=>item.id===sessionHost.id)
+   if (!host || !sameServer(sessionHost,host)) throw new Error('主机已删除或连接地址已更改')
+   const binding=data.bindings.find(item=>item.hostId===host.id && item.endpoint===endpoint(host))
+   const records=parseRootPasswords(db.read(rootPasswordDocument))
+   const recovery=records.find(item=>item.hostId===host.id && sameServer(item,host))
+   host.port=port
+   const changes: Parameters<typeof db.writeDocuments>[0][number][]=[['workspace-v1.json',JSON.stringify(workspace)]]
+   if (binding) {
+    binding.endpoint=endpoint(host)
+    changes.push(['credentials-v1.json',JSON.stringify(data)])
+   }
+   if (recovery) {
+    recovery.port=port
+    changes.push([rootPasswordDocument,JSON.stringify(records)])
+   }
+   db.writeDocuments(changes)
+   return workspace
+  })
+ }
  // Commit the rotation record and the login binding in the same database write.
  saveRotatedRoot(sessionHost:Host, password:string, login?:InitializedLogin) {
   return this.serial(async () => {

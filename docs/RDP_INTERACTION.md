@@ -26,7 +26,7 @@ Windows 使用系统控件的 `KeyboardHookMode=1`、Windows 键和加速键转�
 
 Mac 远端复制文件时，先记录本次复制意图和本机剪贴板变化计数；收到对应的新文件清单才下载到该会话的临时目录并写入本机文件剪贴板。准备完成后可到 Finder 粘贴。下载期间如果本机又复制了其他内容，保留本机新内容，不用晚到结果覆盖。图片、HTML、富文本暂不在本轮互通范围。
 
-Windows 使用系统控件的手动剪贴板接口，按复制/粘贴动作同步，不启用后台无约束自动同步。它需要 Windows 10 1803+ 的接口；缺少能力时明确失败。服务器禁用剪贴板或文件重定向时遵守其策略，不通过共享整盘绕过。系统 CLIPRDR 对单文件超过 2GiB 可能存在限制，本地预算不能改变这一点，见[微软说明](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/copying-2-gb-file-by-clipboard-redirection-fails)。
+Windows 使用系统控件的手动剪贴板接口。切回窗口时重新核对远程桌面焦点，按 Ctrl+V 后先同步剪贴板，成功后再发送完整的 Ctrl+V。离开会话后丢弃迟到的粘贴确认。在远程画面中按下鼠标右键时，如果本机剪贴板有 Unicode 文本且不含文件列表，会先请求同步，方便使用远程应用的粘贴菜单。右键不会自动输入文字。它需要 Windows 10 1803+ 的接口；缺少能力时明确失败。服务器禁用剪贴板或文件重定向时遵守其策略，不通过共享整盘绕过。系统 CLIPRDR 对单文件超过 2GiB 可能存在限制，本地预算不能改变这一点，见[微软说明](https://learn.microsoft.com/en-us/troubleshoot/windows-server/remote/copying-2-gb-file-by-clipboard-redirection-fails)。
 
 ## 文件拖入与拖出
 

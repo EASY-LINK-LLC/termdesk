@@ -198,6 +198,48 @@ it('preserves a handshake across lock and clears login material when authenticat
  expect(clear).toHaveBeenCalledOnce()
 })
 
+it('creates only a new user in an idle, freshly verified su shell',async()=>{
+  vi.mocked(terminalAccount.foregroundShellUid).mockResolvedValue('0')
+  const probe=vi.spyOn(await import('../src/main/sshPortMigration'),'probeSshPort').mockResolvedValue(undefined)
+  const root=vi.spyOn(terminalAccount,'terminalIsRoot').mockResolvedValue(true)
+  const stage=vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,user,script,_signal,run)=>{
+    expect(user).toBe(host.username)
+    expect(script).toContain('user=operator')
+    return run('verified-create')
+  })
+  const sessions=new SshSessions(()=>{},async()=>true,vi.fn(),()=>({read:()=>'',save:vi.fn(),clear:vi.fn()}))
+  const id=sessions.create(host)
+  const account={mode:'terminal' as const,username:'operator',sudo:false,credentialId:'00000000-0000-4000-a000-000000000001'}
+  const create=()=>sessions.createAccount(id,account,['ssh-ed25519 AQID'])
+  try {
+    sessions.connect(id,{})
+    await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
+    const channel=mocks.clients[0].channel
+    channel.emit('data',Buffer.from('root@ubuntu:~# '))
+    await expect(create()).rejects.toThrow('刷新')
+    await sessions.terminalAccountRoot(id)
+    await expect(sessions.createAccount(id,{...account,username:host.username},['ssh-ed25519 AQID'])).rejects.toThrow('当前登录账户')
+    root.mockResolvedValueOnce(false)
+    await expect(create()).rejects.toThrow('root 提示符')
+    expect(channel.write).not.toHaveBeenCalled()
+    await sessions.terminalAccountRoot(id)
+    sessions.write(id,'unfinished')
+    await expect(create()).rejects.toThrow('当前终端输入')
+    sessions.write(id,'\x03')
+    channel.emit('data',Buffer.from('\r\nroot@ubuntu:~# '))
+    await sessions.terminalAccountRoot(id)
+    const request=create()
+    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledTimes(3))
+    const command:string=channel.write.mock.calls[2][0]
+    expect(command).toContain('verified-create')
+    const marker=command.match(/TD_[0-9a-f]+/)![0]
+    channel.emit('data',Buffer.from(['',marker,marker+'|TD_UID=1002',marker+'|'+marker+':0','root# '].join('\r\n')))
+    await expect(request).resolves.toMatchObject({username:'operator',port:22,keyStatus:'installed'})
+    expect(sessions.host(id).username).toBe(host.username)
+    expect(probe).toHaveBeenCalledOnce()
+  } finally { sessions.closeAll();probe.mockRestore();stage.mockRestore();root.mockRestore() }
+})
+
 it.each(['success','failure','pending input'] as const)('automatically applies the existing account configuration after su: %s',async scenario=>{
   const linux=await import('../src/main/linuxAccount')
   const users=vi.spyOn(linux,'listLinuxUsers').mockResolvedValue({isRoot:false,users:[

@@ -116,6 +116,30 @@ try {
     }
     const clipboardBase = await page.evaluate(() => window.__rdpCheck.clipboardCalls.length)
     assert.equal(await page.locator('#rdp-toolbar-toggle').getAttribute('aria-expanded'), 'true')
+    if (rendering === 'native') {
+      const start = await page.evaluate(() => window.__rdpCheck.bounds.length)
+      // Simulate a covered window while layout callbacks are still running.
+      for (const hidden of [true, false]) {
+        await page.evaluate(async hidden => {
+          if (hidden) Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+          else delete document.visibilityState
+          document.dispatchEvent(new Event('visibilitychange'))
+          window.dispatchEvent(new Event(hidden ? 'blur' : 'focus'))
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        }, hidden)
+      }
+      for (const count of [0, 1, 0, 1]) {
+        await page.locator('#rdp-toolbar-toggle').click()
+        await page.waitForFunction(n => window.__rdpCheck.bounds.at(-1)?.overlays?.length === n, count)
+      }
+      const layouts = await page.evaluate(start => window.__rdpCheck.bounds.slice(start), start)
+      assert.ok(layouts.length >= 4)
+      for (const layout of layouts) {
+        assert.equal(layout.visible, true, 'covering the Windows desktop must preserve its HWND')
+        assert.deepEqual(layout.rect, connectingBounds.rect)
+        assert.ok(layout.overlays.every(box => box.height < h))
+      }
+    }
     assert.equal(await page.getByRole('button', { name: '粘贴到远端', exact: true }).count(), 0)
     assert.equal(await page.getByRole('button', { name: '复制到本机', exact: true }).count(), 0)
     assert.equal(await page.locator('.rdp-file-dropzone').count(), 0)

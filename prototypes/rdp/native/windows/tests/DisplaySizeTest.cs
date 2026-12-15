@@ -9,6 +9,19 @@ internal static class DisplaySizeTest
     }
     private static int Main()
     {
+        DisplayRepaint paint = new DisplayRepaint();
+        if (paint.Observe(false, false, true, 0)) throw new Exception("Repainted a hidden desktop");
+        if (!paint.Observe(true, true, false, 10) || !paint.Observe(true, true, false, 260) ||
+            paint.Observe(true, true, false, 510)) throw new Exception("Expected one initial paint and one follow-up");
+        if (paint.Observe(true, false, false, 600) || !paint.Observe(true, true, false, 610))
+            throw new Exception("Switching back to the foreground did not repaint");
+        if (!paint.Observe(true, true, false, 860)) throw new Exception("Missing foreground follow-up");
+        for (int i = 0; i < 10; i++)
+            if (paint.Observe(true, true, false, 900 + 25 * i)) throw new Exception("Same-window focus scheduled a full repaint");
+        if (!paint.Observe(true, true, true, 1200) || paint.Observe(false, false, false, 1210) ||
+            paint.Observe(false, false, false, 1500) || !paint.Observe(true, false, false, 1510))
+            throw new Exception("Minimize/restore did not cancel and resume painting");
+        Console.WriteLine("PASS native repaint: foreground, toolbar changes, idle, minimize/restore");
         // Identical logical viewport at 100%, 125%, 150% and 200% Windows DPI.
         Equal(1440, 864); Equal(1800, 1080); Equal(2160, 1296); Equal(2880, 1728);
         Equal(3840, 2160);

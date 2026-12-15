@@ -197,7 +197,7 @@ export function probeSshPort(host:Host, port:number, username:string, publicKey:
 
 // A PK_OK probe verifies backup keys without requiring every physical device.
 // Retiring the old listener additionally requires USERAUTH_SUCCESS on a new connection.
-export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string},signal:AbortSignal) {
+export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string} | {password:string},signal:AbortSignal) {
   const client = new Client()
   const agent = 'nextAuthentication' in auth ? auth : undefined
   const cancel = () => client.destroy()
@@ -205,10 +205,11 @@ export async function authenticateSshPort(host:Host,port:number,username:string,
   signal.addEventListener('abort',cancel,{once:true})
   try {
     await new Promise<void>((resolve,reject)=>{
-      const fail = () => reject(new Error('新端口登录失败或已取消，请核对登录策略与所选 SSH 密钥 后重试'))
+      const fail = () => reject(new Error('新端口登录失败或已取消，请核对登录策略与所选凭据后重试'))
       client.once('ready',resolve).on('error',fail).once('close',fail)
       client.connect({host:host.address,port,username,
-        ...('privateKey' in auth ? {...auth,authHandler:['publickey' as const]} : {agent:auth,authHandler:auth.nextAuthentication.bind(auth)}),
+        ...('password' in auth ? {password:auth.password,authHandler:['password' as const]} :
+          'privateKey' in auth ? {...auth,authHandler:['publickey' as const]} : {agent:auth,authHandler:auth.nextAuthentication.bind(auth)}),
         hostVerifier:(key:Buffer)=>key.equals(hostKey),readyTimeout:120000})
     })
   } finally {

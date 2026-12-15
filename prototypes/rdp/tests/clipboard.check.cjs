@@ -236,6 +236,24 @@ test('Windows uses explicit manual sync and pastes only after the remote clipboa
   assert.equal(f.sent.length, before)
 })
 
+test('Windows drops a stale paste ACK even when focus returns to the same desktop', async t => {
+  const f = await fixture(t, 'win32')
+  await f.controller.observe(f.session, {type:'clipboard-intent',direction:'to-remote'})
+  const pending = await packet(f,'clipboard-sync')
+  f.controller.activate(null)
+  f.controller.activate(f.session)
+  await f.controller.observe(f.session,{...pending,success:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(f.sent.some(packet=>packet.type==='key'),false)
+  const since=f.sent.length
+  await f.controller.observe(f.session,{type:'clipboard-intent',direction:'to-remote'})
+  const retry=await packet(f,'clipboard-sync',since)
+  await f.controller.observe(f.session,{...retry,success:false,code:'clipboard-not-ready'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(f.sent.some(packet=>packet.type==='key'),false)
+  assert.equal(f.events.at(-1).code,'clipboard-not-ready')
+})
+
 test('Windows explicit file import and materialization use correlated, path-contained requests', async t => {
   const f = await fixture(t, 'win32'), source = path.join(f.root, 'source.txt')
   await fs.writeFile(source, 'source fixture')

@@ -7,17 +7,23 @@ import { operationCommand, requestBody } from './operations'
 import { withVerifiedTerminalScript } from './terminalAccount'
 import { runTerminalCommand, type FirewallTerminalCapture } from './terminalFirewall'
 
-export async function applyInRootTerminal(client:Client, channel:ClientChannel, username:string,
-  input:unknown, signal:AbortSignal, capture:(value:FirewallTerminalCapture)=>void, checkPrompt:()=>void):Promise<OpsResponse['apply']> {
-  const body = requestBody('apply', input)
+// su - may discard the original SSH environment. Read it on this connection's exec channel.
+export async function sshConnectionEnvironment(client:Client, migratedPort?:number) {
   const {code,output} = await execute(client,'printf "%s" "$SSH_CONNECTION"',Buffer.alloc(0))
   const [peer,srcPort,local,dstPort,...extra] = output.trim().split(/\s+/)
   const validIP = (s:string) => !!isIP(s) && /^[a-f\d:.]+$/i.test(s)
   const validPort = (s:string) => /^\d{1,5}$/.test(s) && +s > 0 && +s <= 65535
   if (code || extra.length || !validIP(peer) || !validIP(local) || !validPort(srcPort) || !validPort(dstPort))
     throw new Error('无法确认服务器看到的 SSH 来源和端口')
+  return `export SSH_CONNECTION='${peer} ${srcPort} ${local} ${migratedPort ?? dstPort}'`
+}
+
+export async function applyInRootTerminal(client:Client, channel:ClientChannel, username:string,
+  input:unknown, signal:AbortSignal, capture:(value:FirewallTerminalCapture)=>void, checkPrompt:()=>void, migratedPort?:number):Promise<OpsResponse['apply']> {
+  const body = requestBody('apply', input)
+  const connection = await sshConnectionEnvironment(client,migratedPort)
   const script = [
-    'set -eu', `export SSH_CONNECTION='${peer} ${srcPort} ${local} ${dstPort}'`,
+    'set -eu', connection,
     `${operationCommand} <<'TD_FW_INPUT'`, body, 'TD_FW_INPUT'
   ].join('\n') + '\n'
   const status = await withVerifiedTerminalScript(client,username,script,signal,command=>{

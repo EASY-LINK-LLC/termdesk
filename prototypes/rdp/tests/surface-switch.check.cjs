@@ -76,3 +76,17 @@ test('password change opens Windows security only for the original visible deskt
   await context.windowsSecurity('original')
   assert.deepEqual(calls,['layout','layout'])
 })
+
+test('Chromium losing focus to a Windows child does not forcibly release native input',()=>{
+  let releases=0
+  const context=handlers(['windowBlur'],{
+    renderingFrames:{value:false},releaseAll:()=>releases++,scheduleBounds:()=>{},
+    state:{value:{info:{rendering:'native'}}}
+  })
+  context.windowBlur()
+  assert.equal(releases,0)
+  context.renderingFrames.value=true
+  context.state.value.info.rendering='frames'
+  context.windowBlur()
+  assert.equal(releases,1)
+})

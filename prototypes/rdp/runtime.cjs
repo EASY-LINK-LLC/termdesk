@@ -52,6 +52,7 @@ function clipboardNotice(session, code) {
     'clipboard-local-changed': '本机剪贴板已变化，已保留新内容，请重新复制远端文件。',
     'clipboard-too-large': '文件清单或大小超过本次传输限制。',
     'clipboard-generation-changed': '远端复制内容已变化，请重新复制后重试。',
+    'clipboard-not-ready': 'Windows 剪贴板同步未就绪，请检查远程桌面是否允许剪贴板重定向后重试。',
     'clipboard-unsupported': '当前系统或远端策略不支持这项剪贴板操作。',
     'clipboard-timeout': '剪贴板或文件传输超时，请检查连接后重试。'
   }[code] || '剪贴板或文件传输未完成，请检查连接后重试。'
@@ -180,13 +181,15 @@ function stop(session, announce = true) {
   if (announce) emit({ id: session.id, type: 'state', state: 'closed' })
 }
 function fail(session, code) { state(session, 'error', code); stop(session, false) }
-function applyBounds(session) {
+function applyBounds(session, repaint = false) {
   publishFullscreen(session)
   // Windows child-HWND focus does not pass through Chromium's document.hasFocus().
   // The host separately checks the actual foreground root; this grants input
   // permission without programmatically stealing focus from local toolbar buttons.
-  const focused = process.platform === 'win32' ? active(session) : active(session) && session.focused && window.isFocused()
-  send(session, { type: 'bounds', rect: nativeRect(session), ...nativeOverlays(session), visible: active(session), focused })
+  const visible = active(session)
+  const focused = visible && (process.platform === 'win32' || session.focused && window.isFocused())
+  const refresh = repaint && visible && process.platform === 'win32' ? { repaint: true } : {}
+  send(session, { type: 'bounds', rect: nativeRect(session), ...nativeOverlays(session), visible, focused, ...refresh })
 }
 async function certificate(session, event) {
   const original = typeof event.fingerprint === 'string' ? event.fingerprint : ''
@@ -321,11 +324,20 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   listen(window.webContents, 'before-input-event', () => refreshInputRouting())
   
   listen(window, 'blur', () => { for (const session of sessions.values()) { session.inputCaptured = false; send(session, { type: process.platform === 'win32' ? 'sync-focus' : 'release-input' }); applyBounds(session) }; refreshInputRouting() })
-  listen(window, 'focus', () => { for (const session of sessions.values()) applyBounds(session); refreshInputRouting(); void confirmPendingCertificate().catch(() => {}) })
+  listen(window, 'focus', () => {
+    for (const session of sessions.values()) {
+      // Chromium also gets focus back when clicking the toolbar over ActiveX.
+      // Let the host distinguish that handoff from a foreground-window change.
+      applyBounds(session)
+      if (process.platform === 'win32' && active(session)) send(session, { type: 'sync-focus' })
+    }
+    refreshInputRouting()
+    void confirmPendingCertificate().catch(() => {})
+  })
   listen(window, 'enter-full-screen', () => setWindowFullscreen(true))
   listen(window, 'leave-full-screen', () => setWindowFullscreen(false))
   listen(window, 'minimize', () => { for (const session of sessions.values()) hide(session) })
-  listen(window, 'restore', () => { for (const session of sessions.values()) applyBounds(session) })
+  listen(window, 'restore', () => { for (const session of sessions.values()) applyBounds(session, true) })
   if (supported) {
     let previousScale = screen.getDisplayMatching(window.getBounds()).scaleFactor
     const updateNativeBounds = () => {

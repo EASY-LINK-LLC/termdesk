@@ -5,7 +5,7 @@ const { randomUUID, createHash } = require('node:crypto')
 
 const MAX_TEXT = 4096, MAX_ROOTS = 64, MAX_ENTRIES = 512, MAX_DEPTH = 16
 const MAX_BYTES = 8 * 1024 * 1024 * 1024
-const errorCodes = new Set(['clipboard-unsupported', 'clipboard-invalid-data', 'clipboard-read-failed', 'clipboard-write-failed', 'clipboard-transfer-failed', 'clipboard-too-large', 'clipboard-generation-changed', 'clipboard-timeout', 'clipboard-cancelled', 'clipboard-local-changed'])
+const errorCodes = new Set(['clipboard-not-ready', 'clipboard-unsupported', 'clipboard-invalid-data', 'clipboard-read-failed', 'clipboard-write-failed', 'clipboard-transfer-failed', 'clipboard-too-large', 'clipboard-generation-changed', 'clipboard-timeout', 'clipboard-cancelled', 'clipboard-local-changed'])
 const failure = code => Object.assign(new Error(code), { code })
 const validText = value => typeof value === 'string' && value.length <= MAX_TEXT && !value.includes('\0') && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u.test(value)
 const validGeneration = value => Number.isSafeInteger(value) && value > 0 && value <= 0xffffffff
@@ -414,15 +414,17 @@ function createClipboardController(options) {
         if (item?.type === 'publish') complete(entry, key, event.success === true ? null : failure('clipboard-transfer-failed'), { kind: item.kind, count: item.count, generation: item.generation })
       } else if (event.type === 'clipboard-sync' || event.type === 'clipboard-set-files') {
         const item = entry.pending.get(event.request)
-        if (item && (event.type === 'clipboard-sync' && item.type === 'sync' && item.direction === event.direction || event.type === 'clipboard-set-files' && item.type === 'set-files')) complete(entry, event.request, event.success === true ? null : failure('clipboard-transfer-failed'), { kind: event.type === 'clipboard-set-files' ? 'files' : 'clipboard' })
+        if (item && (event.type === 'clipboard-sync' && item.type === 'sync' && item.direction === event.direction || event.type === 'clipboard-set-files' && item.type === 'set-files')) complete(entry, event.request, event.success === true ? null : failure(event.code === 'clipboard-not-ready' ? event.code : 'clipboard-transfer-failed'), { kind: event.type === 'clipboard-set-files' ? 'files' : 'clipboard' })
       } else if (event.type === 'clipboard-intent' && platform === 'win32') {
         if (!['to-local', 'to-remote'].includes(event.direction) || !permitted(entry)) return true
         clearTimeout(entry.intentTimer)
+        const owner = activation
         entry.intentTimer = setTimeout(() => {
           entry.intentTimer = null
-          if (permitted(entry)) void windowsSync(entry, event.direction).then(() => {
-            if (event.direction === 'to-remote' && permitted(entry)) transmit(entry, { type: 'key', action: 'paste' })
-          }).catch(error => report(entry, error.code))
+          const active = () => owner === activation && permitted(entry)
+          if (active()) void windowsSync(entry, event.direction).then(() => {
+            if (event.direction === 'to-remote' && active()) transmit(entry, { type: 'key', action: 'paste' })
+          }).catch(error => { if (active()) report(entry, error.code) })
         }, event.direction === 'to-local' ? 100 : 0)
         entry.intentTimer.unref?.()
       } else if (event.type === 'clipboard-text') {

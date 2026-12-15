@@ -24,7 +24,7 @@ export interface SshApi {
   removeLinuxUser(id:string,user:LinuxUser):Promise<boolean>
   createAccount(id: string, input: LinuxAccountInput): Promise<LinuxAccountResult>
   enableAccountSu(id: string, username: string): Promise<void>
-  retryAccountKey(id: string, username: string, rootPassword: string): Promise<LinuxAccountResult>
+  retryAccountKey(id: string, username: string, rootPassword: string, port?:number): Promise<LinuxAccountResult>
   operation<K extends import('./operations').OpsKind>(id:string,kind:K,input?:import('./operations').OpsInput[K]):Promise<import('./operations').OpsResponse[K]>
   cancelScan(id:string):Promise<void>
   history(id: string): Promise<string[]>

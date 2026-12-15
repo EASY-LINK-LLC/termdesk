@@ -1,3 +1,4 @@
+import { constants, publicEncrypt } from 'node:crypto'
 import type { Client, ClientChannel } from 'ssh2'
 import cleanupScript from './linux-user-cleanup.sh?raw'
 import { ROOT_SESSION_REQUIRED, validAccountSshPort, type LinuxUserList, type LinuxUser, validLinuxUsername, type LinuxAccountInput, type LinuxAccountResult, type InitializedLogin } from '../shared/linuxAccount'
@@ -15,7 +16,12 @@ function validateRootPassword(password: string) {
 
 export function validateAccountInput(input: LinuxAccountInput, currentPort:number) {
   if (!input || !validLinuxUsername(input.username)) throw new Error('用户名须为 1–32 个小写字母、数字、下划线或短横线，首字符为字母或下划线')
-  validateRootPassword(input.rootPassword)
+  if (input.username==='root') throw new Error('请填写普通账户的用户名')
+  if (input.mode === 'terminal' || input.mode === 'port') {
+    if (input.rootPassword !== undefined) throw new Error('管理登录账户时不能修改 root 密码')
+    if (input.mode === 'port' && (!input.credentialId || input.sudo || input.port === undefined || input.port === currentPort))
+      throw new Error('请核对新 SSH 端口和验证凭据')
+  } else validateRootPassword(input.rootPassword)
   if (input.port !== undefined && !validAccountSshPort(input.port, currentPort)) throw new Error('新 SSH 端口须为 20000–59999 的整数')
   if (typeof input.sudo !== 'boolean' || input.credentialId !== undefined && input.credentialIds !== undefined) throw new Error('账户选项无效')
   const ids = input.credentialIds === undefined ? (input.credentialId === undefined ? [] : [input.credentialId]) : input.credentialIds
@@ -95,10 +101,73 @@ const failures: Record<number, string> = {
   25: '服务器未能创建账户，请检查账户和主目录状态',
   26: '无法检查服务器上的用户名，初始化已停止',
   27: '服务器缺少密钥提权 所需的 OpenSSH 工具或 PAM/sudo 配置',
-  28: '该用户名已有 sudo 初始化配置，请先核对已有配置或更换用户名'
+  28: '该用户名已有 sudo 初始化配置，请先核对已有配置或更换用户名',
+  29: '提权初始化需要服务器安装 openssl 和 chpasswd'
 }
 
-interface PendingKey { username: string; uid: string; namespace: string; step: NonNullable<LinuxAccountResult['pendingStep']>; publicKeys: string[]; result: LinuxAccountResult }
+export type TerminalRunner = (script:string, portChange?:boolean) => Promise<{code:number; output:string}>
+interface PendingKey { terminal?:boolean; initialize?:boolean; username: string; uid: string; namespace: string; step: NonNullable<LinuxAccountResult['pendingStep']>; publicKeys: string[]; result: LinuxAccountResult }
+
+// Keep creation and provisioning under the same lock. Only the new UID is
+// returned through the terminal. A retry must still refer to that local UID.
+function terminalCreationScript(pending:PendingKey) {
+  const {username,uid,namespace,publicKeys,result,step} = pending
+  const input = "<<'TERMDESK_KEYS'\n" + publicKeys.join('\n') + '\nTERMDESK_KEYS'
+  const create = uid ? 'uid='+uid : `create_user() {
+${CREATE}
+}
+uid=$(create_user) || exit $?`
+  return `export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+[ "$(id -u)" = 0 ] || exit 20
+exec 8>/run/termdesk-user-cleanup.lock
+flock -n 8 || exit 32
+user=${username}
+admin=${result.sudo ? 'yes' : 'no'}
+${pending.initialize ? 'command -v openssl >/dev/null && command -v chpasswd >/dev/null || exit 29' : ''}
+${create}
+case "$uid" in ''|0*|*[!0-9]*) exit 31 ;; esac
+[ "$(id -u "$user")" = "$uid" ] && [ "$(getent -s files passwd "$user")" = "$(getent passwd "$user")" ] || exit 31
+printf 'TD_UID=%s\\n' "$uid"
+exec >/dev/null 2>&1
+${step === 'keys' ? installKeyCommand(username,'$uid',publicKeys.length)+' '+input+'\n[ "$?" = 0 ] || exit 39' : ''}
+${result.sudo ? '(\n'+sudoSetup(username,'$uid',namespace)+'\n) '+input+'\n[ "$?" = 0 ] || exit 40' : ''}
+exit 0
+`
+}
+
+// The upload channel belongs to the ordinary SSH login. Stage only a sealed
+// payload there. The short-lived decryption key stays in a root-only directory.
+async function rotateInTerminal(run:TerminalRunner, pending:PendingKey, draft:RootDraft) {
+  const reply=await run(`set -eu
+umask 077
+dir=$(mktemp -d /run/termdesk-rotate.XXXXXXXXXXXX)
+trap 'rm -f "$dir/key"; rmdir "$dir"' EXIT
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$dir/key" 2>/dev/null
+printf '%s\\n' "$dir"
+openssl pkey -in "$dir/key" -pubout
+trap - EXIT`)
+  const match=/^(\/run\/termdesk-rotate\.[a-zA-Z0-9]{12})\n(-----BEGIN PUBLIC KEY-----[\s\S]+-----END PUBLIC KEY-----)$/.exec(reply.output.trim())
+  if (reply.code || !match) throw new Error('无法准备 root 密码更新')
+  const [,dir,publicKey]=match
+  const cleanup=`rm -f ${dir}/key; rmdir ${dir}`
+  try {
+    const password=Buffer.from(draft.read())
+    let sealed:string
+    try {
+      sealed=publicEncrypt({key:publicKey,padding:constants.RSA_PKCS1_OAEP_PADDING,oaepHash:'sha256'},password).toString('base64')
+    } finally { password.fill(0) }
+    const changed=await run(`set -eu
+trap '${cleanup}' EXIT
+[ "$(id -u ${pending.username})" = "${pending.uid}" ]
+password=$(printf '%s' '${sealed}' | openssl base64 -d -A | openssl pkeyutl -decrypt -inkey ${dir}/key -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256)
+[ "\${#password}" -ge 32 ]
+printf 'root:%s\\n' "$password" | chpasswd`)
+    if (changed.code) throw new Error('未确认 root 密码更新结果')
+  } catch (error) {
+    await run(`if [ -d ${dir} ]; then ${cleanup}; fi`).catch(()=>{})
+    throw error
+  }
+}
 
 // The home directory belongs to the new account. Drop privileges before touching
 // any path in it, including on retries after that account has already logged in.
@@ -182,22 +251,33 @@ export interface RootDraft { save(value:string):void; read():string; clear():voi
 export class LinuxAccountOperations {
   constructor(
     private readonly saveRoot: (password:string,login:InitializedLogin) => Promise<void>,
-    private readonly portAccess: {current:number; probe:(port:number,username:string,key:string)=>Promise<void>; login:(port:number,username:string,ids:string[])=>Promise<void>},
+    private readonly portAccess: {current:number; probe:(port:number,username:string,key:string)=>Promise<void>; login:(port:number,username:string,ids:string[],existing?:boolean)=>Promise<void>; savePort?:(port:number)=>Promise<void>},
     private readonly draft: RootDraft
   ) {}
   private pending?: PendingKey
   private busy = false
 
-  async create(client: Client, input: LinuxAccountInput, publicKeys: string[], namespace: string): Promise<LinuxAccountResult> {
+  async create(client: Client, input: LinuxAccountInput, publicKeys: string[], namespace: string, runTerminal?:TerminalRunner): Promise<LinuxAccountResult> {
     const credentialIds = validateAccountInput(input,this.portAccess.current)
     if (!/^termdesk-sudo-[a-f0-9]{64}$/.test(namespace)) throw new Error('服务器身份无效')
-    if (publicKeys.length !== credentialIds.length || publicKeys.some((key,i) => !validAccountPublicKey(key) || key.startsWith('sk-')!==isFidoReference(credentialIds[i])))
+    const expectedKeys = input.mode === 'port' ? 0 : credentialIds.length
+    if (publicKeys.length !== expectedKeys || publicKeys.some((key,i) => !validAccountPublicKey(key) || key.startsWith('sk-')!==isFidoReference(credentialIds[i])))
       throw new Error('请重新选择已登记的 SSH 密钥或 YubiKey')
     if(input.sudo && publicKeys.some(key=>key.startsWith('ssh-dss ')))throw new Error('DSA 密钥不支持提权，请选择 Ed25519、RSA 或 ECDSA 密钥')
     if (this.busy) throw new Error('当前会话正在处理账户')
     if (this.pending) throw new Error('请先重试未完成的初始化步骤')
-    this.draft.save(input.rootPassword)
     const {username,sudo,port}=input
+    if (runTerminal || input.mode === 'terminal' || input.mode === 'port') {
+      const portOnly=input.mode === 'port'
+      const initialize=input.mode!=='terminal' && input.mode!=='port'
+      if (initialize) this.draft.save(input.rootPassword)
+      const result:LinuxAccountResult = {username,sudo,port:port ?? this.portAccess.current,credentialIds,credentialId:credentialIds[0],keyStatus:'skipped',portOnly}
+      this.busy = true
+      try {
+        return await this.registerTerminal(client,{terminal:true,initialize,username,uid:'',namespace,step:portOnly?'port':'keys',publicKeys:[...new Set(publicKeys)],result},runTerminal)
+      } finally { this.busy = false; if (initialize && !this.pending) this.draft.clear() }
+    }
+    this.draft.save(input.rootPassword)
     return this.createValidated(client,username,sudo,port,credentialIds,publicKeys,namespace)
   }
 
@@ -221,11 +301,20 @@ export class LinuxAccountOperations {
     if (reply.code !== 0) throw new Error(reply.code === 20 ? '请使用 root SSH 会话启用 su' : reply.code === 29 ? '此账户尚未在这台服务器配置 TermDesk sudo' : '无法更新 su 的 PAM 配置，请检查服务器配置')
   }
 
-  async retry(client: Client, username: string, rootPassword: string) {
+  get terminalPending() { return this.pending?.terminal === true }
+
+  async retry(client: Client, username: string, rootPassword: string, runTerminal?:TerminalRunner, port?:number) {
     if (rootPassword && this.pending?.step !== 'finish') validateRootPassword(rootPassword)
     if (this.busy || !this.pending || username !== this.pending.username) throw new Error('当前会话没有可重试的初始化步骤')
     this.busy = true
     try {
+      if (this.pending.terminal) {
+        if (port !== undefined) {
+          if (this.pending.step !== 'port' || !validAccountSshPort(port,this.portAccess.current)) throw new Error('请核对新 SSH 端口')
+          this.pending.result.port=port
+        }
+        return await this.registerTerminal(client,this.pending,runTerminal)
+      }
       if (rootPassword && this.pending.step === 'save' && this.draft.read() !== rootPassword)
         return {...this.pending.result, pendingStep:this.pending.step}
       rootPassword=''
@@ -233,7 +322,29 @@ export class LinuxAccountOperations {
     } finally { this.busy = false }
   }
 
-  private async register(client: Client, pending: PendingKey): Promise<LinuxAccountResult> {
+  private async registerTerminal(client:Client, pending:PendingKey, run?:TerminalRunner):Promise<LinuxAccountResult> {
+    if (!run) throw new Error('请在当前终端提权后刷新')
+    if (pending.step === 'keys' || pending.step === 'sudo') {
+      const {code,output} = await run(terminalCreationScript(pending))
+      if (code === 20) throw new Error('当前终端已退出 root，请重新提权并刷新')
+      if (code === 32) throw new Error('服务器正在处理其他账户操作，请稍后重试')
+      if (code !== 0 && code !== 39 && code !== 40)
+        throw new Error(failures[code] ?? '未能核对新账户身份，请检查服务器上的账户状态')
+      const uid = /^TD_UID=([1-9]\d*)$/m.exec(output)?.[1]
+      if (!uid || (pending.uid && uid !== pending.uid)) throw new Error('无法确认新账户的 UID，请检查服务器上的账户状态')
+      pending.uid = uid
+      this.pending = pending
+      pending.step = code === 39 ? 'keys' : code === 40 ? 'sudo' : 'port'
+      if (code) return {...pending.result,keyStatus:code === 39 ? 'retry' : 'installed',pendingStep:pending.step}
+    }
+    return this.register(client,pending,run)
+  }
+
+  private async register(client: Client, pending: PendingKey, run?:TerminalRunner): Promise<LinuxAccountResult> {
+    const changePort = (port:number,final:boolean) => {
+      const script=portCommand(port,final)
+      return run ? run(script,true) : execute(client,script,Buffer.alloc(0),4096,120000)
+    }
     try {
       if (pending.step === 'keys') {
         if (!await installKey(client,pending)) throw Error()
@@ -248,31 +359,45 @@ export class LinuxAccountOperations {
       if (pending.step === 'port' && !migratePort) pending.step = 'verify'
       if (pending.step === 'port') {
         for (let attempt=0; attempt<10; attempt++) {
-          const reply = await execute(client,portCommand(pending.result.port!,false),Buffer.alloc(0),4096,120000)
+          const reply = await changePort(pending.result.port!,false)
           if (reply.code === 42) {
+            if (run) throw new Error('新 SSH 端口已占用，请更换端口')
             pending.result.port = randomSshPort(this.portAccess.current)
             continue
           }
           this.checkPortChange(reply)
+          this.pending = pending
           pending.step = 'verify'
           break
         }
         if (pending.step === 'port') throw new Error('未找到可用的新 SSH 端口，请重试')
       }
       const port = pending.result.port!
+      const verifyLogin = () => pending.result.portOnly
+        ? this.portAccess.login(port,pending.username,pending.result.credentialIds,true)
+        : this.portAccess.login(port,pending.username,pending.result.credentialIds)
       let loginVerified = false
       if (pending.step === 'verify') {
         for(const key of pending.publicKeys)await this.portAccess.probe(port,pending.username,key)
         if (migratePort) {
-          await this.portAccess.login(port,pending.username,pending.result.credentialIds)
+          await verifyLogin()
           loginVerified = true
         }
-        pending.step = 'root'
+        pending.step = !run || pending.initialize ? 'root' : migratePort ? 'savePort' : 'finish'
+      }
+      if (pending.step === 'savePort') {
+        if (!this.portAccess.savePort) throw new Error('主机凭据库不可用')
+        if (!loginVerified) { await verifyLogin(); loginVerified=true }
+        await this.portAccess.savePort(port)
+        pending.step = 'finish'
       }
       if (pending.step === 'root') {
-        const input = Buffer.from('root:'+this.draft.read()+'\n')
-        const rotation = await execute(client,`[ "$(id -u ${pending.username})" = "${pending.uid}" ] && chpasswd`,input)
-        if (rotation.code !== 0) throw Error()
+        if (run) await rotateInTerminal(run,pending,this.draft)
+        else {
+          const input = Buffer.from('root:'+this.draft.read()+'\n')
+          const rotation = await execute(client,`[ "$(id -u ${pending.username})" = "${pending.uid}" ] && chpasswd`,input)
+          if (rotation.code !== 0) throw Error()
+        }
         pending.step = 'save'
       }
       if (pending.step === 'save') {
@@ -281,18 +406,21 @@ export class LinuxAccountOperations {
         pending.step = 'finish'
       }
       if (migratePort) {
-        if (!loginVerified) await this.portAccess.login(port,pending.username,pending.result.credentialIds)
-        this.checkPortChange(await execute(client,portCommand(port,true),Buffer.alloc(0),4096,120000))
+        if (!loginVerified) await verifyLogin()
+        this.checkPortChange(await changePort(port,true))
+        if (run) this.portAccess.current=port
       }
       this.pending = undefined
-      return {...pending.result,keyStatus:'installed'}
+      return {...pending.result,keyStatus:pending.result.portOnly ? 'skipped' : 'installed'}
     } catch (error) {
-      const detail = ['port','verify','finish'].includes(pending.step) && error instanceof Error ? error.message : undefined
-      return {...pending.result,detail,keyStatus:pending.step === 'keys' ? 'retry' : 'installed',pendingStep:pending.step}
+      if (pending.result.portOnly && pending.step==='port') throw error
+      const detail = ['port','verify','savePort','finish'].includes(pending.step) && error instanceof Error ? error.message : undefined
+      return {...pending.result,detail,keyStatus:pending.result.portOnly ? 'skipped' : pending.step === 'keys' ? 'retry' : 'installed',pendingStep:pending.step}
     }
   }
   private checkPortChange({code,output}:{code:number;output:string}) {
     if (code === 0) return
+    if (code === 20) throw new Error('请在当前终端重新提权后刷新')
     if (code === 46) throw new Error(output || '无法确认防火墙状态，请检查 UFW 和 firewalld 后重试')
     if (code === 48) throw new Error('旧 SSH 监听已关闭，专用防火墙规则清理未完成，可在本会话重试。'+output)
     if (code === 47) throw new Error('防火墙回滚未完成，请在原会话核对新端口规则')

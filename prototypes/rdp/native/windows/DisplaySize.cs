@@ -22,6 +22,26 @@ namespace TermDesk.RdpPrototype
             return new DisplaySize(resultWidth, resultHeight);
         }
     }
+    // Only recover the whole desktop after a real exposure or window restore.
+    // Floating controls update their own rectangles outside this timer.
+    internal sealed class DisplayRepaint
+    {
+        private bool visible, foreground;
+        private long retryAt = -1;
+
+        internal bool Observe(bool show, bool inForeground, bool recover, long now)
+        {
+            bool exposed = show && (!visible || (inForeground && !foreground) || recover);
+            visible = show;
+            foreground = inForeground;
+            if (!show) { retryAt = -1; return false; }
+            if (exposed) { retryAt = now + 80; return true; }
+            if (retryAt < 0 || now < retryAt) return false;
+            retryAt = -1;
+            return true;
+        }
+    }
+
     internal sealed class DisplayResize
     {
         private DisplaySize attempted, desired;

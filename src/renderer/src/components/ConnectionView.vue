@@ -92,14 +92,25 @@ const toolTabs = [
 const toolsOpen=ref(true), tool=ref<(typeof toolTabs)[number]['id']>('ops'),query=ref(''),caseSensitive=ref(false),searchResult=ref({resultIndex:-1,resultCount:0})
 const accountTool=ref<'init'|'cleanup'|null>(null)
 const initializedHost = ref<Host>()
-function rememberInitializedLogin(username:string,port:number) {
+function rememberInitializedLogin(username:string,port:number,finished:boolean) {
  const previous=connectionHost.value
  initializedHost.value = {...previous,id:previous.id.replace(/^quick-/,''),username,port,auth:'key'}
+ if (finished && previous.port!==port) connectionHost.value={...previous,port}
  emit('initialized',initializedHost.value)
 }
-function openAccountSession(username:string,port:number) {
+function rememberSshPort(port:number,finished:boolean) {
+ const updated={...connectionHost.value,port}
+ if (finished) {
+  connectionHost.value=updated
+  initializedHost.value=undefined
+  emit('host',updated)
+ } else initializedHost.value=updated
+ emit('initialized',updated)
+}
+function openAccountSession(username:string,port:number,credentialId?:string) {
  const host = {...(initializedHost.value ?? connectionHost.value), username, port, auth:'key' as const}
- emit('openAccount',host)
+ if (credentialId) host.id='quick-'+crypto.randomUUID()
+ emit('openAccount',host,credentialId)
 }
 const history=ref<string[]>([]),expandedHistory=ref(''),historyFilter=ref(''),historyError=ref(''),historyLoading=ref(false),historyLoaded=ref(false),draft=ref('')
 const historySaveBusy=ref(false),historyActionError=ref(''),operationError=ref(''),selectedSnippetId=ref('')
@@ -342,7 +353,7 @@ defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
    <Transition name="terminal-drawer" @after-enter="focusSearch"><ResizableSidebar v-show="toolsOpen" side="right" aria-label="终端工具">
     <nav :style="{'--tool-index':toolTabs.findIndex(item=>item.id===tool)}" class="terminal-tool-tabs" aria-label="终端工具切换"><Button v-for="item in toolTabs" :key="item.id" variant="ghost" size="icon" :aria-label="item.name" :title="item.name" :aria-pressed="tool===item.id" :class="{selected:tool===item.id}" @click="accountTool=null;tool=item.id"><component :is="item.icon"/></Button></nav>
     <LinuxUserCleanup v-if="state==='connected' && accountTool==='cleanup'" :key="sessionId" :session-id="sessionId" :shell-revision="accountShellRevision" :address="connectionHost.address" :port="connectionHost.port" @back="accountTool=null"/>
-    <LinuxAccountPanel v-if="state==='connected'" v-show="accountTool==='init'" :key="sessionId" :shell-revision="accountShellRevision" :host="connectionHost" :session-id="sessionId" :visible="accountTool==='init' && toolsOpen && paneVisible" :vault-revision="vaultRevision" @back="accountTool=null" @login-saved="rememberInitializedLogin" @open-account="openAccountSession"/>
+    <LinuxAccountPanel v-if="state==='connected'" v-show="accountTool==='init'" :key="sessionId" :shell-revision="accountShellRevision" :host="connectionHost" :session-id="sessionId" :visible="accountTool==='init' && toolsOpen && paneVisible" :vault-revision="vaultRevision" @back="accountTool=null" @port-saved="rememberSshPort" @login-saved="rememberInitializedLogin" @open-account="openAccountSession"/>
     <Transition v-if="!accountTool" name="terminal-panel" mode="out-in" @after-enter="focusSearch">
       <section v-if="tool==='firewall' && state==='connected'" :key="'firewall-'+sessionId" class="ops-panel firewall-panel" aria-label="防火墙快捷设置">
         <Firewall :visible="paneVisible && toolsOpen" :session="sessionId" :host="connectionHost.address" :templates="firewallTemplates??[]"/>

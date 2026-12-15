@@ -40,6 +40,95 @@ function accountOperations(...args: [ConstructorParameters<typeof LinuxAccountOp
 }
 
 describe('Linux account shortcut', () => {
+  it('creates through the elevated terminal without touching the root draft, login binding or port', async () => {
+    const save=vi.fn(), draft={save:vi.fn(),read:vi.fn(),clear:vi.fn()}, probe=vi.fn(), login=vi.fn()
+    const ops=new LinuxAccountOperations(save,{...portAccess,probe,login},draft)
+    const {client,commands}=remote()
+    const account={mode:'terminal' as const,username:input.username,sudo:false,credentialId:input.credentialId}
+    const run=vi.fn(async (script:string)=>{
+      const parsed=spawnSync('sh',['-n'],{input:script,encoding:'utf8'})
+      expect(parsed.status,parsed.stderr).toBe(0)
+      expect(script).toContain('useradd ')
+      expect(script).toContain('runuser -u fixture')
+      expect(script).not.toMatch(/chpasswd|sshd_config|visudo -cf/)
+      return {code:0,output:'TD_UID=1002'}
+    })
+    expect(await ops.create(client,account,[publicKey],ns,run)).toMatchObject({username:'fixture',keyStatus:'installed',sudo:false,port:22})
+    expect(probe).toHaveBeenCalledWith(22,'fixture',publicKey)
+    expect(commands).toEqual([])
+    for (const fn of [save,login,draft.save,draft.read,draft.clear]) expect(fn).not.toHaveBeenCalled()
+    await expect(ops.create(client,{...account,username:'root'},[publicKey],ns,run)).rejects.toThrow('普通账户')
+    await expect(ops.create(client,account,[publicKey],ns,async()=>({code:22,output:''}))).rejects.toThrow('已存在')
+    expect(run).toHaveBeenCalledOnce()
+  })
+
+  it('pins retries to the created UID and never repeats useradd, installed keys or completed sudo setup', async () => {
+    const probe=vi.fn().mockRejectedValueOnce(new Error('probe')).mockResolvedValue(undefined)
+    const ops=accountOperations(vi.fn(),{...portAccess,probe})
+    const {client}=remote()
+    const account={mode:'terminal' as const,username:input.username,sudo:true,credentialId:input.credentialId}
+    const codes=[39,40,0]
+    const run=vi.fn(async (script:string)=>{
+      const parsed=spawnSync('sh',['-n'],{input:script,encoding:'utf8'})
+      expect(parsed.status,parsed.stderr).toBe(0)
+      expect(script).toContain('visudo -cf')
+      return {code:codes.shift()!,output:'TD_UID=1002'}
+    })
+    expect(await ops.create(client,account,[publicKey],ns,run)).toMatchObject({pendingStep:'keys'})
+    await expect(ops.retry(client,'other','',run)).rejects.toThrow('没有可重试')
+    expect(await ops.retry(client,input.username,'',run)).toMatchObject({pendingStep:'sudo'})
+    expect(await ops.retry(client,input.username,'',run)).toMatchObject({pendingStep:'verify'})
+    expect((await ops.retry(client,input.username,'',run)).pendingStep).toBeUndefined()
+    expect(run).toHaveBeenCalledTimes(3)
+    for (const [script] of run.mock.calls.slice(1)) {
+      expect(script).not.toContain('useradd ')
+      expect(script).toContain('uid=1002')
+    }
+    expect(run.mock.calls[2][0]).not.toContain('runuser -u fixture')
+  })
+
+  it('changes just the port after su and re-verifies login before retrying the cutover',async()=>{
+    const save=vi.fn(), login=vi.fn().mockRejectedValueOnce(new Error('验证失败')), savePort=vi.fn()
+    const ops=accountOperations(save,{...portAccess,savePort,login})
+    const {client,commands}=remote()
+    const stages:string[]=[]
+    const run=async (script:string)=>{
+      expect(script).not.toMatch(/useradd|chpasswd/)
+      stages.push(script.split('\n')[1])
+      return {code:stages.length===2?44:0,output:''}
+    }
+    const account={mode:'port' as const,username:'operator',port:25222,credentialId:input.credentialId,sudo:false as const}
+    await expect(ops.create(client,{...account,port:19999},[],ns,run)).rejects.toThrow('20000')
+    expect(await ops.create(client,account,[],ns,run)).toMatchObject({portOnly:true,pendingStep:'verify'})
+    expect(stages).toEqual(['final=0'])
+    expect(savePort).not.toHaveBeenCalled()
+    expect(await ops.retry(client,'operator','',run)).toMatchObject({pendingStep:'finish'})
+    expect(savePort).toHaveBeenCalledWith(25222)
+    expect((await ops.retry(client,'operator','',run)).pendingStep).toBeUndefined()
+    expect(savePort).toHaveBeenCalledOnce()
+    expect(stages).toEqual(['final=0','final=1','final=1'])
+    expect(login).toHaveBeenCalledTimes(3)
+    expect(save).not.toHaveBeenCalled()
+    expect(commands).toEqual([])
+  })
+
+  it('accepts a corrected port after a collision without recreating the account',async()=>{
+    const savePort=vi.fn()
+    const ops=accountOperations(vi.fn(),{...portAccess,savePort})
+    const {client}=remote()
+    const scripts:string[]=[]
+    const run=async (script:string)=>{
+      scripts.push(script)
+      return {code:script.startsWith('new=22232')?42:0,output:'TD_UID=1003'}
+    }
+    const account={mode:'terminal' as const,username:'operator',port:22232,credentialId:input.credentialId,sudo:false}
+    expect(await ops.create(client,account,[publicKey],ns,run)).toMatchObject({pendingStep:'port',port:22232})
+    await expect(ops.retry(client,'operator','',run,1024)).rejects.toThrow('端口')
+    expect(await ops.retry(client,'operator','',run,22233)).toMatchObject({port:22233,keyStatus:'installed'})
+    expect(scripts.filter(s=>s.includes('useradd '))).toHaveLength(1)
+    expect(savePort).toHaveBeenCalledWith(22233)
+  })
+
   it('retries only the failed key installation on the original account', async () => {
     const session = accountOperations(async()=>{},portAccess), ssh = remote({code:0,output:'1001'},{code:1},{code:0},{code:0},{code:0})
     expect(await session.create(ssh.client,input,[publicKey],ns)).toMatchObject({username:'fixture',sudo:true,keyStatus:'retry'})

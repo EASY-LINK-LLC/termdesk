@@ -1,4 +1,4 @@
-export const ROOT_SESSION_REQUIRED = '请使用 root SSH 会话创建账户'
+export const ROOT_SESSION_REQUIRED = '请在当前终端切换到 root 后刷新'
 
 export function initialSshPort(current: number) {
   return current === 22 ? 22232 : current
@@ -21,25 +21,28 @@ export interface LinuxUserList {
   users: LinuxUser[]
 }
 
-export interface LinuxAccountInput {
-  port?: number
+export type LinuxAccountInput = {
   username: string
-  rootPassword: string
   sudo: boolean
   credentialIds?: string[]
   credentialId?: string
-}
+} & (
+  | { mode?: 'initialize'; port?: number; rootPassword: string }
+  | { mode: 'terminal'; port?: number; rootPassword?: never }
+  | { mode: 'port'; port: number; rootPassword?: never; credentialId:string; sudo:false }
+)
 
 export interface InitializedLogin { port:number; username:string; credentialIds:string[] }
 
 export interface LinuxAccountResult {
+  portOnly?: boolean
   port?: number
   detail?: string
   username: string
   sudo: boolean
   credentialId?: string
   credentialIds: string[]
-  pendingStep?: 'keys' | 'sudo' | 'port' | 'verify' | 'root' | 'save' | 'finish'
+  pendingStep?: 'keys' | 'sudo' | 'port' | 'verify' | 'root' | 'save' | 'savePort' | 'finish'
   keyStatus: 'skipped' | 'installed' | 'retry'
 }
 

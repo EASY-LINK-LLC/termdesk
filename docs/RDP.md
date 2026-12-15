@@ -45,7 +45,9 @@ Mac 正式证书库为 `userData/known-rdp-certificates-v1.json`，按地址、�
 
 RDP 临时快速连接提供默认勾选的“保存主机到主机库”，与“保存密码”独立。连接前复用主机保存队列取得正式主机 ID，再调用 RDP 认证；取消勾选则仅临时连接。已有主机不重复写入，独立窗口不提供主机保存。临时连接即使已有密码也先展示认证页，避免绕过保存选择。保存失败阻止本次连接并显示错误。
 
-Windows 原生 RDP 控件隐藏时保留实际尺寸，不把 Renderer 的 1×1 隐藏占位当成桌面缩放；从隐藏恢复后重新应用 SmartSizing、恢复子窗口层级并请求重绘，避免同尺寸标签切换跳过画面恢复。
+Windows 原生 RDP 控件在窗口被其他应用遮挡时保持原有尺寸和显示状态。最小化、切换标签、锁定或打开遮挡桌面的弹窗时仍会隐藏或裁剪控件，隐藏时忽略 1×1 占位尺寸。切回前台、恢复窗口或修复子窗口层级时，控件立即重绘并在布局稳定后补画一次。同尺寸恢复无需切换 SmartSizing 或更改远程分辨率。
+
+Windows 浮动工具栏开合时，原生窗口通过 [SetWindowRgn](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn) 更新裁剪范围并关闭自动重绘。展开时只刷新工具栏所在的本地区域，收起时只补画原先被遮住的远程区域。焦点在同一窗口的桌面和工具栏间转移时不触发整屏重绘。
 
 Windows 可见 RDP 子窗口在每次布局及既有 250ms 可见性检查中核对同父窗口层级；若被 Chromium 子窗口覆盖，使用 `SetWindowPos(HWND_TOP, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)` 恢复层级，不抢键盘焦点。隐藏、锁定和遮挡仍先受正式可见性门禁控制。此项为“切回画面闪现后消失”的候选修复，需 Windows 原生复验。
 

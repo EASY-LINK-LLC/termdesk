@@ -119,6 +119,22 @@ describe('SQLCipher portable workspace',()=>{
   reopened.db.write('workspace-v1.json',JSON.stringify(config))
   await expect(reopened.vault.rootPasswordForExport(host)).rejects.toThrow('没有保存')
  })
+ it('moves only the SSH port while retaining user, binding and recovery password',async()=>{
+  const {db,vault}=workspace();await db.initialize();await db.setupHardware(pair,5)
+  const config=createDemo(), host={...config.hosts[0],username:'demo',auth:'password' as const,port:22}
+  db.write('workspace-v1.json',JSON.stringify({...config,hosts:[host]}))
+  const password=await vault.save({kind:'password',username:'demo',name:'demo',password:'fixture-login'})
+  await vault.bind(host,password.id)
+  await vault.saveRotatedRoot(host,'fixture-recovery')
+  const moved=(await vault.saveSshPort(host,24000))!.hosts[0]
+  expect(moved).toMatchObject({...host,port:24000})
+  expect(await vault.forHost(host)).toBeNull()
+  expect((await vault.resolve(moved)).password).toBe('fixture-login')
+  expect(await vault.rootPasswordForExport(moved)).toBe('fixture-recovery')
+  await expect(vault.saveSshPort(host,25000)).rejects.toThrow('地址已更改')
+  expect(await vault.saveSshPort({...moved,id:'quick-test'},25000)).toBeUndefined()
+  expect(JSON.parse(db.read('workspace-v1.json')!).hosts).toEqual([moved])
+ })
  it('selects SSH keys by account and binds a software login after initialization',async()=>{
   const {db,vault}=workspace();await db.initialize();await db.setupHardware(pair,5)
   const config=createDemo(), host={...config.hosts[0],username:'root',auth:'password' as const}

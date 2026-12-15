@@ -162,13 +162,17 @@ function syncBounds(): Promise<void> {
   if (boundsFrame) cancelAnimationFrame(boundsFrame)
   boundsFrame = 0
   if (disposed) return Promise.resolve()
+  // A covered Chromium document can be hidden while the Windows child still
+  // owns a live desktop. The main process and HWND handle actual minimization.
+  const native = state.value.info?.rendering === 'native'
+  const canDisplay = native || document.visibilityState === 'visible'
   const requests = state.value.tabs.filter(tab => tab.id).map(tab => {
     const element = viewportElements.get(tab.key), rect = element?.getBoundingClientRect()
-    const visible = Boolean(props.visible && rect && rect.width > 0 && rect.height > 0 && state.value.activeKey === tab.key && ['connecting', 'connected'].includes(tab.state) && !state.value.formOpen && !state.value.locked && document.visibilityState === 'visible')
+    const visible = Boolean(props.visible && canDisplay && rect && rect.width > 0 && rect.height > 0 && state.value.activeKey === tab.key && ['connecting', 'connected'].includes(tab.state) && !state.value.formOpen && !state.value.locked)
     // ActiveX needs a visible, correctly sized HWND to begin connecting.
     // Clip its blank surface so the themed connection panel stays visible.
     const coverDesktop = props.covered || (tab.state === 'connecting' && manualLogin.value !== tab.key)
-    const overlays = visible && element && rect && state.value.info?.rendering === 'native'
+    const overlays = visible && element && rect && native
       ? coverDesktop ? [{ x: 0, y: 0, width: Math.floor(rect.width), height: Math.floor(rect.height) }] : nativeOverlayRects(element, rect)
       : undefined
     return { id: tab.id, overlays, rect: rect && visible ? { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.max(1, Math.floor(rect.width)), height: Math.max(1, Math.floor(rect.height)) } : hiddenRect, visible, focused: visible && !props.covered && viewportFocus.value === tab.key && document.hasFocus() }
@@ -289,8 +293,19 @@ function wheelEvent(tab: PrototypeTab, event: WheelEvent) {
   wheel.point = point; wheel.accumulator.accumulate(event.deltaX, event.deltaY, event.deltaMode, rect.height); wheelAccumulators.set(tab.id, wheel)
   if (!wheelFrame) wheelFrame = requestAnimationFrame(flushWheel)
 }
-function blurViewport(tab: PrototypeTab, event?: FocusEvent) { if (event?.relatedTarget instanceof Node && viewportElements.get(tab.key)?.contains(event.relatedTarget)) return; if (viewportFocus.value === tab.key) viewportFocus.value = ''; if (tab.id) releaseInput(tab.id); scheduleBounds() }
-function windowBlur() { releaseAll(); scheduleBounds() }
+function blurViewport(tab: PrototypeTab, event?: FocusEvent) {
+  if (event?.relatedTarget instanceof Node && viewportElements.get(tab.key)?.contains(event.relatedTarget)) return
+  if (viewportFocus.value === tab.key) viewportFocus.value = ''
+  const nativeHandoff = state.value.info?.rendering === 'native' && event && !event.relatedTarget
+  if (tab.id && !nativeHandoff) releaseInput(tab.id)
+  scheduleBounds()
+}
+function windowBlur() {
+  // Moving focus into the Windows child HWND can blur Chromium too. The
+  // native host checks the foreground window and releases keys on real blur.
+  if (state.value.info?.rendering !== 'native') releaseAll()
+  scheduleBounds()
+}
 function visibility() { if (document.visibilityState !== 'visible') releaseAll(); lastLayout = ''; scheduleBounds() }
 function surfaceVisibility(value: boolean) {
   lastLayout = ''
