@@ -12,7 +12,7 @@ const root = join(__dirname, '..')
 const request = { host: '192.0.2.1', port: 3389, username: 'test-user', domain: '', password: 'temporary-test-secret', width: 800, height: 600, network: 'auto' }
 const copy = value => JSON.parse(JSON.stringify(value))
 
-async function bridge() {
+async function bridge(inline = false) {
   const handlers = new Map(), events = [], children = [], timers = new Set(), menuRouting = [], throttling = []
   let window, scale = 1, quits = 0, minimized = false, focused = true, content = [1000, 700]
   class FakeWindow extends EventEmitter {
@@ -69,6 +69,10 @@ async function bridge() {
   }
   const fixtureRequire=sandbox.require
   sandbox.require=name=>{
+    if (inline && name === './controls-window.cjs') {
+      const {createControlsWindow} = require('../../wails/service/inline-controls.cjs')
+      return {createControlsWindow: () => ({...createControlsWindow(), spawn})}
+    }
     if(name!=='./runtime.cjs')return fixtureRequire(name)
     const runtimeModule={exports:{}}
     vm.runInNewContext(require('node:fs').readFileSync(join(root,'runtime.cjs'),'utf8'),{...sandbox,module:runtimeModule},{filename:'rdp-shared-runtime-fixture.cjs'})
@@ -89,6 +93,26 @@ async function bridge() {
   function native(child, value) { child.stdout.emit('data', Buffer.from(JSON.stringify(value) + '\n')) }
   return { call, connect, native, events, window, app, screen, timers, runtime:sandbox.runtime, menuRouting, quitCount: () => quits, setScale: value => { scale = value }, setMinimized: value => { minimized = value }, setFocused: value => { focused = value }, setContent: value => { content = value } }
 }
+
+test('Wails reserves inline toolbar space and keeps native focus and lock routing', async () => {
+  const mock = await bridge(true)
+  assert.equal(mock.runtime.info().floatingControls, false)
+  const {id, child} = await mock.connect()
+  const bounds = () => child.writes.filter(m => m.type === 'bounds').at(-1)
+  mock.native(child, {type:'state', state:'connected'})
+  await mock.call('bounds', {id,visible:true,focused:true,rect:{x:10,y:48,width:800,height:600},
+    overlays:[{x:20,y:8,width:740,height:42}]})
+  assert.equal(bounds().rect.y, 98)
+  assert.equal(bounds().rect.height, 550)
+  mock.window.emit('blur')
+  assert.ok(child.writes.some(m => m.type === 'sync-focus'))
+  mock.runtime.setObstructed(true)
+  assert.equal(bounds().visible, false)
+  mock.runtime.setObstructed(false)
+  mock.runtime.setSuspended(true)
+  assert.ok(child.writes.some(m => m.type === 'suspend' && m.locked && m.request))
+  await mock.call('close', id)
+})
 
 test('Windows bridge preserves controlled initialization, authentication and numeric failure codes', async () => {
   const mock = await bridge()

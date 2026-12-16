@@ -1,0 +1,475 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type serviceTest struct {
+	t                            *testing.T
+	ctx                          context.Context
+	root, profile, local, backup string
+	expected                     atomic.Value
+	s                            *service
+	events                       chan packet
+}
+
+func newServiceTest(t *testing.T) *serviceTest {
+	t.Helper()
+	if os.Getenv("TERMDESK_WAILS_SERVICE_TEST") != "1" {
+		t.Skip("build the Wails preview and enable TERMDESK_WAILS_SERVICE_TEST")
+	}
+	base := "../../release/wails/preview/mac-arm64/TermDesk Wails.app/Contents/Resources"
+	if runtime.GOOS == "windows" {
+		base = "../../release/wails/preview/windows-x64/resources"
+	}
+	root, err := filepath.Abs(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	t.Cleanup(cancel)
+	h := &serviceTest{t: t, ctx: ctx, root: root, profile: t.TempDir(), local: t.TempDir(), backup: filepath.Join(t.TempDir(), "backup.db")}
+	h.start()
+	t.Cleanup(func() { h.s.stop() })
+	return h
+}
+func (h *serviceTest) start() {
+	q := make(chan packet, 256)
+	h.events = q
+	s, err := launch(h.root, h.profile, func(p packet, frame []byte) {
+		if p.Event == "rdp:event" || p.Event == "ssh:event" || p.Event == "files:event" {
+			if len(frame) > 0 {
+				p.Args = eventPayload(p, frame)
+			}
+			select {
+			case q <- p:
+			case <-h.ctx.Done():
+			}
+		}
+	}, func(p packet) (any, error) {
+		var o struct {
+			Detail     string
+			Properties []string
+		}
+		json.Unmarshal(p.Options, &o)
+		switch p.Native {
+		case "confirm":
+			expected, _ := h.expected.Load().(string)
+			actual := o.Detail
+			if len(expected) == 64 {
+				actual = strings.ToLower(strings.ReplaceAll(actual, ":", ""))
+			}
+			if expected != "" && strings.Contains(actual, expected) {
+				return map[string]int{"response": 1}, nil
+			}
+			return map[string]int{"response": 0}, nil
+		case "open":
+			path := h.backup
+			if len(o.Properties) > 0 && o.Properties[0] == "openDirectory" {
+				path = h.local
+			}
+			return map[string]any{"canceled": false, "filePaths": []string{path}}, nil
+		case "save":
+			return map[string]any{"canceled": false, "filePath": h.backup}, nil
+		case "readClipboard":
+			return "", nil
+		}
+		return nil, errors.New("unexpected native request")
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.s = s
+	if err = s.wait(h.ctx); err != nil {
+		h.t.Fatal(err)
+	}
+	s.send(map[string]any{"lifecycle": "focus", "window": 1, "geometry": map[string]any{"focused": true, "handle": "0", "width": 1440, "height": 920, "scale": 1}})
+}
+func (h *serviceTest) call(channel string, args ...any) result {
+	if args == nil {
+		args = []any{}
+	}
+	raw, _ := json.Marshal(args)
+	return h.s.request(h.ctx, 1, channel, string(raw), nil)
+}
+func (h *serviceTest) must(channel string, args ...any) json.RawMessage {
+	h.t.Helper()
+	r := h.call(channel, args...)
+	if r.Error != "" {
+		h.t.Fatalf("%s failed", channel)
+	}
+	if r.Value == nil {
+		return nil
+	}
+	return r.Value.(json.RawMessage)
+}
+func decode[T any](t *testing.T, data []byte) (v T) {
+	t.Helper()
+	if err := json.Unmarshal(data, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+type serviceEvent struct {
+	ID, Type, State, Code, Data string
+	Frame                       struct {
+		Width, Height, Seq int
+		Data               []byte
+	}
+}
+
+func (h *serviceTest) until(id string, check func(serviceEvent) bool) {
+	h.t.Helper()
+	for {
+		select {
+		case p := <-h.events:
+			ev := decode[[]serviceEvent](h.t, p.Args)[0]
+			if ev.ID != id {
+				continue
+			}
+			if check(ev) {
+				return
+			}
+			if ev.State == "error" || ev.State == "failed" {
+				h.t.Fatalf("%s failed (%s)", p.Event, ev.Code)
+			}
+		case <-h.ctx.Done():
+			h.t.Fatal("timed out waiting for service event")
+		}
+	}
+}
+func fixtureHost(port int) map[string]any {
+	return map[string]any{"id": uniqueID(), "port": port, "username": "fixture", "address": "127.0.0.1", "name": "Test", "tags": []string{}, "favorite": false, "auth": "password", "note": "", "group": ""}
+}
+func TestServiceDatabase(t *testing.T) {
+	h := newServiceTest(t)
+	password := uniqueID()
+	if h.call("workspace:load").Error == "" {
+		t.Fatal("workspace exposed before setup")
+	}
+	h.must("security:setup", password, 5)
+	base := map[string]any{"version": 1, "theme": "dark", "demo": false, "hosts": []any{}, "groups": []string{}}
+	host := fixtureHost(22)
+	data := map[string]any{"version": 1, "theme": "dark", "demo": false, "hosts": []any{host}, "groups": []string{}}
+	h.must("workspace:save", data, base)
+	h.must("snippets:save", map[string]any{"name": "fixture", "command": "echo test"})
+	h.must("vault:save", map[string]any{"name": "fixture", "kind": "password", "username": "fixture", "password": uniqueID()})
+	token := uniqueID()
+	h.must("security:begin", "export", token)
+	h.must("database:export", token)
+	h.must("security:end", token)
+	h.s.stop()
+	h.start()
+	if h.call("security:unlock", uniqueID()).Error == "" {
+		t.Fatal("bad password accepted")
+	}
+	h.must("security:unlock", password)
+	before := h.must("vault:list")
+	if len(before) < 5 {
+		t.Fatal("vault empty")
+	}
+	h.s.stop()
+	h.profile = t.TempDir()
+	h.start()
+	token = uniqueID()
+	h.must("security:begin", "import", token)
+	h.must("database:select", token)
+	h.must("database:import", password, token)
+	h.must("security:end", token)
+	if !bytes.Equal(h.must("vault:list"), before) || !bytes.Contains(h.must("snippets:list"), []byte("fixture")) || !bytes.Contains(h.must("workspace:load"), []byte(host["id"].(string))) {
+		t.Fatal("data lost across backup round trip")
+	}
+	h.must("security:lock")
+	if h.call("vault:list").Error == "" {
+		t.Fatal("vault exposed after lock")
+	}
+}
+
+// A real SSH transport, isolated to IPv4 loopback. The fixture permits only
+// an echo channel and the OS SFTP subsystem, never arbitrary shell commands.
+func TestServiceSSHAndSFTP(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("uses macOS OpenSSH subsystem")
+	}
+	h := newServiceTest(t)
+	password := uniqueID()
+	h.must("security:setup", uniqueID(), 5)
+	_, raw, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewSignerFromKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, client, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passphrase := uniqueID()
+	encrypted, err := ssh.MarshalPrivateKeyWithPassphrase(client, "fixture", []byte(passphrase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(h.backup, pem.EncodeToMemory(encrypted), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var passwordUsed, keyUsed atomic.Bool
+	cfg := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, b []byte) (*ssh.Permissions, error) {
+		passwordUsed.Store(true)
+		if c.User() == "fixture" && string(b) == password {
+			return nil, nil
+		}
+		return nil, errors.New("test authentication failed")
+	}, PublicKeyCallback: func(c ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
+		if c.User() == "fixture" && bytes.Equal(allowed.Marshal(), k.Marshal()) {
+			keyUsed.Store(true)
+			return nil, nil
+		}
+		return nil, errors.New("unexpected key")
+	}}
+	cfg.AddHostKey(key)
+	server, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	remote := t.TempDir()
+	go func() {
+		for {
+			conn, err := server.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				srv, channels, reqs, err := ssh.NewServerConn(conn, cfg)
+				if err != nil {
+					return
+				}
+				defer srv.Close()
+				go ssh.DiscardRequests(reqs)
+				for c := range channels {
+					if c.ChannelType() != "session" {
+						c.Reject(ssh.UnknownChannelType, "no")
+						continue
+					}
+					ch, reqs, err := c.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer ch.Close()
+						for req := range reqs {
+							switch req.Type {
+							case "pty-req", "window-change":
+								req.Reply(true, nil)
+							case "shell":
+								req.Reply(true, nil)
+								go io.Copy(ch, ch)
+							case "subsystem":
+								var sub struct{ Name string }
+								if ssh.Unmarshal(req.Payload, &sub) != nil || sub.Name != "sftp" {
+									req.Reply(false, nil)
+									return
+								}
+								req.Reply(true, nil)
+								cmd := exec.CommandContext(h.ctx, "/usr/libexec/sftp-server", "-d", remote)
+								cmd.Dir = remote
+								cmd.Stdin = ch
+								cmd.Stdout = ch
+								cmd.Run()
+								return
+							default:
+								req.Reply(false, nil)
+								if req.Type == "exec" {
+									return
+								}
+							}
+						}
+					}()
+				}
+			}()
+		}
+	}()
+	host := fixtureHost(server.Addr().(*net.TCPAddr).Port)
+	rejected := decode[string](t, h.must("ssh:create", host, "terminal"))
+	h.must("ssh:connect", rejected, map[string]string{"password": password})
+	h.until(rejected, func(e serviceEvent) bool { return e.State == "error" })
+	if passwordUsed.Load() || keyUsed.Load() {
+		t.Fatal("authenticated before host approval")
+	}
+	h.must("ssh:close", rejected)
+	h.expected.Store(ssh.FingerprintSHA256(key.PublicKey()))
+	for _, test := range []struct{ mode, auth string }{{"terminal", "password"}, {"sftp", "password"}, {"terminal", "key"}} {
+		mode := test.mode
+		host["auth"] = test.auth
+		auth := map[string]string{"password": password}
+		if test.auth == "key" {
+			token := decode[struct{ Token string }](t, h.must("ssh:key"))
+			auth = map[string]string{"keyToken": token.Token, "passphrase": passphrase}
+		}
+		id := decode[string](t, h.must("ssh:create", host, mode))
+		h.must("ssh:connect", id, auth)
+		h.until(id, func(e serviceEvent) bool { return e.State == "connected" })
+		if mode == "terminal" {
+			h.must("ssh:resize", id, 99, 32)
+			h.must("ssh:write", id, "终端回显")
+			h.until(id, func(e serviceEvent) bool {
+				data, _ := base64.StdEncoding.DecodeString(e.Data)
+				return string(data) == "终端回显"
+			})
+			h.must("ssh:ack", id, len("终端回显"))
+		} else {
+			local := decode[struct{ Token string }](t, h.must("files:choose"))
+			listing := decode[struct{ Path string }](t, h.must("files:remote", id, remote))
+			data := randomBytes(270000)
+			name := "回环测试.bin"
+			if err := os.WriteFile(filepath.Join(h.local, name), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, direction := range []string{"upload", "download"} {
+				job := map[string]any{"direction": direction, "session": id, "root": local.Token, "localDir": "", "remoteDir": listing.Path, "name": name}
+				if direction == "download" {
+					job["localName"] = "received.bin"
+				}
+				transfer := decode[string](t, h.must("files:transfer", job))
+				h.until(transfer, func(e serviceEvent) bool { return e.State == "completed" })
+			}
+			got, err := os.ReadFile(filepath.Join(h.local, "received.bin"))
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatal("download mismatch")
+			}
+		}
+		h.must("ssh:close", id)
+	}
+	if !keyUsed.Load() || !passwordUsed.Load() {
+		t.Fatal("missing authentication mode")
+	}
+}
+
+func TestServiceRDP(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires FreeRDP fixture")
+	}
+	h := newServiceTest(t)
+	h.must("security:setup", uniqueID(), 5)
+	dir := t.TempDir()
+	key, cert := filepath.Join(dir, "key.pem"), filepath.Join(dir, "cert.pem")
+	if err := exec.Command("/opt/homebrew/opt/openssl@3/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost").Run(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(raw)
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(certificate.Raw)
+	h.expected.Store(hex.EncodeToString(digest[:]))
+	password := uniqueID()
+	file := filepath.Join(dir, "fixture.json")
+	config, _ := json.Marshal(map[string]any{"directory": dir, "key": key, "cert": cert, "password": password, "timeoutSeconds": 35})
+	if err = os.WriteFile(file, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixture := exec.CommandContext(h.ctx, "../rdp/native/macos/.cache/fixture-server", file)
+	out, err := fixture.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, _ := fixture.StdinPipe()
+	defer in.Close()
+	if err = fixture.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { fixture.Process.Kill(); fixture.Wait() }()
+	reader := bufio.NewReader(out)
+	line, err := reader.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	go io.Copy(io.Discard, reader)
+	listening := decode[struct{ Port int }](t, line)
+	host := fixtureHost(listening.Port)
+	host["protocol"] = "rdp"
+	host["domain"] = "fixture"
+	connected := decode[struct{ ID string }](t, h.must("rdp:connect", map[string]any{"host": host, "password": password, "width": 800, "height": 600}))
+	id := connected.ID
+	h.must("rdp:activate", id)
+	h.must("rdp:bounds", map[string]any{"id": id, "visible": true, "focused": true, "rect": map[string]int{"x": 0, "y": 48, "width": 800, "height": 600}})
+	h.until(id, func(e serviceEvent) bool {
+		if e.Type != "frame" {
+			return false
+		}
+		if len(e.Frame.Data) == 0 || e.Frame.Width < 320 {
+			t.Fatal("invalid RDP frame")
+		}
+		h.must("rdp:present", map[string]any{"id": id, "seq": e.Frame.Seq})
+		t.Log(fmt.Sprintf("FreeRDP TLS session delivered %dx%d pixels", e.Frame.Width, e.Frame.Height))
+		return true
+	})
+	h.must("rdp:close", id)
+}
+
+// The caller creates an Electron backup in a disposable test directory.
+// Exercise only the original import/export handlers, never write back to it.
+func TestServiceElectronBackup(t *testing.T) {
+	dir := os.Getenv("TERMDESK_LAB_FIXTURES")
+	if dir == "" {
+		t.Skip("requires Electron fixture")
+	}
+	h := newServiceTest(t)
+	h.backup = filepath.Join(dir, "from-electron.db")
+	token := uniqueID()
+	h.must("security:begin", "import", token)
+	h.must("database:select", token)
+	if h.call("database:import", uniqueID(), token).Error == "" {
+		t.Fatal("accepted wrong backup password")
+	}
+	h.must("database:import", "temporary-interop-only", token)
+	h.must("security:end", token)
+	if !bytes.Contains(h.must("workspace:load"), []byte("edge-gateway-01")) ||
+		!bytes.Contains(h.must("vault:list"), []byte("electron-fixture")) ||
+		!bytes.Contains(h.must("snippets:list"), []byte("electron-snippet")) {
+		t.Fatal("incomplete imported workspace")
+	}
+	h.must("snippets:save", map[string]any{"name": "wails-snippet", "command": "echo fixture"})
+	h.backup = filepath.Join(dir, "from-wails.db")
+	token = uniqueID()
+	h.must("security:begin", "export", token)
+	h.must("database:export", token)
+	h.must("security:end", token)
+}

@@ -3,9 +3,7 @@ package main
 import (
 	"embed"
 	"fmt"
-	"io"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -18,54 +16,72 @@ import (
 var assets embed.FS
 
 func main() {
-	smoke := len(os.Args) == 2 && os.Args[1] == "--smoke"
-	profile, err := os.MkdirTemp("", "termdesk-wails-lab-")
-	if err != nil {
-		panic("cannot create isolated WebView profile")
+	mode := ""
+	if len(os.Args) == 2 && (os.Args[1] == "--smoke" || os.Args[1] == "--check-desktop") {
+		mode = os.Args[1]
 	}
-	code := run(smoke, profile)
-	os.RemoveAll(profile)
+	config, err := os.UserConfigDir()
+	if err != nil {
+		panic("cannot locate workspace directory")
+	}
+	// Never open the Electron workspace in place. The existing database importer
+	// validates backups, unlocks them and merges into this independent profile.
+	profile := filepath.Join(config, "TermDesk-Wails")
+	if mode != "" {
+		profile, err = os.MkdirTemp("", "termdesk-wails-lab-")
+		if err != nil {
+			panic("cannot create test directory")
+		}
+	}
+	code := run(mode, profile)
+	if mode != "" {
+		os.RemoveAll(profile)
+	}
 	os.Exit(code)
 }
-
-func run(smoke bool, profile string) int {
+func run(mode, profile string) int {
 	ui, err := fs.Sub(assets, "assets/dist")
 	if err != nil {
 		return 1
 	}
-	if _, err := fs.Stat(ui, "index.html"); err != nil {
+	if _, err = fs.Stat(ui, "index.html"); err != nil {
 		fmt.Println("Build the UI with node prototypes/wails/build.mjs")
 		return 1
 	}
-	b := newBridge()
-	b.smoke = smoke
-	app := application.New(application.Options{
-		Name: "TermDesk Lab", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Services:   []application.Service{application.NewService(b)},
-		Assets:     application.AssetOptions{Handler: application.BundledAssetFileServer(ui), DisableLogging: true},
-		Windows:    application.WindowsOptions{WebviewUserDataPath: filepath.Join(profile, "webview")},
-		Mac:        application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
-		OnShutdown: func() { b.stop(); os.RemoveAll(profile) },
-	})
-	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		URL: "/", Title: "TermDesk Lab", Width: 1440, Height: 920, MinWidth: 900, MinHeight: 640,
-		BackgroundColour: application.NewRGB(19, 20, 29),
-		Mac:              application.MacWindow{TitleBar: application.MacTitleBarHiddenInset, InvisibleTitleBarHeight: 48},
-	})
-	b.emit = func(name string, data any) { win.EmitEvent(name, data) }
-	b.native = func() bool { return application.InvokeSyncWithResult(func() bool { return win.NativeWindow() != nil }) }
+	root, err := desktopRoot()
+	if err != nil {
+		return 1
+	}
+	d := &Desktop{root: root, profile: profile, windows: make(map[int]*application.WebviewWindow), stopping: make(chan struct{})}
+	if mode == "--smoke" {
+		d.lab = newBridge()
+		d.lab.smoke = true
+	}
+	d.check = mode == "--check-desktop"
+	d.setupApp(ui, filepath.Join(profile, "WebView2"))
+	w := d.open(1, "TermDesk")
 	done := make(chan bool, 1)
-	if smoke {
+	if mode != "" {
+		b := d.lab
+		if b != nil {
+			b.emit = func(name string, data any) {
+				w.DispatchWailsEvent(&application.CustomEvent{Name: "td:" + name, Data: []any{data}})
+			}
+			b.native = func() bool { return application.InvokeSyncWithResult(func() bool { return w.NativeWindow() != nil }) }
+		}
 		var once sync.Once
-		b.finish = func(pass bool) { once.Do(func() { done <- pass; go app.Quit() }) }
-		timer := time.AfterFunc(40*time.Second, func() { fmt.Println("FAIL timeout"); b.finish(false) })
+		d.finish = func(pass bool) { once.Do(func() { done <- pass; go d.app.Quit() }) }
+		if b != nil {
+			b.finish = d.finish
+		}
+		timer := time.AfterFunc(40*time.Second, func() { fmt.Println("FAIL timeout"); d.finish(false) })
 		defer timer.Stop()
 	}
-	if err := app.Run(); err != nil {
+	if err = d.app.Run(); err != nil {
 		fmt.Println("Wails startup failed")
 		return 1
 	}
-	if smoke {
+	if mode != "" {
 		select {
 		case pass := <-done:
 			if pass {

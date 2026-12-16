@@ -13,8 +13,6 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-const serviceName = "TermDeskYubiKey"
-
 // Resolve the protected installation once. Neither a caller nor a pipe
 // request can supply a different application or worker directory.
 type installation struct {
@@ -28,11 +26,11 @@ func installedPaths() (installation, error) {
 	if err != nil {
 		return installation{}, err
 	}
-	root := filepath.Join(base, "TermDesk")
+	root := filepath.Join(base, installDirectory)
 	resources := filepath.Join(root, "resources")
 	dir := filepath.Join(resources, "fido2")
 	paths := installation{
-		desktop:   filepath.Join(root, "TermDesk.exe"),
+		desktop:   filepath.Join(root, desktopFile),
 		service:   filepath.Join(dir, "termdesk-yubikey.exe"),
 		workerDir: dir,
 	}
@@ -111,7 +109,7 @@ func (paths installation) configure(remove bool) error {
 			return nil
 		}
 		s, err = m.CreateService(serviceName, paths.service, mgr.Config{
-			DisplayName: "TermDesk YubiKey", Description: "Handles local TermDesk FIDO2 requests for the active Windows user.",
+			DisplayName: serviceDisplay, Description: "Handles local TermDesk FIDO2 requests for the active Windows user.",
 			StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal,
 		}, "--service")
 		if err != nil {

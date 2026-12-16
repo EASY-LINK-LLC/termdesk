@@ -36,3 +36,40 @@ it.skipIf(process.env.TERMDESK_WAILS_INTEROP!=='1')('round trips password-mode w
     back.lock()
   }finally{rmSync(dir,{recursive:true,force:true})}
 },120000)
+
+it.skipIf(process.env.TERMDESK_WAILS_SERVICE_TEST!=='1')('imports an Electron backup into the packaged service and reopens the edited backup in Electron', async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'termdesk-service-interop-'))
+  try {
+    const {SecurityManager}=await import('../../src/main/security')
+    const {Vault}=await import('../../src/main/vault')
+    const {Snippets}=await import('../../src/main/snippets')
+    const native=new SecureNative(join(process.cwd(),'native/resources',process.platform+'-'+process.arch,
+      process.platform==='win32'?'termdesk-security.exe':'termdesk-security'))
+    const legacy=new SecurityManager(join(dir,'security-v1.json'),[])
+    const source=new WorkspaceDatabase(dir,native,()=>{})
+    const password='temporary-interop-only'
+    const data=createDemo()
+    await source.initialize()
+    await source.setup(password,5)
+    source.write('workspace-v1.json',JSON.stringify(data))
+    const vault=new Vault(join(dir,'credentials-v1.json'),legacy.protector,source)
+    const snippets=new Snippets(join(dir,'snippets-v1.json'),legacy.protector,source)
+    await vault.save({kind:'password',name:'electron-fixture',username:'fixture',password:crypto.randomUUID()})
+    await snippets.save({name:'electron-snippet',command:'pwd'})
+    const original=source.read('credentials-v1.json')
+    await source.exportFile(join(dir,'from-electron.db'))
+    source.lock()
+    execFileSync('go',['test','-count=1','-run','^TestServiceElectronBackup$','.'],{
+      cwd:join(process.cwd(),'prototypes/wails'),stdio:'inherit',
+      env:{...process.env,TERMDESK_LAB_FIXTURES:dir}
+    })
+    const target=new WorkspaceDatabase(join(dir,'target'),native,()=>{})
+    await target.initialize()
+    await target.importBackup(target.inspectBackup(join(dir,'from-wails.db')),password)
+    expect(JSON.parse(target.read('workspace-v1.json')!)).toEqual(data)
+    expect(target.read('credentials-v1.json')===original).toBe(true)
+    expect(target.read('snippets-v1.json')).toContain('wails-snippet')
+    expect(target.read('snippets-v1.json')).toContain('electron-snippet')
+    target.lock()
+  } finally {rmSync(dir,{recursive:true,force:true})}
+},120000)

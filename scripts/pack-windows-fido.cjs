@@ -27,7 +27,8 @@ module.exports = async function packWindowsFido(context) {
   const cwd = join(__dirname, '../native/fido2/service')
   const env = { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0', GOWORK: 'off' }
   const flags = '-ldflags=-s -w -X main.runtimeDigest=' + runtimeDigest(target)
-  execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-buildvcs=false', flags, '-o', join(target, 'termdesk-yubikey.exe'), '.'], { cwd, env, stdio: 'inherit' })
+  const edition = context.wailsPreview === true ? ['-tags=termdesk_wails'] : []
+  execFileSync('go', ['build', ...edition, '-mod=readonly', '-trimpath', '-buildvcs=false', flags, '-o', join(target, 'termdesk-yubikey.exe'), '.'], { cwd, env, stdio: 'inherit' })
   const sys = execFileSync('go', ['list', '-mod=readonly', '-m', '-f', '{{.Dir}}', 'golang.org/x/sys'], { cwd, env, encoding:'utf8' }).trim()
   copyFileSync(join(sys, 'LICENSE'), join(target, 'x-sys-LICENSE'))
   const goroot = execFileSync('go', ['env', 'GOROOT'], { cwd, env, encoding:'utf8' }).trim()

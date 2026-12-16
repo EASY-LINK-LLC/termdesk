@@ -1,9 +1,10 @@
 // Only this build resolves the real preload's Electron imports to Wails.
 import { build } from 'vite'
+import { buildService } from './service/build.mjs'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
-import { readFileSync, mkdirSync, writeFileSync, copyFileSync, cpSync } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync, copyFileSync, mkdtempSync, renameSync, existsSync, rmSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 
 const cwd = fileURLToPath(new URL('.', import.meta.url))
@@ -29,9 +30,12 @@ await build({
   build:{outDir:resolve(cwd,'assets/dist'),emptyOutDir:true, target:'safari15',
     license:{fileName:'licenses/renderer.md'},rollupOptions:{external:['/wails/runtime.js']}}
 })
-const out=resolve(root,'release/wails',mac?'mac-arm64':'windows-x64')
-const contents=resolve(out,'TermDesk Lab.app/Contents')
-const exe=mac?resolve(contents,'MacOS/TermDeskLab'):resolve(out,'TermDeskLab.exe')
+const base=resolve(root,'release/wails/preview')
+mkdirSync(base,{recursive:true})
+const destination=resolve(base,mac?'mac-arm64':'windows-x64')
+const out=mkdtempSync(resolve(base,'.build-'))
+const contents=resolve(out,'TermDesk Wails.app/Contents')
+const exe=mac?resolve(contents,'MacOS/TermDeskWails'):resolve(out,'TermDeskWails.exe')
 mkdirSync(mac?resolve(contents,'MacOS'):out,{recursive:true})
 execFileSync('go',['build','-trimpath','-buildvcs=false','-tags','production','-ldflags',mac?'-s -w -extldflags=-mmacosx-version-min=12.0':'-s -w -H windowsgui','-o',exe,'.'],{
   cwd,stdio:'inherit',env:{...process.env,GOOS:mac?'darwin':'windows',GOARCH:mac?'arm64':'amd64',...(mac?{MACOSX_DEPLOYMENT_TARGET:'12.0'}:{CGO_ENABLED:'0'})}
@@ -40,20 +44,30 @@ if(mac){
   const res=resolve(contents,'Resources')
   mkdirSync(res,{recursive:true})
   copyFileSync(resolve(root,'build/icon.icns'),resolve(res,'icon.icns'))
-  const rdp=resolve(root,'prototypes/rdp/native/macos/out')
-  for (const name of ['termdesk-freerdp','lib','FreeRDP-LICENSE','OpenSSL-LICENSE']) {
-    cpSync(resolve(rdp,name),resolve(res,'rdp',name),{recursive:true})
-  }
+  await buildService(target,res)
   writeFileSync(resolve(contents,'Info.plist'),`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>TermDeskLab</string>
-<key>CFBundleIdentifier</key><string>com.laya.termdesk.wailslab</string>
-<key>CFBundleName</key><string>TermDesk Lab</string>
+<key>CFBundleExecutable</key><string>TermDeskWails</string>
+<key>CFBundleIdentifier</key><string>com.laya.termdesk.wailspreview</string>
+<key>CFBundleName</key><string>TermDesk Wails</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${version}</string>
 <key>CFBundleIconFile</key><string>icon.icns</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>`)
-  execFileSync('codesign',['--force','--deep','--sign','-',resolve(contents,'..')],{stdio:'inherit'})
+  // The standalone security helper must retain the digest expected by SecureNative.
+  execFileSync('codesign',['--force','--sign','-',resolve(contents,'..')],{stdio:'inherit'})
+}else{
+  await buildService(target,resolve(out,'resources'))
 }
-console.log(exe)
+// Publish only complete builds. Replacing in place can leave stale helpers
+// behind and fails for read-only third-party license files on macOS.
+const previous=out+'-previous'
+if(existsSync(destination))renameSync(destination,previous)
+try {renameSync(out,destination)}
+catch(error){
+  if(existsSync(previous))renameSync(previous,destination)
+  throw error
+}
+if(existsSync(previous))rmSync(previous,{recursive:true,force:true})
+console.log(exe.replace(out,destination))

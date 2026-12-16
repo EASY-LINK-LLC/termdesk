@@ -1,4 +1,4 @@
-// Loaded only by --smoke. Drive the actual Vue forms, not a second test UI.
+// Loaded only in an isolated GUI self-test. Drive the actual Vue forms, not a second test UI.
 import { ipcRenderer } from './transport.js'
 import { DirtyRectPresenter } from '../rdp/renderer/frames.ts'
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
@@ -92,5 +92,44 @@ export async function verify(){
     // Report only the numeric phase, never DOM or terminal contents.
   }finally{
     void ipcRenderer.invoke('lab:finish',stage,echoMS)
+  }
+}
+
+
+// A fresh temporary profile and the packaged service, including real SQLCipher.
+export async function verifyDesktop(){
+  let stage=20
+  try {
+    const api=window.termdesk
+    const setup=await wait(()=>Array.from(document.querySelectorAll('button')).find(b=>b.textContent.includes('使用主密码创建')))
+    setup.click()
+    stage=21
+    await find('.security-secret-field input')
+    const password=crypto.randomUUID()
+    for(const field of document.querySelectorAll('.security-secret-field input'))input(field,password)
+    await submit('form.security-form')
+    await find('.host-library-actions')
+    stage=22
+    const base={version:1,theme:'dark',demo:false,groups:[],hosts:[]}
+    const host={id:crypto.randomUUID(),address:'127.0.0.1',name:'Desktop check',username:'fixture',port:22,group:'',tags:[],favorite:false,note:'',auth:'password'}
+    await api.save({...base,hosts:[host]},base)
+    const card=await find('.host-library-card')
+    if(!card.textContent.includes(host.name))throw Error()
+    stage=23
+    if(!(await api.rdp.info()).available||!(await api.vault.available()))throw Error()
+    const sid=await api.ssh.create(host)
+    await api.ssh.close(sid)
+    stage=24
+    const lock=await find('button[aria-label="锁定工作区"]')
+    lock.click()
+    input(await find('.workspace-lock input[type="password"]'),password)
+    await submit('.workspace-lock form.security-form')
+    await wait(()=>!document.querySelector('.workspace-lock'))
+    if((await api.load()).hosts[0].id!==host.id)throw Error()
+    stage=100
+  }catch{
+    // The phase is sufficient to locate a failure.
+  }finally{
+    void ipcRenderer.invoke('lab:finish',stage)
   }
 }

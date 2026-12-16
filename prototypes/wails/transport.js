@@ -6,8 +6,9 @@ const subscriptions = new Map()
 const writes = new Map()
 function invoke(channel, ...args) {
   const payload = JSON.stringify(args)
-  const call = () => Call.ByName('main.Bridge.Invoke', channel, payload)
-    .catch(() => { throw new Error('技术验证版暂不支持此操作或请求未通过校验') })
+  const missing = args.flatMap((arg,index)=>arg===undefined?[index]:[])
+  const call = () => Call.ByName('main.Desktop.Invoke',channel,payload,missing)
+    .catch(() => { throw new Error('桌面服务调用失败，请检查程序是否正常运行') })
     .then(result => {
       if (result.error) throw new Error(result.error)
       return result.value
@@ -32,7 +33,21 @@ export const ipcRenderer = {
     return null
   },
   on(channel, listener) {
-    const off = Events.On(channel, event => listener(null,event.data))
+    const off = Events.On('td:'+channel, event => {
+      const args=event.data
+      if(channel==='rdp:event' && args[0]?.type==='frame'){
+        const frame=args[0].frame
+        if(typeof frame.data!=='string')return
+        if(Uint8Array.fromBase64)frame.data=Uint8Array.fromBase64(frame.data)
+        else {
+          const text=atob(frame.data)
+          const bytes=new Uint8Array(text.length)
+          for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i)
+          frame.data=bytes
+        }
+      }
+      listener(null,...args)
+    })
     subscriptions.set(listener,off)
   },
   removeListener(_channel, listener) {

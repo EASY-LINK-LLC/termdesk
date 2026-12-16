@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-var pipeName = windows.StringToUTF16Ptr(`\\.\pipe\TermDesk.YubiKey.v1`)
+var pipeName = windows.StringToUTF16Ptr(servicePipe)
 
 // Only the interactive client may read/write data. FILE_CREATE_PIPE_INSTANCE
 // shares its bit with FILE_APPEND_DATA, so do not grant GENERIC_WRITE.
