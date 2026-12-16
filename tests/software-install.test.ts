@@ -1,3 +1,4 @@
+import { databaseCompose, dockerDatabases } from '../src/shared/dockerDatabase'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
 import type { ClientChannel } from 'ssh2'
@@ -70,4 +71,20 @@ it.each(['mysql','postgresql','redis'] as const)('restricts %s to a reviewed Doc
   expect(()=>databaseActionScript({product,action:'deploy',port:1234,tag:'other/image'})).toThrow('镜像版本')
   expect(()=>databaseActionScript({product,action:'remove',containerId:'other'})).toThrow('选择')
   expect(databaseActionScript({product,action:'remove',containerId:'f'.repeat(64)})).toContain('manage_database(*')
+})
+
+it.each(['mysql','postgresql','redis'] as const)('checks %s readiness and binds only to loopback',product=>{
+  const spec=dockerDatabases[product]
+  const {text}=databaseCompose(product,12345,spec.tags[0])
+  expect(text).toContain('127.0.0.1:12345:'+spec.port)
+  expect(text).toContain('./data:'+spec.mount)
+  expect(text).toContain('stop_grace_period: 60s')
+  expect(text).toContain('healthcheck:')
+  expect(text).toContain('max-size: "20m"')
+  expect(text).toContain('$'+'{DB_PASSWORD:?')
+  expect(text).toContain(product==='redis'?'redis-cli --raw ping':'SELECT 1')
+  if(product==='redis'){
+    expect(text).toContain('--appendonly yes')
+    expect(text).not.toContain('--requirepass')
+  }
 })

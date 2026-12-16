@@ -17,7 +17,7 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : '无法确认安全状态，请重试。'
 }
 function minutes(value: number): LockMinutes {
-  if (!(LOCK_MINUTES as readonly number[]).includes(value)) throw new Error('锁屏时间只能选择 1、5、10 或 30 分钟。')
+  if (!(LOCK_MINUTES as readonly number[]).includes(value)) throw new Error('自动锁定时间仅支持 1、5、10 或 30 分钟，也可选择「从不」。')
   return value as LockMinutes
 }
 function password(value: string) {

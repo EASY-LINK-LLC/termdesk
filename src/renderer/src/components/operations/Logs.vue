@@ -6,7 +6,7 @@ import {notify} from '../../tips'
 import ToolHeader from './ToolHeader.vue'
 import Button from '../ui/Button.vue'
 import Select from '../ui/Select.vue'
-const props=defineProps<{title:string;session:string;docker:boolean;supervisor:boolean;embedded?:boolean}>()
+const props=defineProps<{title:string;session:string;docker:boolean;embedded?:boolean}>()
 const emit=defineEmits<{back:[];refresh:[];configFile:[path:string]}>()
 const services=ref<{name:string;state:string;config?:string}[]>([]),containers=ref<OpsResponse['containers']>([])
 const query=ref(''),selected=ref(''),logs=ref<string[]>([]),details=ref(''),error=ref(''),loading=ref(true)
@@ -29,7 +29,6 @@ async function list(){
   systemdStatus.value=undefined
   try{
     if(props.docker)containers.value=await read(props.session,'containers')
-    else if(props.supervisor)services.value=await read(props.session,'supervisorServices')
     else {
       const result=await read(props.session,'services')
       services.value=result.rows
@@ -60,7 +59,7 @@ async function installSystemd(){
 }
 async function update(){
   clearTimeout(timer)
-  if(disposed||props.supervisor||!selected.value)return
+  if(disposed||!selected.value)return
   if(reading){pending=true;return}
   const version=rev
   reading=true
@@ -68,6 +67,7 @@ async function update(){
     let lines:string[],detail=''
     if(props.docker){
       const info=await read(props.session,'logs',{id:selected.value,lines:Number(range.value)})
+      if(!info)return
       lines=info.lines;detail=(containers.value.find(c=>c.id===selected.value)?.image??'')+' · 退出码 '+info.exit+' · 已重启 '+info.restarts+' 次'
     }else lines=await read(props.session,'journal',{unit:selected.value,minutes:Number(range.value)})
     if(!disposed&&version===rev){
@@ -88,11 +88,6 @@ watch([selected,listRevision],async([unit],_,onCleanup)=>{
   onCleanup(()=>{current=false})
   configPaths.value=[];configError.value='';configLoading.value=false
   if(!unit||props.docker)return
-  if(props.supervisor){
-    const path=services.value.find(service=>service.name===unit)?.config
-    if(path)configPaths.value=[path]
-    return
-  }
   configLoading.value=true
   try{
     const paths=await read(props.session,'unitConfig',{unit})
@@ -113,17 +108,23 @@ onMounted(list);onBeforeUnmount(()=>{disposed=true;rev++;clearTimeout(timer)})
  </template>
  <p v-else-if="systemdStatus==='inactive'" class="op-note">已检测到 systemctl。请以 systemd 作为 PID 1 启动此环境，再刷新服务列表。</p>
  <template v-else>
- <input v-model="query" class="input" :placeholder="docker?'搜索项目或容器':supervisor?'搜索 Supervisor 服务':'搜索 systemd 服务'" aria-label="筛选列表"/>
- <div class="op-caption"><strong>{{docker?(embedded?'容器':'Compose 项目'):supervisor?'受管进程':'服务'}}</strong></div>
+ <input v-model="query" class="input" :placeholder="docker?'搜索项目或容器':'搜索 systemd 服务'" aria-label="筛选列表"/>
+ <div class="op-caption"><strong>{{docker?(embedded?'容器':'Compose 项目'):'服务'}}</strong></div>
  <div class="op-box op-scroll"><template v-for="(item,index) in entries" :key="item.id"><h4 v-if="docker&&item.group!==entries[index-1]?.group">{{item.group}}</h4>
  <button class="op-row" :class="{chosen:selected===item.id}" @click="selected=item.id"><span>{{item.label}}</span><small class="op-state" :class="stateColor(item.state)">{{item.state}}</small></button></template>
- <p v-if="!entries.length&&!error" class="op-note">{{loading?'正在读取…':supervisor&&!query?'暂无受管进程':'没有匹配的记录'}}</p></div>
+ <p v-if="!entries.length&&!error" class="op-note">{{loading?'正在读取…':'没有匹配的记录'}}</p></div>
  <p v-if="error" class="op-error" role="status">{{error}}</p>
  <template v-if="selected"><h3>{{entries.find(r=>r.id===selected)?.label??selected}}</h3><p v-if="details" class="op-note">{{details}}</p>
  <template v-if="!docker"><h3>服务配置文件</h3>
- <div v-if="configPaths.length" class="op-box"><button v-for="configPath in configPaths" :key="configPath" class="op-row" type="button" :aria-label="'在 SFTP 中查看 '+configPath" @click="emit('configFile',configPath)"><span>{{configPath}}</span><small>SFTP 查看</small></button></div>
+ <div v-if="configPaths.length" class="op-box">
+   <button v-for="configPath in configPaths" :key="configPath" class="op-row" type="button"
+     :aria-label="'在 SFTP 中查看 '+configPath"
+     @click="emit('configFile',configPath)">
+     <span>{{configPath}}</span><small>SFTP 查看</small>
+   </button>
+ </div>
  <p v-else :class="configError?'op-error':'op-note'" role="status">{{configError||(configLoading?'正在读取配置路径…':'未找到此服务的配置文件')}}</p></template>
- <div v-if="!supervisor" class="op-actions"><Select v-model="range" :options="rangeOptions" label="日志范围"/><Button size="sm" @click="follow=!follow">{{follow?'暂停跟踪':'开始跟踪'}}</Button></div>
- <pre v-if="!supervisor" ref="output" class="op-log">{{logs.join('\n')||'暂无日志'}}</pre></template>
+ <div class="op-actions"><Select v-model="range" :options="rangeOptions" label="日志范围"/><Button size="sm" @click="follow=!follow">{{follow?'暂停跟踪':'开始跟踪'}}</Button></div>
+ <pre ref="output" class="op-log">{{logs.join('\n')||'暂无日志'}}</pre></template>
  </template>
 </template>

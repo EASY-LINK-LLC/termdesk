@@ -7,6 +7,7 @@ import { terminalRootRequired } from '../../../../shared/ssh'
 import RootSessionNotice from '../RootSessionNotice.vue'
 import { read, errorText } from './client'
 import ToolHeader from './ToolHeader.vue'
+import NginxConfigDialog from './NginxConfigDialog.vue'
 import NginxManager from './NginxManager.vue'
 import ServiceManager from './ServiceManager.vue'
 import SoftwareConfig from './SoftwareConfig.vue'
@@ -95,11 +96,11 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
 
 <template>
   <template v-if="showManager && inventory && (product==='supervisor' || product==='docker')">
-    <ServiceManager v-if="visible" :key="session+product" :session="session" :product="product" :version="version!" :back-label="backLabel" :root="inventory.terminalRoot" :busy="submitting"
+    <ServiceManager v-if="visible" :config-open="configOpen||removeOpen" :key="session+product" :session="session" :product="product" :version="version!" :back-label="backLabel" :root="inventory.terminalRoot" :busy="submitting"
       @back="emit('back')" @refresh="emit('refresh')" @generate="configOpen=true" @versions="versionsOpen=true" @remove="reviewRemoval" @config-file="emit('configFile',$event)"/>
   </template>
   <template v-else-if="showManager && inventory">
-    <NginxManager :key="session" :session="session" :version="Object.values(installed)[0]" :root="inventory.terminalRoot" :visible="visible" @back="emit('back')" @refresh="emit('refresh')" @generate="configOpen=true" @remove="reviewRemoval"/>
+    <NginxManager :key="session" :session="session" :version="Object.values(installed)[0]" :root="inventory.terminalRoot" :visible="visible" @back="emit('back')" @refresh="emit('refresh')" @remove="reviewRemoval"/>
     <p v-if="error" class="op-error" role="alert">{{error}}</p>
   </template>
   <template v-else-if="!inventory">
@@ -111,13 +112,14 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
   <div class="software-form">
     <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
     <p v-else-if="inventory?.terminalRoot===null" class="op-note">请回到空闲终端后刷新权限。</p>
-    <div class="software-actions"><Button size="sm" @click="configOpen=true">生成配置</Button><Button v-if="Object.keys(installed).length" size="sm" :disabled="submitting||!inventory?.terminalRoot" @click="reviewRemoval">卸载…</Button></div>
+    <div v-if="product!=='docker'||Object.keys(installed).length" class="software-actions"><Button v-if="product!=='docker'" size="sm" @click="configOpen=true">生成配置</Button><Button v-if="Object.keys(installed).length" size="sm" :disabled="submitting||!inventory?.terminalRoot" @click="reviewRemoval">卸载…</Button></div>
     <p v-if="product==='docker'" class="op-note">包含 Docker Compose 插件</p>
     <p v-if="loading" class="op-note" role="status">正在同步官方软件源并查询版本…</p>
     <p v-if="inventoryError" class="op-error" role="status">{{inventoryError}}</p>
-    <section v-if="inventory"><h3>已装版本</h3>
+    <section v-if="inventory"><h3>安装状态</h3>
+        <p v-if="product==='docker' && !version && Object.keys(installed).length" class="op-note">仅安装组件，尚未安装 Docker 引擎</p>
         <div v-if="Object.keys(installed).length" class="op-box"><div v-for="(version,name) in installed" :key="name" class="package-line"><span>{{name}}</span><code>{{version}}</code></div></div>
-        <p v-else class="op-note">{{inventory.manager==='none'?'当前系统没有 APT 或 DNF':'包管理器中未安装'}}</p>
+        <p v-else class="op-note">{{inventory.manager==='none'?'当前系统没有 APT 或 DNF':'未安装'}}</p>
       </section>
     <template v-if="catalog">
       <label v-if="options.length">目标版本<Select v-model="selection" label="目标版本" :options="options" :disabled="submitting"/></label>
@@ -131,7 +133,8 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
     <p v-if="error" class="op-error" role="alert">{{error}}</p>
   </div>
   </template>
-  <SoftwareConfig v-if="visible&&configOpen" :product="product" @close="configOpen=false"/>
+  <NginxConfigDialog v-if="visible&&configOpen&&product==='nginx'" :session="session" @close="configOpen=false"/>
+  <SoftwareConfig v-else-if="visible&&configOpen" :key="session" :session="session" :root="inventory?.terminalRoot" :product="product" @close="configOpen=false"/>
   <Dialog :open="visible&&removeOpen" :title="'卸载 '+softwareNames[product]" description="选择要卸载的软件包。运行中的服务可能停止，包管理器会在终端列出受影响的依赖。" @update:open="removeOpen=false">
     <div class="software-remove"><label v-for="(version,name) in installed" :key="name"><input v-model="removal" type="checkbox" :value="name"/><span>{{name}}</span><code>{{version}}</code></label></div>
     <template #footer><Button @click="removeOpen=false">取消</Button><Button variant="destructive" :disabled="!inventory?.terminalRoot||!removal.length||submitting" @click="remove">确认卸载</Button></template>

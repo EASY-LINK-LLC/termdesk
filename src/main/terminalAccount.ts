@@ -102,9 +102,14 @@ printf '%s' "$inherit"`
 }
 
 const validFingerprint=(fp:unknown):fp is string=>typeof fp==='string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(fp)
+// EL 8 minimal installations can provide only the system Python interpreter.
+const keyInterpreter = `export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+python=$(command -v python3 || true)
+[ -n "$python" ] || python=/usr/libexec/platform-python
+[ -x "$python" ] || exit 39`
 export async function listAuthorizedAccountKeys(client:Client,user:string):Promise<AccountKeySnapshot> {
   if (!validLinuxUsername(user) || user==='root') throw new Error('请选择当前 SSH 登录的普通账户')
-  const {code,output}=await execute(client,'exec python3 -I - list '+user,Buffer.from(accountKeysProgram),160*1024)
+  const {code,output}=await execute(client,keyInterpreter+'\nexec "$python" -I - list '+user,Buffer.from(accountKeysProgram),160*1024)
   if(code!==0)throw new Error('无法读取账户的 authorized_keys，请检查文件权限及服务器上的 Python 3 和 ssh-keygen')
   const data=JSON.parse(output) as AccountKeySnapshot
   if(!data || !/^[a-f0-9]{64}$/.test(data.revision) || !Array.isArray(data.keys) || data.keys.length>512 ||
@@ -118,7 +123,7 @@ function accountKeySteps(user:string, keys:string[], change:AccountKeyChange) {
       keys.length!==change.fingerprints.length || !keys.every((key,i)=>change.fingerprints[i]==='SHA256:'+createHash('sha256').update(Buffer.from(key.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'')))
     throw new Error('公钥选择已变化，请刷新重新核对')
   const payload=Buffer.from(JSON.stringify({revision:change.revision,add:keys,remove:change.remove})).toString('base64')
-  return (mode:'check'|'apply'|'signers')=>(mode==='signers'?'':'runuser -u '+user+' -- ')+'python3 -I - '+mode+' '+user+" <<'TERMDESK_ACCOUNT_KEYS'\nREVIEWED_CHANGE = '"+payload+"'\n"+accountKeysProgram+'\nTERMDESK_ACCOUNT_KEYS'
+  return (mode:'check'|'apply'|'signers')=>(mode==='signers'?'':'runuser -u '+user+' -- ')+'"$python" -I - '+mode+' '+user+" <<'TERMDESK_ACCOUNT_KEYS'\nREVIEWED_CHANGE = '"+payload+"'\n"+accountKeysProgram+'\nTERMDESK_ACCOUNT_KEYS'
 }
 
 export function existingAccountScript(user: string, uid: string, keys: string[], admin: boolean, namespace: string, change?:AccountKeyChange) {
@@ -152,7 +157,7 @@ uid=${uid}
 namespace=${namespace}
 ${accountAdminRecords}
 if [ "$inherit" = yes ] && ! ${sudoRuleMatches}; then inherit=no; fi
-${steps ? '[ "$inherit" = '+(change!.adminEnabled?'yes':'no')+' ] || exit 36\n'+steps('check') : ''}
+${steps ? keyInterpreter+'\n[ "$inherit" = '+(change!.adminEnabled?'yes':'no')+' ] || exit 36\n'+steps('check') : ''}
 ${legacyDsa ? '[ "$inherit" = no ] || exit 35' : ''}
 ${admin ? 'if [ "$inherit" = no ]; then\n'+configureAdmin+'\nfi' : ''}
 ${steps ? '' : installKeyCommand(user,uid,keys.length)+' '+keyInput(keys)}

@@ -7,7 +7,7 @@ import { derive, minutes, password, seal, unseal, validateLegacy, type Sealed } 
 import { SecureNative, validKey, validPair, validStoredPair, type Pair, type HardwareKey } from './secureNative'
 import { parseRootPasswords, rootPasswordDocument, sameServer } from './hostRootPasswords'
 import { parseWorkspace, type Host } from '../shared/model'
-import { approvalExpired, keyRoles, validKeyName, maxWorkspaceKeys, type KeyTarget, WorkspacePasswordError, type SecurityState, type LockMinutes } from '../shared/security'
+import { approvalExpired, keyRoles, validKeyName, maxWorkspaceKeys, NEVER_LOCK, type KeyTarget, WorkspacePasswordError, type SecurityState, type LockMinutes } from '../shared/security'
 
 import { fidoDocument, parseFidoCredentials } from './fidoCredentials'
 
@@ -116,7 +116,9 @@ export class WorkspaceDatabase implements DocumentStore {
  private current(revision:number){if(revision!==this.revision)throw new Error('工作区已锁定或操作已取消');if(this.failure)throw new Error(this.failure)}
  private publish(){this.changed(this.status());return this.status()}
  assertUnlocked(){this.checkIdle();if(!this.dataKey||!this.snapshot)throw new Error('请先解锁工作区')}
- checkIdle(){if(this.dataKey&&this.snapshot&&Date.now()-this.activityTime>=this.snapshot.lockMinutes*60000)this.lock()}
+ // Only an authenticated workspace can opt out of automatic locking.
+ get autoLockDisabled(){return !!this.dataKey&&this.snapshot?.lockMinutes===NEVER_LOCK}
+ checkIdle(){if(this.dataKey&&this.snapshot&&!this.autoLockDisabled&&Date.now()-this.activityTime>=this.snapshot.lockMinutes*60000)this.lock()}
  activity(){this.checkIdle();if(this.dataKey)this.activityTime=Date.now()}
  cancel(){this.controller.abort();this.controller=new AbortController();this.revision++}
  lock(){this.cancel();this.dataKey?.fill(0);this.dataKey=undefined;return this.publish()}
@@ -282,7 +284,12 @@ export class WorkspaceDatabase implements DocumentStore {
    try{return this.enter(key)}finally{key.fill(0)}
   })
  }
- setLockMinutes(value:unknown){return this.serialize(async()=>{this.assertUnlocked();this.save({...this.snapshot!,lockMinutes:minutes(value)},this.dataKey!);this.activity();return this.publish()})}
+ setLockMinutes(value:unknown){return this.serialize(async()=>{
+  this.assertUnlocked()
+  this.save({...this.snapshot!,lockMinutes:minutes(value)},this.dataKey!)
+  this.activityTime=Date.now()
+  return this.publish()
+ })}
  // Build the full replacement off to the side. Nothing in the active session
  // changes until the database has been written and read back successfully.
  private async rotate(revision:number,next:string|Pair,names?:string[],signal?:AbortSignal,primaryVacant=false) {

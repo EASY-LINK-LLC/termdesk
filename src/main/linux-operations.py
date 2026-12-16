@@ -1,5 +1,7 @@
 # Sent to an isolated Python interpreter on the selected SSH host.
 import configparser
+import fcntl
+import hashlib
 import glob
 import heapq
 import stat
@@ -71,48 +73,8 @@ def contents(path):
     with open(path) as stream:
         return stream.read()
 
-def network():
-    interfaces = []
-    for line in contents("/proc/net/dev").splitlines()[2:]:
-        name, values = line.rsplit(":", 1)
-        name = name.strip()
-        try:
-            index = int(contents("/sys/class/net/" + name + "/ifindex"))
-        except FileNotFoundError:
-            continue
-        nums = values.split()
-        interfaces.append(dict(name=name, index=index, rx=nums[0], tx=nums[8]))
-    routes = []
-    for line in contents("/proc/net/route").splitlines()[1:]:
-        parts = line.split()
-        if parts[1] == "00000000" and parts[7] == "00000000" and int(parts[3],16) & 1:
-            routes.append((int(parts[6]),parts[0]))
-    if not routes and os.path.exists("/proc/net/ipv6_route"):
-        for line in contents("/proc/net/ipv6_route").splitlines():
-            parts=line.split()
-            if parts[0]=="0"*32 and parts[1]=="00" and int(parts[8],16)&1 and not int(parts[8],16)&0x200:
-                routes.append((int(parts[5],16),parts[9]))
-    return dict(time=time.monotonic(), interfaces=interfaces, defaultName=min(routes)[1] if routes else "")
-
-def mounts():
-    rows = []
-    for line in contents("/proc/self/mountinfo").splitlines():
-        left, right = line.split(" - ",1)
-        fstype = right.split()[0]
-        if fstype in ("proc","sysfs","devpts","cgroup","cgroup2","debugfs","tracefs","squashfs","tmpfs","devtmpfs","mqueue","nsfs","autofs"):
-            continue
-        path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1],8)), left.split()[4])
-        if not os.path.isdir(path): continue
-        try: st = os.statvfs(path)
-        except OSError: continue
-        if st.f_blocks:
-            rows.append(dict(path=path,total=st.f_blocks*st.f_frsize,
-                        used=(st.f_blocks-st.f_bfree)*st.f_frsize,
-                        inodes=round(100*(st.f_files-st.f_ffree)/st.f_files) if st.f_files else 0))
-    return rows
-
-def docker(*args):
-    return run(["docker", "--host", "unix:///var/run/docker.sock", *args])
+def docker(*args, timeout=12):
+    return run(["docker", "--host", "unix:///var/run/docker.sock", *args], timeout=timeout)
 
 def firewall_manager():
     available = [name for name, binary in (("ufw", "ufw"), ("firewalld", "firewall-cmd")) if shutil.which(binary)]
@@ -372,26 +334,38 @@ def protect_ssh(fw):
     run(["firewall-offline-cmd", "--zone=" + zone, "--query-rich-rule=" + rule])
 
 
+def supervisor_config():
+    for path in ("/etc/supervisord.conf", "/etc/supervisor/supervisord.conf"):
+        if os.path.isfile(path):
+            return path
+    raise ValueError("未找到 Supervisor 系统配置文件")
+
+
+def supervisor_read(path):
+    parser = configparser.RawConfigParser(strict=False, inline_comment_prefixes=(";", "#"))
+    if not os.path.isfile(path) or os.path.getsize(path) > 4 * 1024 * 1024:
+        raise ValueError("无法读取 Supervisor 配置文件")
+    with open(path, encoding="utf-8") as stream:
+        parser.read_file(stream)
+    return parser
+
+
+def supervisor_patterns(config, main):
+    base = os.path.dirname(config)
+    for pattern in main.get("include", "files", fallback="").split():
+        yield os.path.normpath(os.path.join(base, pattern.replace("%(here)s", base)))
+
+
 def supervisor_sources(config):
     # supervisorctl reports group:process. Use the program's configured process naming scheme.
-    def read_config(path):
-        parser = configparser.RawConfigParser(strict=False, inline_comment_prefixes=(";", "#"))
-        if not os.path.isfile(path) or os.path.getsize(path) > 4 * 1024 * 1024:
-            raise ValueError("无法读取 Supervisor 配置文件")
-        with open(path, encoding="utf-8") as stream:
-            parser.read_file(stream)
-        return parser
-
-    main = read_config(config)
-    base = os.path.dirname(config)
+    main = supervisor_read(config)
     files = [config]
-    for pattern in main.get("include", "files", fallback="").split():
-        pattern = pattern.replace("%(here)s", base)
-        files.extend(sorted(glob.glob(os.path.join(base, pattern))))
+    for pattern in supervisor_patterns(config, main):
+        files.extend(sorted(glob.glob(pattern)))
 
     programs, groups = {}, {}
     for path in dict.fromkeys(files):
-        parser = main if path == config else read_config(path)
+        parser = main if path == config else supervisor_read(path)
         for section in parser.sections():
             kind, _, name = section.partition(":")
             if not name:
@@ -423,13 +397,199 @@ def supervisor_sources(config):
     return sources
 
 
+def write_supervisor_config(data):
+    if os.geteuid() != 0:
+        raise ValueError("写入 Supervisor 配置需要 root 权限")
+    text = data.get("text")
+    if not isinstance(text, str) or len(text) > 65536 or "\0" in text:
+        raise ValueError("Supervisor 配置无效或过长")
+    parser = configparser.RawConfigParser(inline_comment_prefixes=(";", "#"))
+    try:
+        parser.read_string(text)
+        sections = parser.sections()
+        if len(sections) != 1 or not re.fullmatch(r"program:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", sections[0]) or parser.defaults():
+            raise ValueError("请配置单个 Supervisor 程序")
+        section = sections[0]
+        if not all(parser.get(section, key, fallback="").strip() for key in ("command", "directory", "user", "stdout_logfile")):
+            raise ValueError("请补全 Supervisor 必填配置")
+        if any(re.search(r"\{\{|\}\}|\$\{", value) for value in parser[section].values()):
+            raise ValueError("请填写所有占位符")
+        config = supervisor_config()
+        main = supervisor_read(config)
+        patterns = list(supervisor_patterns(config, main))
+        filename = data.get("filename", "")
+        if not isinstance(filename, str):
+            raise ValueError("配置文件名无效")
+        stem = re.sub(r"\.(conf|ini)$", "", filename, flags=re.I) if filename else section[8:]
+        if (not re.fullmatch(r"[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff-]*", stem)
+                or ".." in stem or stem.lower().endswith((".", ".conf", ".ini")) or len(stem.encode("utf-8")) > 250):
+            raise ValueError("配置文件名无效，请检查长度并移除路径或多余的扩展名")
+        targets = {os.path.join(folder, stem + suffix[1:])
+                   for folder, suffix in map(os.path.split, patterns)
+                   if suffix in ("*.conf", "*.ini") and not glob.has_magic(folder) and "%(" not in folder}
+        if len(targets) != 1:
+            raise ValueError("无法确定唯一的 Supervisor 配置目录，请检查 [include] 的 *.conf 或 *.ini 规则")
+        path = targets.pop()
+        folder = os.path.dirname(path)
+        if not os.path.isdir(folder):
+            raise ValueError("Supervisor 配置目录不存在：" + folder)
+        if os.path.realpath(path) == os.path.realpath(config):
+            raise ValueError("不能覆盖 Supervisor 主配置文件")
+        # Serialize TermDesk writers and check the current include set before replacing anything.
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            if section in main or any(section in supervisor_read(other) for pattern in patterns
+                                      for other in glob.glob(pattern) if other != path):
+                raise ValueError("其他配置文件已定义同名程序，请修改程序名称")
+            return install_supervisor_file(path, section, text.encode("utf-8"), data.get("revision"))
+        finally:
+            os.close(directory)
+    except (configparser.Error, UnicodeError):
+        raise ValueError("无法解析 Supervisor 配置，请检查 INI 格式和文件编码")
+
+
+def supervisor_document(path):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("拒绝读写链接或非常规文件")
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("服务器配置已变化，请重新打开")
+        previous = stream.read(4 * 1024 * 1024 + 1)
+    if len(previous) > 4 * 1024 * 1024:
+        raise ValueError("Supervisor 配置文件过大")
+    token = hashlib.sha256(os.fsencode(path) + b"\0" + previous).hexdigest()
+    return info, previous, token
+
+
+def supervisor_file(kind, data):
+    updating = kind == "updateSupervisorConfig"
+    if updating and os.geteuid() != 0:
+        raise ValueError("修改 Supervisor 配置需要 root 权限")
+    try:
+        # Resolve the selected process on the host, including groups and custom filenames.
+        config = supervisor_config()
+        path = supervisor_sources(config).get(data.get("process"))
+        if not path or path != data.get("path"):
+            raise ValueError("进程对应的配置文件已变化，请刷新受管进程列表")
+        directory = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if updating:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+            info, previous, token = supervisor_document(path)
+            original = previous.decode("utf-8")
+            if len(original) > 65536 or "\0" in original:
+                raise ValueError("文件过大或含空字符，请使用 SFTP 查看")
+            if not updating:
+                return dict(text=original, revision=token)
+            if data.get("revision") != token:
+                raise ValueError("服务器配置已变化，请重新打开文件后再修改")
+            text = data.get("text")
+            if not isinstance(text, str) or not text.strip() or len(text) > 65536 or "\0" in text:
+                raise ValueError("Supervisor 配置无效或过长")
+            before, after = (configparser.RawConfigParser(inline_comment_prefixes=(";", "#")) for _ in range(2))
+            before.read_string(original)
+            after.read_string(text)
+            if set(before.sections()) != set(after.sections()) or before.defaults() != after.defaults():
+                raise ValueError("请保留原文件的配置节和默认设置")
+            for section in after.sections():
+                if not section.startswith(("program:", "eventlistener:", "fcgi-program:")):
+                    if dict(before[section]) != dict(after[section]):
+                        raise ValueError("此处只能修改受管进程配置")
+                    continue
+                for key in ("command", "user", "directory", "stdout_logfile"):
+                    if (key == "command" or before[section].get(key)) and not after[section].get(key, "").strip():
+                        raise ValueError("请填写 " + section + " 的 " + key)
+                for key, value in after[section].items():
+                    if value != before[section].get(key) and re.search(r"\{\{|\}\}|\$\{", value):
+                        raise ValueError("请填写所有占位符")
+            if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+                text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+            return publish_supervisor_file(path, text.encode("utf-8"), info)
+        finally:
+            os.close(directory)
+    except (configparser.Error, UnicodeError):
+        raise ValueError("无法解析 Supervisor 配置，请检查 INI 格式和 UTF-8 编码")
+
+
+def install_supervisor_file(path, section, content, revision):
+    existing = None
+    if os.path.lexists(path):
+        existing, _, token = supervisor_document(path)
+        if supervisor_read(path).sections() != [section]:
+            raise ValueError("同名文件包含其他配置，不能覆盖")
+        if revision is None:
+            return dict(written=False, path=path, revision=token)
+        if revision != token:
+            raise ValueError("服务器配置已变化，请重新确认覆盖")
+    elif revision is not None:
+        raise ValueError("服务器配置已变化，请重新检查目标文件")
+    return publish_supervisor_file(path, content, existing)
+
+
+def publish_supervisor_file(path, content, existing):
+    # Stage outside the include glob and publish only the complete file.
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".termdesk-", delete=False) as stream:
+        temp = stream.name
+        try:
+            stream.write(content)
+            stream.flush()
+            if existing:
+                os.fchown(stream.fileno(), existing.st_uid, existing.st_gid)
+                os.fchmod(stream.fileno(), stat.S_IMODE(existing.st_mode) & 0o777)
+            os.fsync(stream.fileno())
+            if existing:
+                current = os.lstat(path)
+                if (current.st_ino, current.st_ctime_ns) != (existing.st_ino, existing.st_ctime_ns):
+                    raise ValueError("服务器配置已变化，请重新确认覆盖")
+                os.replace(temp, path)
+            else:
+                os.link(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+    return dict(written=True, path=path)
+
+
+def supervisor_log_paths(config):
+    # Use the running daemon's paths (including AUTO and per-instance logs).
+    # Only a local socket refers to files on this SSH host.
+    paths = {}
+    try:
+        from supervisor.options import ClientOptions
+        options = ClientOptions()
+        options.realize(args=["-c", config, "status"])
+        if not options.serverurl.startswith("unix://"):
+            return paths
+        for item in options.getServerProxy().supervisor.getAllProcessInfo():
+            name = item["name"]
+            if item["group"] != name:
+                name = item["group"] + ":" + name
+            paths[name] = {stream: item.get(stream + "_logfile") or "" for stream in ("stdout", "stderr")}
+    except (Exception, SystemExit):
+        # The packaged supervisorctl may run in a different Python environment.
+        return {}
+    return paths
+
+
+def supervisor_log_tail(path):
+    # Never change permissions or open a device, pipe or symlink for a log poll.
+    if not os.path.isabs(path) or not stat.S_ISREG(os.lstat(path).st_mode):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        stream.seek(max(0, info.st_size - 65536))
+        return stream.read(65536).decode("utf-8", errors="replace").rstrip("\n")
+
+
 def supervisor_services():
     if not shutil.which("supervisorctl"):
         raise ValueError("远端未安装 supervisorctl")
-    config = next((p for p in ("/etc/supervisord.conf", "/etc/supervisor/supervisord.conf")
-                   if os.path.isfile(p)), None)
-    if not config:
-        raise ValueError("未找到 Supervisor 系统配置文件")
+    config = supervisor_config()
     # A stopped or failed process makes supervisorctl status exit with code 3.
     try:
         output = run(["supervisorctl", "-c", config, "status"], accepted=(0, 3))
@@ -451,9 +611,53 @@ def supervisor_services():
         sources = supervisor_sources(config)
     except (OSError, ValueError, configparser.Error):
         sources = {}
+    logs = supervisor_log_paths(config) if rows else {}
     for row in rows:
         row["config"] = sources.get(row["name"], "")
+        if row["name"] in logs:
+            row["logs"] = logs[row["name"]]
     return rows
+
+
+def supervisor_process(kind, data):
+    name = data.get("process")
+    # supervisorctl treats "all" and "group:*" as bulk operations.
+    if (not isinstance(name, str) or len(name) > 512 or name == "all" or
+            not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?", name)):
+        raise ValueError("请选择单个 Supervisor 进程")
+    if kind == "supervisorLog":
+        stream = data.get("stream")
+        if stream not in ("stdout", "stderr"):
+            raise ValueError("未知日志类型")
+        if data.get("logFile") == "":
+            return ""
+        if data.get("logFile"):
+            try:
+                text = supervisor_log_tail(data["logFile"])
+                if text is not None:
+                    return text
+            except OSError:
+                pass  # Rotated or inaccessible: ask Supervisor under the same account.
+        try:
+            output = run(["supervisorctl", "-c", supervisor_config(), "tail", "-65536", name, stream])
+        except CommandError as exc:
+            if "no log file" in str(exc).lower():
+                return ""
+            raise
+        return output.rstrip("\n")
+
+    if os.geteuid() != 0:
+        raise ValueError("管理 Supervisor 进程需要 root 权限")
+    action = data.get("action")
+    if action not in ("start", "stop", "restart"):
+        raise ValueError("未知进程操作")
+    ctl = ["supervisorctl", "-c", supervisor_config()]
+    status = run(ctl + ["status", name], accepted=(0, 3)).split(None, 2)
+    allowed = ("STOPPED", "EXITED", "FATAL") if action == "start" else ("RUNNING",)
+    if len(status) < 2 or status[0] != name or status[1] not in allowed:
+        raise ValueError("进程状态已变化，请刷新后重试")
+    run(ctl + [action, name], timeout=100)
+    return True
 
 
 SERVICE_NAMES = {"docker": ("docker",), "supervisor": ("supervisor", "supervisord")}
@@ -495,13 +699,19 @@ def manage_service(kind, data):
     if kind == "serviceOverview":
         return service_status(product)
     action = data.get("action")
-    if action not in ("start", "stop", "restart"):
+    if action not in ("start", "stop", "restart") and not (product == "supervisor" and action == "reload"):
         raise ValueError("未知服务操作")
     if os.geteuid() != 0:
         raise ValueError("请在当前终端切换到 root 后刷新")
     info = service_status(product)
     if info["state"] != ("stopped" if action == "start" else "running"):
         raise ValueError("服务状态已变化，请刷新后重试")
+    if action == "reload":
+        # supervisorctl reload restarts the daemon. Only apply changed process groups.
+        ctl = ["supervisorctl", "-c", supervisor_config()]
+        run(ctl + ["reread"])
+        run(ctl + ["update"], timeout=100)
+        return True
     manager = info["manager"]
     if manager.startswith("/etc/init.d/"):
         run([manager, action], timeout=100)
@@ -515,7 +725,50 @@ def manage_service(kind, data):
     return True
 
 
+def database_metrics(data):
+    product, cid = data.get("product"), data.get("id")
+    if os.geteuid() != 0 or product not in ("mysql", "postgresql", "redis") or not re.fullmatch(r"[a-f0-9]{64}", cid or ""):
+        raise ValueError("请在 root 终端选择数据库实例")
+    identity = '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.termdesk.database"}}|{{.State.Status}}'
+    if docker("inspect", "--type", "container", "--format", identity, cid).strip() != f"{cid}|/termdesk-{product}|{product}|running":
+        raise ValueError("数据库容器已变化或未运行，请刷新")
+    # Fixed read-only probes. Credentials are expanded exclusively inside the container.
+    if product == "mysql":
+        query = ("SELECT VARIABLE_VALUE, @@max_connections, @@global.read_only, "
+                 "(SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name NOT IN "
+                 "('mysql','sys','information_schema','performance_schema')) "
+                 "FROM performance_schema.global_status WHERE VARIABLE_NAME='Threads_connected'")
+        command = 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -h127.0.0.1 -uroot -NBe "$1"'
+    elif product == "postgresql":
+        query = ("SELECT count(*) FILTER (WHERE backend_type='client backend'), "
+                 "current_setting('max_connections'), pg_is_in_recovery()::int, "
+                 "(SELECT count(*) FROM pg_database WHERE NOT datistemplate) FROM pg_stat_activity")
+        command = 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -X -w -h 127.0.0.1 -U postgres -d postgres -Atq -c "$1"'
+    else:
+        query = ""
+        command = 'REDISCLI_AUTH="$REDIS_PASSWORD" exec redis-cli --raw INFO'
+    try:
+        output = docker("exec", cid, "sh", "-ec", command, "probe", query)
+        if product == "redis":
+            fields = dict(line.split(":", 1) for line in output.splitlines() if ":" in line)
+            return {name: int(fields[name]) for name in ("connected_clients", "used_memory", "aof_enabled", "evicted_keys")}
+        values = output.strip().replace("|", " ").split()
+        if len(values) == 4:
+            return dict(zip(("connections", "limit", "readonly" if product == "mysql" else "recovery", "databases"), map(int, values)))
+    except (ValueError, KeyError):
+        pass
+    raise ValueError("无法读取运行指标，请检查容器健康状态和数据库凭据")
+
+
 def handle(kind, data):
+    if kind == "databaseMetrics":
+        return database_metrics(data)
+    if kind in ("supervisorProcessAction", "supervisorLog"):
+        return supervisor_process(kind, data)
+    if kind in ("readSupervisorConfig", "updateSupervisorConfig"):
+        return supervisor_file(kind, data)
+    if kind == "writeSupervisorConfig":
+        return write_supervisor_config(data)
     if kind in ("serviceOverview", "serviceAction"):
         return manage_service(kind, data)
     if kind == "apply" and data.get("enable") is True:
@@ -534,8 +787,6 @@ def handle_request(kind, data, guard=None):
     if kind == "tuningLimits": return limits_info(data)
     if kind == "applyTuning": return apply_tuning(data)
     if kind == "setZoneTarget": return set_zone_target(data)
-    if kind == "network": return network()
-    if kind == "mounts": return mounts()
     if kind == "directories":
         path = data["path"]
         if not isinstance(path,str) or not path.startswith("/") or len(path)>4096: raise ValueError("目录无效")
@@ -593,20 +844,37 @@ def handle_request(kind, data, guard=None):
         if minutes not in (15,60,1440): raise ValueError("时间范围无效")
         return run(["journalctl","--no-pager","-o","short-iso","-n","100","--since",str(minutes)+" minutes ago","--unit="+data["unit"]]).splitlines()
     if kind == "containers":
-        fmt='{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Label "com.docker.compose.project"}}'
+        fmt='{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}'
         rows=[]
-        for line in docker("ps","-a","--format",fmt).splitlines():
-            cid,name,image,state,project=line.split("|",4)
-            rows.append(dict(id=cid,name=name,image=image,state=state,project=project or "独立容器"))
-        return sorted(rows,key=lambda r:(r["project"],not r["state"].startswith(("Exited","Restarting")),r["name"]))
-    if kind == "logs":
-        cid=data["id"]
-        if not re.fullmatch(r"[a-f0-9]{12,64}",cid) or data["lines"] not in (50,100,200): raise ValueError("容器参数无效")
-        info=json.loads(docker("inspect","--format","{{json .State}}",cid))
-        restarts=int(docker("inspect","--format","{{.RestartCount}}",cid))
+        for line in docker("ps","-a","--no-trunc","--format",fmt).splitlines():
+            cid,name,image,state,status,project=line.split("|",5)
+            rows.append(dict(id=cid,name=name,image=image,state=state,status=status,project=project or "独立容器"))
+        return sorted(rows,key=lambda r:(r["project"],r["name"]))
+    if kind in ("dockerContainerAction", "logs"):
+        cid=data.get("id")
+        if not isinstance(cid, str) or not re.fullmatch(r"[a-f0-9]{64}",cid):
+            raise ValueError("请刷新后选择 Docker 容器")
+        if kind == "dockerContainerAction":
+            if os.geteuid() != 0:
+                raise ValueError("管理 Docker 容器需要 root 权限")
+            action=data.get("action")
+            if action not in ("start", "stop", "restart"):
+                raise ValueError("未知容器操作")
+        elif data.get("lines") not in (50,100,200):
+            raise ValueError("请选择日志行数")
+        fmt="{{.Id}}|{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}"
+        actual,state,exit_code,restarts=docker("inspect","--type","container","--format",fmt,cid).strip().split("|")
+        if actual != cid:
+            raise ValueError("容器已变化，请刷新列表")
+        if kind == "dockerContainerAction":
+            allowed={"start":("created","exited"), "stop":("running","restarting"), "restart":("running",)}
+            if state not in allowed[action]:
+                raise ValueError("容器状态已变化，请刷新后重试")
+            docker(action,cid,timeout=100)
+            return True
         # Docker routes container stderr to the CLI's stderr.
         output=run(["docker","--host","unix:///var/run/docker.sock","logs","--timestamps","--tail",str(data["lines"]),cid],combined=True)
-        return dict(lines=output[-200000:].splitlines(),exit=info["ExitCode"],restarts=restarts)
+        return dict(lines=output[-200000:].splitlines(),exit=int(exit_code),restarts=int(restarts),running=state=="running")
     if kind=="firewall": return firewall_status(allow_terminal=True)
     if kind=="apply":
         fw=firewall_status()

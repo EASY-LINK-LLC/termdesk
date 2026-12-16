@@ -1,5 +1,9 @@
 import type { Client, ClientChannel } from 'ssh2'
+import { isDockerDatabase } from '../shared/dockerDatabase'
+import { inspectSite, nginxFilename } from '../shared/nginxSiteConfig'
+import { previewSupervisorConfig, supervisorFilenameError } from '../shared/supervisorConfig'
 import program from './linux-operations.py?raw'
+import metricsProgram from './linux-metrics.py?raw'
 import nginxProgram from './linux-nginx.py?raw'
 import tuningProgram from './linux-tuning.py?raw'
 import softwareProgram from './linux-software.py?raw'
@@ -9,22 +13,82 @@ import { isZoneTarget, parseRule, type OpsResponse, type OpsInput, type OpsKind 
 
 const pythonCommand = (program:string) => "exec python3 -I -c '" + program.replaceAll("'", "'\\''") + "'"
 export const operationCommand = pythonCommand(program)
+const metricsCommand = pythonCommand(metricsProgram+'\nmetrics_main()')
 const nginxCommand = pythonCommand(nginxProgram)
-const tuningCommand = pythonCommand(tuningProgram+'\n'+program)
+const tuningCommand = pythonCommand(metricsProgram+'\n'+tuningProgram+'\n'+program)
 const softwareCommand = pythonCommand(officialSources+'\n'+softwareProgram)
-const supported = new Set(['serviceOverview','serviceAction','nginxOverview','nginxAction','tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','network','mounts','directories','services','supervisorServices','unitConfig','journal','containers','logs','firewall','apply','setZoneTarget'])
+const supported = new Set(['serviceOverview','serviceAction','readSupervisorConfig','updateSupervisorConfig','writeSupervisorConfig','nginxOverview','nginxAction','nginxSiteRead','nginxSiteWrite','tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','performance','network','mounts','directories','services','supervisorProcessAction','supervisorLog','supervisorServices','unitConfig','journal','containers','databaseMetrics','dockerContainerAction','logs','firewall','apply','setZoneTarget'])
 export function isOpsKind(value:unknown):value is OpsKind {
-  return typeof value==='string' && (supported.has(value) || value==='softwareInstall' || value==='softwareRemove' || value==='dockerDatabase')
+  return typeof value==='string' && (supported.has(value) || value==='stopManagedLog' || value==='softwareInstall' || value==='softwareRemove' || value==='dockerDatabase')
 }
-export function requestBody(kind: OpsKind, input: unknown) {
+export function requestBody(kind: OpsKind, input: unknown, logFile?:string) {
   if (!supported.has(kind)) throw new Error('未知运维工具')
+  if (kind === 'databaseMetrics') {
+    const {id,product}=(input??{}) as Partial<OpsInput['databaseMetrics']>
+    if(!isDockerDatabase(product) || typeof id!=='string' || !/^[a-f0-9]{64}$/.test(id))throw new Error('请刷新数据库实例')
+    return JSON.stringify({kind,input:{id,product}})
+  }
+  if (kind === 'dockerContainerAction' || kind === 'logs') {
+    const {id,action,lines}=(input??{}) as Partial<OpsInput['dockerContainerAction'] & OpsInput['logs']>
+    if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))throw new Error('请刷新后选择 Docker 容器')
+    if(kind==='logs'){
+      if(lines!==50 && lines!==100 && lines!==200)throw new Error('请选择日志行数')
+      return JSON.stringify({kind,input:{id,lines}})
+    }
+    if(action!=='start' && action!=='stop' && action!=='restart')throw new Error('未知容器操作')
+    return JSON.stringify({kind,input:{id,action}})
+  }
+  if (kind === 'supervisorProcessAction' || kind === 'supervisorLog') {
+    const {process,action,stream} = (input??{}) as Partial<OpsInput['supervisorProcessAction'] & OpsInput['supervisorLog']>
+    if(typeof process!=='string' || process.length>512 || process==='all' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?$/.test(process))
+      throw new Error('请选择单个 Supervisor 进程')
+    if(kind==='supervisorLog'){
+      if(stream!=='stdout' && stream!=='stderr')throw new Error('未知日志类型')
+      // Only the main process can supply a path from the last Supervisor inventory.
+      return JSON.stringify({kind,input:{process,stream,logFile}})
+    }
+    if(action!=='start' && action!=='stop' && action!=='restart')throw new Error('未知进程操作')
+    return JSON.stringify({kind,input:{process,action}})
+  }
+  if (kind === 'readSupervisorConfig' || kind === 'updateSupervisorConfig') {
+    const {process,path,text,revision} = (input??{}) as Partial<OpsInput['updateSupervisorConfig']>
+    if(typeof process!=='string' || !process || process.length>512 || /[\s\0]/.test(process) ||
+       typeof path!=='string' || !path.startsWith('/') || path.length>4096 || /[\r\n\0]/.test(path) || path.split('/').includes('..'))
+      throw new Error('请刷新受管进程列表后重新选择配置文件')
+    if(kind==='readSupervisorConfig')return JSON.stringify({kind,input:{process,path}})
+    if(typeof revision!=='string' || !/^[a-f0-9]{64}$/.test(revision))throw new Error('请重新读取服务器配置')
+    if(typeof text!=='string' || !text.trim() || text.length>65536 || text.includes('\0'))throw new Error('Supervisor 配置无效或超过 65536 个字符')
+    return JSON.stringify({kind,input:{process,path,text,revision}})
+  }
+  if (kind === 'writeSupervisorConfig') {
+    const {text,filename,revision} = (input??{}) as Partial<OpsInput['writeSupervisorConfig']>
+    const filenameError=supervisorFilenameError(filename)
+    if(filenameError)throw new Error(filenameError)
+    if (typeof text !== 'string' || text.length > 65536 || text.includes('\0')) throw new Error('Supervisor 配置无效或超过 65536 个字符')
+    const {file,issues} = previewSupervisorConfig(text)
+    if (!file) throw new Error(issues[0]?.message || '请完善 Supervisor 配置')
+    if (revision !== undefined && (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision))) throw new Error('请重新确认覆盖配置')
+    return JSON.stringify({kind,input:{text,filename,revision}})
+  }
   if (kind === 'serviceOverview' || kind === 'serviceAction') {
     const {product,action}=(input??{}) as Partial<OpsInput['serviceAction']>
     if(product!=='docker' && product!=='supervisor')throw new Error('未知系统服务')
-    if(kind==='serviceAction' && action!=='start' && action!=='stop' && action!=='restart')throw new Error('未知服务操作')
+    if(kind==='serviceAction' && action!=='start' && action!=='stop' && action!=='restart'
+      && !(product==='supervisor' && action==='reload'))throw new Error('未知服务操作')
     return JSON.stringify({kind,input:kind==='serviceOverview'?{product}:{product,action}})
   }
   if (kind === 'nginxOverview') return JSON.stringify({kind,input:{}})
+  if (kind === 'nginxSiteRead' || kind === 'nginxSiteWrite') {
+    const {path,text,revision}=(input??{}) as Partial<OpsInput['nginxSiteWrite']>
+    if(typeof path!=='string' || !path.startsWith('/') || path.length>4096 || /[\r\n\0]/.test(path)
+      || path.split('/').some(segment=>segment==='..'||segment==='.'))throw new Error('站点配置路径无效')
+    if(kind==='nginxSiteRead')return JSON.stringify({kind,input:{path}})
+    const name=path.split('/').pop()!
+    if(revision===undefined ? !name || nginxFilename(name)!==name : typeof revision!=='string'||!/^[a-f0-9]{64}$/.test(revision))
+      throw new Error('请检查文件名或重新读取站点配置')
+    if(typeof text!=='string'||inspectSite(text).issues.length)throw new Error('请补全站点配置')
+    return JSON.stringify({kind,input:{path,text,revision}})
+  }
   if (kind === 'nginxAction') {
     const action = (input as Partial<OpsInput['nginxAction']> | null)?.action
     if (!action || !['start','stop','restart','reload'].includes(action)) throw new Error('未知 Nginx 操作')
@@ -52,8 +116,10 @@ export function requestBody(kind: OpsKind, input: unknown) {
   if (body.length>8192) throw new Error('运维请求过长')
   return body
 }
-export function managedTerminalScript(kind:'containers'|'logs'|'supervisorServices'|'serviceAction'|'softwareInventory'|'applyTuning'|'tuningLimits'|'nginxOverview'|'nginxAction',input:unknown) {
-  const command = kind === 'serviceAction' || kind==='containers' || kind==='logs' || kind==='supervisorServices' ? operationCommand : kind === 'softwareInventory' ? softwareCommand : kind === 'nginxOverview' || kind === 'nginxAction' ? nginxCommand : tuningCommand
+export function managedTerminalScript(kind:'containers'|'databaseMetrics'|'dockerContainerAction'|'logs'|'supervisorProcessAction'|'supervisorLog'|'supervisorServices'|'readSupervisorConfig'|'updateSupervisorConfig'|'writeSupervisorConfig'|'serviceAction'|'softwareInventory'|'applyTuning'|'tuningLimits'|'nginxOverview'|'nginxAction'|'nginxSiteRead'|'nginxSiteWrite',input:unknown) {
+  const command = kind === 'softwareInventory' ? softwareCommand
+    : kind.startsWith('nginx') ? nginxCommand
+    : kind === 'applyTuning' || kind === 'tuningLimits' ? tuningCommand : operationCommand
   return command + " <<'TD_OPERATION_INPUT'\n" + requestBody(kind,input) + '\nTD_OPERATION_INPUT\n'
 }
 export function directoryScanScript(input:unknown) {
@@ -69,13 +135,15 @@ export function parseOperationResult<T>(output:string):T {
   return result.data
 }
 // Terminal permissions are attached by SshSessions after probing the interactive shell.
-type RemoteResponse = Omit<OpsResponse,'softwareInventory'|'tuning'> & {
+export type SupervisorRow=OpsResponse['supervisorServices'][number] & {logs?:Record<'stdout'|'stderr',string>}
+type RemoteResponse = Omit<OpsResponse,'softwareInventory'|'tuning'|'supervisorServices'> & {
+  supervisorServices:SupervisorRow[]
   softwareInventory:Omit<OpsResponse['softwareInventory'],'terminalRoot'>
   tuning:Omit<OpsResponse['tuning'],'root'>
 }
 
-export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unknown,signal:AbortSignal):Promise<RemoteResponse[K]> {
-  const body=requestBody(kind,input)
+export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unknown,signal:AbortSignal,logFile?:string):Promise<RemoteResponse[K]> {
+  const body=requestBody(kind,input,logFile)
   return new Promise((resolve,reject)=>{
     let channel:ClientChannel|undefined,finished=false,bytes=0
     const chunks:Buffer[]=[]
@@ -97,11 +165,12 @@ export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unkno
     }
     const cancel=()=>stop('操作已取消')
     const disconnect=()=>finish(new Error('SSH 连接已断开，请重新检查远端状态'))
-    const timer=setTimeout(()=>stop('读取超时，请检查远端状态'),kind==='softwareVersions'?480000:kind==='serviceAction'||kind==='applyTuning'||kind==='nginxAction'||kind==='directories'?120000:(kind==='apply'||kind==='setZoneTarget')?180000:45000)
+    const timer=setTimeout(()=>stop('读取超时，请检查远端状态'),kind==='performance'?10000:kind==='softwareVersions'?480000:kind==='serviceAction'||kind==='dockerContainerAction'||kind==='supervisorProcessAction'||kind==='applyTuning'||kind.startsWith('nginx')||kind==='directories'?120000:(kind==='apply'||kind==='setZoneTarget')?180000:45000)
     signal.addEventListener('abort',cancel,{once:true})
     client.once('close',disconnect)
     if(signal.aborted){cancel();return}
-    const command = kind==='nginxOverview'||kind==='nginxAction' ? nginxCommand
+    const command = kind==='performance'||kind==='network'||kind==='mounts' ? metricsCommand
+      : kind.startsWith('nginx') ? nginxCommand
       : kind==='softwareVersions'||kind==='softwareInventory' ? softwareCommand
       : ['tuning','tuningLimits','applyTuning'].includes(kind) ? tuningCommand : operationCommand
     client.exec(command,(err,stream)=>{

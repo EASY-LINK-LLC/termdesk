@@ -2,10 +2,10 @@
 import type { GroupRow } from '../../../shared/hostGroups'
 import { nextTick, onMounted, onBeforeUnmount, ref, watch, computed } from 'vue'
 import Firewall from './operations/Firewall.vue'
-import SoftwareManager from './operations/SoftwareManager.vue'
+import MachinePerformance from './operations/MachinePerformance.vue'
 import OperationsPanel from './operations/Panel.vue'
 import type {FirewallTemplate} from '../../../shared/operations'
-import { ShieldCheck, Wrench, Package, Fingerprint, Usb, ChevronDown, ChevronUp, RotateCw, Search, History, PanelRightClose, PanelRightOpen, CaseSensitive, Braces } from '@lucide/vue'
+import { Activity, ShieldCheck, Wrench, Fingerprint, Usb, ChevronDown, ChevronUp, RotateCw, Search, History, PanelRightClose, PanelRightOpen, CaseSensitive, Braces } from '@lucide/vue'
 import TerminalClipboardMenu from './TerminalClipboardMenu.vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -29,6 +29,8 @@ import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 import SshSigningDialog from './SshSigningDialog.vue'
 import LinuxUserCleanup from './LinuxUserCleanup.vue'
+import type { LinuxAccountResult } from '../../../shared/linuxAccount'
+import type { AccountTool, LoginTool } from './operations/accountToolNames'
 import LinuxAccountPanel from './LinuxAccountPanel.vue'
 import SnippetsPanel from './SnippetsPanel.vue'
 import { saveSnippet, snippetError, snippetsSupported, snippetsUnavailableReason } from '../snippets'
@@ -44,6 +46,7 @@ const selectedCredentialId = ref('')
 let autoAttempted=false
 let connectRevision=0,savedLoadRevision=0
 const portLoginTarget=ref('')
+const signingHost=ref<Host>()
 const needsFidoPin=ref(false), elevation=ref<ElevationStage>('closed'), canvas=ref<HTMLElement>(), pinField=ref<HTMLInputElement>(), sudoPin=ref('')
 const elevationRequest=ref<string|null>(null), confirmingRequest=ref<string|null>(null)
 const visibleElevation=computed(()=>props.active && paneVisible.value && !securityState.locked ? elevationRequest.value : null)
@@ -86,11 +89,18 @@ const toolTabs = [
   { id:'search', name:'终端搜索', icon:Search },
   { id:'history', name:'命令历史', icon:History },
   { id:'firewall', name:'防火墙快捷设置', icon:ShieldCheck },
+  { id:'performance', name:'机器性能', icon:Activity },
   { id:'ops', name:'运维工具', icon:Wrench },
-  { id:'software', name:'软件管理', icon:Package },
 ] as const
-const toolsOpen=ref(true), tool=ref<(typeof toolTabs)[number]['id']>('ops'),query=ref(''),caseSensitive=ref(false),searchResult=ref({resultIndex:-1,resultCount:0})
-const accountTool=ref<'init'|'cleanup'|null>(null)
+const defaultTool='performance'
+const toolsOpen=ref(true), tool=ref<(typeof toolTabs)[number]['id']>(defaultTool),query=ref(''),caseSensitive=ref(false),searchResult=ref({resultIndex:-1,resultCount:0})
+const accountTool=ref<AccountTool|null>(null)
+const loginPanels=ref<LoginTool[]>([])
+const accountRecovery=ref<LinuxAccountResult>()
+watch(sessionId,()=>{accountRecovery.value=undefined})
+watch(accountTool,id=>{
+ if(id && id!=='cleanup' && !loginPanels.value.includes(id))loginPanels.value.push(id)
+})
 const initializedHost = ref<Host>()
 function rememberInitializedLogin(username:string,port:number,finished:boolean) {
  const previous=connectionHost.value
@@ -182,7 +192,7 @@ function setState(value:SessionState,text:string){
  if(value==='idle'||value==='closed'||value==='error'){elevation.value='closed';sudoPin.value='';accountTool.value=null;resetHistory()}
  if(value==='connected' && previous!=='connected' && !props.sftpOnly){
    accountTool.value=null
-   tool.value='ops'
+   tool.value=defaultTool
    toolsOpen.value=true
    focusSearchPending=false
    void refreshHistory()
@@ -322,7 +332,7 @@ onMounted(async()=>{
   if(event.type==='account-shell-changed'){accountShellRevision.value++;return}
   if(event.type==='cleanup-command-ready'){focusTerminal();notify('请在当前 root 终端按回车执行已确认的用户清理','info');return}
   if(event.type==='state'){setState(event.state,event.message);if(event.state==='connected')void nextTick(()=>{if(!disposed&&paneVisible.value&&event.id===sessionId.value){fitTerminal();const element=document.activeElement;const ownsFocus=!element||element===document.body||Boolean(terminalElement.value?.contains(element))||Boolean(workspaceElement.value?.querySelector('.connection-setup')?.contains(element));if(props.active&&ownsFocus)term.focus()}})}
-  else if(event.type==='software-elevation'){elevationRequest.value=event.requestId}
+  else if(event.type==='software-elevation'){signingHost.value=event.target?{...connectionHost.value,...event.target}:undefined;elevationRequest.value=event.requestId}
   else if(event.type==='elevation'){sudoPin.value='';portLoginTarget.value=event.login??'';elevation.value=event.stage}
   else if(event.type==='fido-pin'){opened.value=false;needsFidoPin.value=true}
   else if(event.type==='data'){const bytes=Uint8Array.from(atob(event.data),c=>c.charCodeAt(0)),visible=activity.write(bytes);term.write(bytes,()=>{api?.ack(event.id,event.bytes);if(visible&&!disposed&&event.id===sessionId.value)emit('output')})}
@@ -353,22 +363,26 @@ defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
    <Transition name="terminal-drawer" @after-enter="focusSearch"><ResizableSidebar v-show="toolsOpen" side="right" aria-label="终端工具">
     <nav :style="{'--tool-index':toolTabs.findIndex(item=>item.id===tool)}" class="terminal-tool-tabs" aria-label="终端工具切换"><Button v-for="item in toolTabs" :key="item.id" variant="ghost" size="icon" :aria-label="item.name" :title="item.name" :aria-pressed="tool===item.id" :class="{selected:tool===item.id}" @click="accountTool=null;tool=item.id"><component :is="item.icon"/></Button></nav>
     <LinuxUserCleanup v-if="state==='connected' && accountTool==='cleanup'" :key="sessionId" :session-id="sessionId" :shell-revision="accountShellRevision" :address="connectionHost.address" :port="connectionHost.port" @back="accountTool=null"/>
-    <LinuxAccountPanel v-if="state==='connected'" v-show="accountTool==='init'" :key="sessionId" :shell-revision="accountShellRevision" :host="connectionHost" :session-id="sessionId" :visible="accountTool==='init' && toolsOpen && paneVisible" :vault-revision="vaultRevision" @back="accountTool=null" @port-saved="rememberSshPort" @login-saved="rememberInitializedLogin" @open-account="openAccountSession"/>
+    <template v-if="state==='connected'">
+     <LinuxAccountPanel v-for="id in loginPanels" v-show="accountTool===id" :recovery="accountRecovery?.recoveryTool===id?accountRecovery:undefined" @recovery="accountRecovery=$event" :tool="id" :key="sessionId+id" :shell-revision="accountShellRevision" :host="connectionHost" :session-id="sessionId" :visible="accountTool===id && toolsOpen && paneVisible" :vault-revision="vaultRevision" @back="accountTool=null" @port-saved="rememberSshPort" @login-saved="rememberInitializedLogin" @open-account="openAccountSession"/>
+    </template>
     <Transition v-if="!accountTool" name="terminal-panel" mode="out-in" @after-enter="focusSearch">
       <section v-if="tool==='firewall' && state==='connected'" :key="'firewall-'+sessionId" class="ops-panel firewall-panel" aria-label="防火墙快捷设置">
         <Firewall :visible="paneVisible && toolsOpen" :session="sessionId" :host="connectionHost.address" :templates="firewallTemplates??[]"/>
       </section>
-      <SoftwareManager @config-file="emit('configFile',$event)" v-else-if="tool==='software'&&state==='connected'" :key="'software-'+sessionId" :visible="paneVisible&&toolsOpen" :session="sessionId" @terminal="focusTerminal()"/>
-      <OperationsPanel @terminal="focusTerminal()" @file="emit('file',$event)" v-else-if="tool==='ops'&&state==='connected'" :key="sessionId" :session="sessionId" :visible="paneVisible&&toolsOpen" @config-file="emit('configFile',$event)" @account="accountTool=$event" @directory="emit('directory',$event)"/><p v-else-if="tool==='ops' || tool==='firewall' || tool==='software'" class="terminal-tool-hint">请先连接 SSH 终端</p><SnippetsPanel v-else-if="tool==='snippets'" key="snippets" :connected="state==='connected'" :selected-id="selectedSnippetId" @paste="pasteCommand"/><section v-else-if="tool==='search'" key="search" class="terminal-tool-panel"><form class="terminal-search" @submit.prevent="find()"><Search/><input ref="searchField" v-model="query" aria-label="搜索终端输出" :placeholder="`搜索终端 · ${shortcutLabel('F')}`" maxlength="256" @keydown.escape="toolsOpen=false;term.focus()" @keydown.enter.shift.prevent="find(true)"/><Button type="button" variant="ghost" size="icon-sm" aria-label="上一个匹配" :disabled="!query" @click="find(true)"><ChevronUp/></Button><Button type="submit" variant="ghost" size="icon-sm" aria-label="下一个匹配" :disabled="!query"><ChevronDown/></Button></form><div class="terminal-search-options"><Button variant="ghost" size="sm" :aria-pressed="caseSensitive" :class="{selected:caseSensitive}" @click="caseSensitive=!caseSensitive"><CaseSensitive/>区分大小写</Button><span role="status">{{query?(searchResult.resultCount?`${searchResult.resultIndex+1} / ${searchResult.resultCount}`:'无匹配'):''}}</span></div></section>
+      <MachinePerformance v-else-if="tool==='performance' && state==='connected'" :key="'performance-'+sessionId"
+        @file="emit('file',$event)" @directory="emit('directory',$event)"
+        :session="sessionId" :host="connectionHost.address" :visible="paneVisible && toolsOpen && !securityState.locked"/>
+      <OperationsPanel :recovery-tool="accountRecovery?.recoveryTool" @terminal="focusTerminal()" v-else-if="tool==='ops'&&state==='connected'" :key="sessionId" :session="sessionId" :visible="paneVisible&&toolsOpen" @config-file="emit('configFile',$event)" @account="accountTool=$event"/><p v-else-if="tool==='ops' || tool==='firewall' || tool==='performance'" class="terminal-tool-hint">请先连接 SSH 终端</p><SnippetsPanel v-else-if="tool==='snippets'" key="snippets" :connected="state==='connected'" :selected-id="selectedSnippetId" @paste="pasteCommand"/><section v-else-if="tool==='search'" key="search" class="terminal-tool-panel"><form class="terminal-search" @submit.prevent="find()"><Search/><input ref="searchField" v-model="query" aria-label="搜索终端输出" :placeholder="`搜索终端 · ${shortcutLabel('F')}`" maxlength="256" @keydown.escape="toolsOpen=false;term.focus()" @keydown.enter.shift.prevent="find(true)"/><Button type="button" variant="ghost" size="icon-sm" aria-label="上一个匹配" :disabled="!query" @click="find(true)"><ChevronUp/></Button><Button type="submit" variant="ghost" size="icon-sm" aria-label="下一个匹配" :disabled="!query"><ChevronDown/></Button></form><div class="terminal-search-options"><Button variant="ghost" size="sm" :aria-pressed="caseSensitive" :class="{selected:caseSensitive}" @click="caseSensitive=!caseSensitive"><CaseSensitive/>区分大小写</Button><span role="status">{{query?(searchResult.resultCount?`${searchResult.resultIndex+1} / ${searchResult.resultCount}`:'无匹配'):''}}</span></div></section>
     <section v-else-if="tool==='history'" key="history" class="terminal-tool-panel history-panel"><div class="terminal-search"><Search/><input v-model="historyFilter" aria-label="筛选命令历史" placeholder="搜索命令历史…" maxlength="256"/><Button variant="ghost" size="icon-sm" aria-label="刷新命令历史" title="读取远程已保存历史" :disabled="state!=='connected'||historyLoading" @click="refreshHistory"><RotateCw :class="{spinning:historyLoading}"/></Button></div><div class="terminal-history-list"><div v-for="(command,i) in visibleHistory" :key="i" class="command-row history-row" :class="{selected:expandedHistory===command,expanded:expandedHistory===command}"><button class="command-row-main history-command" :title="command" aria-description="单击展开完整命令，双击填入终端，不执行" :aria-expanded="expandedHistory===command" @click="expandedHistory=expandedHistory===command?'':command" @dblclick="pasteCommand(command)">{{command}}</button><div class="command-row-actions"><Button variant="ghost" size="sm" :aria-label="`保存命令片段 ${command}`" :title="snippetsSupported?'保存到 Snippets':snippetsUnavailableReason" :disabled="historySaveBusy||!snippetsSupported" @click.stop="$event.detail<2&&saveHistorySnippet(command)" @dblclick.stop>Save</Button><Button variant="ghost" size="sm" :aria-label="`填入历史命令 ${command}，不执行`" title="填入终端，不执行" :disabled="state!=='connected'" @click.stop="$event.detail<2&&pasteCommand(command)" @dblclick.stop>Paste</Button></div></div><p v-if="!visibleHistory.length&&(historyLoading||historyLoaded)" class="terminal-tool-hint">{{historyLoading?'正在读取…':historyFilter?'没有匹配的命令':'没有已保存的 Bash / Zsh 历史'}}</p></div></section>
    </Transition></ResizableSidebar></Transition>
   </div>
  </div>
- <SshSigningDialog :request-id="securityState.mode==='password'?visibleElevation:null" :container="canvas" :host="connectionHost"
+ <SshSigningDialog :request-id="securityState.mode==='password'?visibleElevation:null" :container="canvas" :host="signingHost??connectionHost"
    :busy="confirmingRequest!==null" :confirm-password="password=>answerElevation(false,password)" @cancel="answerElevation(true)" @close-auto-focus="restoreTerminalFocus"/>
  <Dialog :open="elevation!=='closed' && active" :container="canvas" :title-icon="elevation==='insert'?Usb:Fingerprint"
    :title="elevation==='insert'?'等待插入 YubiKey':elevation==='pin'?'输入 FIDO2 PIN':'等待触摸 YubiKey'"
-   :description="portLoginTarget ? portLoginTarget+' · 新端口登录验证' : connectionHost.username+'@'+connectionHost.address+' · 提权验证'" @update:open="!$event && answerSudoPin(true)" @close-auto-focus="restoreTerminalFocus">
+   :description="portLoginTarget ? portLoginTarget+' · 登录与提权验证' : connectionHost.username+'@'+connectionHost.address+' · 提权验证'" @update:open="!$event && answerSudoPin(true)" @close-auto-focus="restoreTerminalFocus">
   <form v-if="elevation==='pin'" class="form-stack" @submit.prevent="answerSudoPin()"><label>FIDO2 PIN<input ref="pinField" class="input" v-model="sudoPin" type="password" autocomplete="off" maxlength="63" required/></label><Button variant="primary" type="submit">验证</Button></form>
   <p v-else role="status">{{ elevation==='insert'?(portLoginTarget?'请插入初始化时所选的一把钥匙。':'请插入本次登录使用的钥匙。'):'请触摸钥匙上的金属触点。' }}</p>
  </Dialog>

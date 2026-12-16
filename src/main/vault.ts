@@ -173,10 +173,10 @@ export class Vault {
   })
  }
  // Commit the rotation record and the login binding in the same database write.
- saveRotatedRoot(sessionHost:Host, password:string, login?:InitializedLogin) {
+ saveRotatedRoot(sessionHost:Host, password:string|undefined, login?:InitializedLogin) {
   return this.serial(async () => {
    const db = this.database
-   if (!db || !password || !isSshHost(sessionHost)) throw new Error('无法保存主机 root 密码')
+   if (!db || (!password && !login) || !isSshHost(sessionHost)) throw new Error('无法保存主机 root 密码')
    const data = login ? await this.read() : undefined
    const workspace = parseWorkspace(JSON.parse(db.read('workspace-v1.json') ?? JSON.stringify(createEmptyWorkspace())))
    const temporary = sessionHost.id.startsWith('quick-')
@@ -188,9 +188,15 @@ export class Vault {
     workspace.hosts.push(host)
    }
    if (!host || !sameServer(sessionHost, host)) throw new Error('主机已删除或连接地址已更改')
-   const records = parseRootPasswords(db.read(rootPasswordDocument)).filter(item => item.hostId !== id)
-   records.push({hostId:id, address:host.address, port:login?.port ?? host.port, password})
-   const changes: Parameters<typeof db.writeDocuments>[0][number][] = [[rootPasswordDocument, JSON.stringify(records)]]
+   const records = parseRootPasswords(db.read(rootPasswordDocument))
+   const old = records.find(item=>item.hostId===id && sameServer(item,host))
+   const recovery = password ?? old?.password
+   const changes: Parameters<typeof db.writeDocuments>[0][number][] = []
+   if(recovery){
+    const updated=records.filter(item=>item.hostId!==id)
+    updated.push({hostId:id,address:host.address,port:login?.port??host.port,password:recovery})
+    changes.push([rootPasswordDocument,JSON.stringify(updated)])
+   }
    if (login && data) {
     host.port = login.port
     host.username = account(login.username)

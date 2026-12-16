@@ -1,3 +1,5 @@
+export const ALREADY_INITIALIZED = '此主机已执行过一键初始化，请使用对应的单独功能。'
+export type RecoveryTool = 'accounts'|'port'|'policy'|'password'
 export const ROOT_SESSION_REQUIRED = '请在当前终端切换到 root 后刷新'
 
 export function initialSshPort(current: number) {
@@ -21,28 +23,41 @@ export interface LinuxUserList {
   users: LinuxUser[]
 }
 
+export const rootPolicies = ['yes','prohibit-password','no'] as const
+export type RootPolicy = typeof rootPolicies[number]
+export function isRootPolicy(value:unknown): value is RootPolicy {
+  return rootPolicies.some(policy=>policy===value)
+}
 export type LinuxAccountInput = {
   username: string
   sudo: boolean
   credentialIds?: string[]
   credentialId?: string
 } & (
-  | { mode?: 'initialize'; port?: number; rootPassword: string }
+  | { mode?: 'initialize'; port?: number; rootPassword: string; rootPolicy?:RootPolicy }
+  | { mode:'initialize'; port?:number; rotateRoot:false; rootPassword?:never; rootPolicy?:RootPolicy }
+  | { mode:'bind'; port:number; rootPassword?:never; rootPolicy?:never }
+  | { mode:'maintenance'; oneClick?:true; port?:number; rootPassword?:string; rootPolicy?:RootPolicy; sudo:false }
   | { mode: 'terminal'; port?: number; rootPassword?: never }
-  | { mode: 'port'; port: number; rootPassword?: never; credentialId:string; sudo:false }
+  | { mode: 'port'; oneClick?:true; port: number; rootPassword?: never; credentialId:string; sudo:false }
 )
 
 export interface InitializedLogin { port:number; username:string; credentialIds:string[] }
 
 export interface LinuxAccountResult {
+  recoveryTool?: RecoveryTool
   portOnly?: boolean
+  maintenance?: boolean
+  rootPolicy?: RootPolicy
+  passwordSaved?: boolean
+  portSaved?: boolean
   port?: number
   detail?: string
   username: string
   sudo: boolean
   credentialId?: string
   credentialIds: string[]
-  pendingStep?: 'keys' | 'sudo' | 'port' | 'verify' | 'root' | 'save' | 'savePort' | 'finish'
+  pendingStep?: 'keys' | 'sudo' | 'port' | 'verify' | 'root' | 'save' | 'savePort' | 'finish' | 'policy'
   keyStatus: 'skipped' | 'installed' | 'retry'
 }
 

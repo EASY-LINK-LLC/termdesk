@@ -1,4 +1,5 @@
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,14 @@ spec.loader.exec_module(nginx)
 
 
 class NginxManagement(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        lock = patch.object(nginx, "LOCK_FILE", self.root / "test.lock")
+        lock.start()
+        self.addCleanup(lock.stop)
+
     def test_unavailable_systemd_or_missing_unit_blocks_service_actions(self):
         with patch.object(nginx.os, "geteuid", return_value=0), \
              patch.object(nginx.shutil, "which", side_effect=lambda name: "/usr/bin/" + name), \
@@ -84,3 +93,50 @@ add_header Example 'a; b { c }';
                 with self.assertRaises(ValueError):
                     nginx.operation("nginxAction", {"action": invalid})
             run.assert_not_called()
+
+    def test_create_edit_conflict_and_rollback(self):
+        sites = self.root / "conf.d"
+        sites.mkdir()
+        path = sites / "api.conf"
+        text = "server { listen 80; server_name api.example; }"
+        def probe(args):
+            self.assertEqual(args, ["nginx", "-T"])
+            dump = f"# configuration file {self.root}/nginx.conf:\nhttp {{ include conf.d/*.conf; }}\n"
+            for file in sites.glob("*.conf"):
+                raw = file.read_text()
+                if "broken" in raw:
+                    raise ValueError("invalid directive")
+                dump += f"# configuration file {file}:\n{raw}\n"
+            return SimpleNamespace(stdout=dump, stderr="")
+        def write(content, **kwargs):
+            return nginx.manage_site("nginxSiteWrite", dict(path=str(path), text=content, **kwargs), ["nginx"])
+        with patch.object(nginx, "run", side_effect=probe):
+            with self.assertRaisesRegex(ValueError, "回滚"):
+                write("server { broken; }")
+            self.assertFalse(path.exists())
+            self.assertEqual(write(text), {"path":str(path)})
+            with self.assertRaisesRegex(ValueError, "已存在"):
+                write(text)
+            old = nginx.manage_site("nginxSiteRead", {"path":str(path)}, ["nginx"])
+            self.assertEqual(old["text"], text)
+            with self.assertRaisesRegex(ValueError, "回滚"):
+                write("server { broken; }", revision=old["revision"])
+            self.assertEqual(path.read_text(), text)
+            write(text.replace("80", "8080"), revision=old["revision"])
+            with self.assertRaisesRegex(ValueError, "修改"):
+                write(text, revision=old["revision"])
+            self.assertIn("8080", path.read_text())
+            self.assertEqual(list(sites.iterdir()), [path])
+
+    def test_limits_targets_and_blocks_unfinished_templates(self):
+        site = self.root / "api.conf"
+        site.symlink_to(self.root.parent / "other")
+        config = dict(path=str(self.root / "nginx.conf"), directory=str(self.root), sites=[dict(file=str(site))])
+        with patch.object(nginx, "inspect_sites", return_value=(config, [])):
+            for path in (site, self.root / "nginx.conf", self.root / "../test.conf", self.root / "other.ini"):
+                with self.assertRaises(ValueError):
+                    nginx.manage_site("nginxSiteWrite", dict(path=str(path), text="server {}"), ["nginx"])
+            for text in ("server { server_name {{域名}}; }", "events {}", "include /tmp/other; server {}"):
+                with self.assertRaises(ValueError):
+                    nginx.manage_site("nginxSiteWrite", dict(path=str(self.root / "new.conf"), text=text), ["nginx"])
+            self.assertFalse((self.root / "new.conf").exists())

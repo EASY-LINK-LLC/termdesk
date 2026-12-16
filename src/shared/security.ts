@@ -1,7 +1,11 @@
 export class WorkspacePasswordError extends Error {}
 
-export const LOCK_MINUTES = [1, 5, 10, 30] as const
+export const NEVER_LOCK = 0
+export const LOCK_MINUTES = [1, 5, 10, 30, NEVER_LOCK] as const
 export type LockMinutes = typeof LOCK_MINUTES[number]
+export function lockMinutesLabel(value: LockMinutes) {
+  return value === NEVER_LOCK ? '从不' : `${value} 分钟`
+}
 export const taskLabels={pair:'配对 YubiKey',manage:'管理 YubiKey',password:'修改解锁方式',import:'导入数据库',export:'备份数据库'} as const
 export type SecurityTask=keyof typeof taskLabels
 export const approvalExpired = '本次验证已过期，请重新验证'

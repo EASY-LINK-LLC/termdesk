@@ -1,6 +1,7 @@
+import socketScript from './ssh-port-socket.sh?raw'
 import firewallScript from './ssh-port-firewall.py?raw'
 import { randomInt } from 'node:crypto'
-import { BaseAgent, Client, type IdentityCallback, type ParsedKey, type SignCallback, type SigningRequestOptions } from 'ssh2'
+import { BaseAgent, Client, type IdentityCallback, type ParsedKey, type SignCallback, type SigningRequestOptions, type ConnectConfig } from 'ssh2'
 import type { FidoAgent } from './fidoAgent'
 import type { Host } from '../shared/model'
 
@@ -33,10 +34,10 @@ config=/etc/ssh/sshd_config
 [ -f "$config" ] && [ ! -L "$config" ] || exit 41
 sshd -t
 listens() {
-  if command -v ss >/dev/null; then
-    sockets=$(ss -H -ltn "sport = :$1") || exit 41
+  if command -v ss >/dev/null && sockets=$(ss -H -ltn "sport = :$1" 2>/dev/null); then
     [ -n "$sockets" ]
   else
+    [ -r /proc/net/tcp ] || exit 41
     set -- "$(printf '%04X' "$1")" /proc/net/tcp
     if [ -r /proc/net/tcp6 ]; then set -- "$@" /proc/net/tcp6; fi
     port_hex=$1
@@ -53,16 +54,33 @@ ports=$(printf '%s\n' "$effective" | awk '$1=="port"{print $2}' | sort -nu | xar
 both=$(printf '%s\n' "$old" "$new" | sort -nu | xargs)
 tmp=$(mktemp -d /etc/ssh/.termdesk-port.XXXXXXXX)
 manager=
+label_added=no
+socket_created=no
+socket_changed=no
+config_changed=no
+stage=
 firewall() {
   "$python" -I "$tmp/firewall.py" "$manager" "$old" "$new" "$1" "$tmp/undo.json"
 }
 cleanup() {
   code=$?
   trap - EXIT
+  if [ "$code" != 0 ] && [ "$config_changed" = yes ]; then
+    mv -f "$tmp/original" "$config" || code=45
+    restore_socket || code=45
+    reload "$tmp/before" || code=45
+  elif [ "$code" != 0 ] && [ "$socket_changed" = yes ]; then
+    restore_socket || code=45
+  fi
   if [ "$code" != 0 ] && [ -f "$tmp/undo.json" ]; then
     firewall undo || code=47
   fi
-  rm -f "$tmp/original" "$tmp/next" "$tmp/final" "$tmp/undo.json" "$tmp/firewall.py"
+  if [ "$label_added" = yes ] && [ "$code" != 0 ]; then
+    semanage port -d -p tcp "$new" >/dev/null || code=51
+  fi
+  if [ -n "$stage" ]; then rm -f "$stage"; fi
+  if [ "$socket_created" = yes ]; then rmdir "$socket_dir" 2>/dev/null || :; fi
+  rm -f "$tmp"/*
   rmdir "$tmp"
   exit "$code"
 }
@@ -93,32 +111,12 @@ retire_firewall() {
   if [ -n "$manager" ]; then firewall retire || exit 48; fi
 }
 if [ "$ports" = "$new" ] && [ "$final" = 1 ] && listens "$new" && ! listens "$old"; then retire_firewall; exit 0; fi
+target=
+` + socketScript + String.raw`
 [ "$ports" = "$old" ] || [ "$ports" = "$both" ] || exit 41
 if [ "$ports" = "$old" ] && listens "$new"; then exit 42; fi
 [ "$final" = 0 ] || [ "$ports" = "$both" ] || exit 41
 
-# Reload the listener only. Socket activation needs the OpenSSH port generator.
-unit=
-socket=
-pid=
-active() { [ -d /run/systemd/system ] && systemctl is-active --quiet "$1"; }
-if active ssh.socket; then
-  [ -x /usr/lib/systemd/system-generators/sshd-socket-generator ] || exit 43
-  [ "$(systemctl show -p KillMode --value ssh.service)" = process ] || exit 43
-  socket=ssh.socket
-elif active sshd.service; then unit=sshd.service
-elif active ssh.service; then unit=ssh.service
-else
-  pidfile=$(printf '%s\n' "$effective" | awk '$1=="pidfile"{print $2}')
-  pid=$(cat "$pidfile")
-  case "$pid" in ''|*[!0-9]*) exit 43;; esac
-  [ "$pid" -gt 0 ] && [ "$(readlink -f "/proc/$pid/exe")" = "$(command -v sshd | xargs readlink -f)" ] || exit 43
-fi
-reload() {
-  if [ -n "$socket" ]; then systemctl daemon-reload && systemctl restart ssh.socket ssh.service
-  elif [ -n "$unit" ]; then systemctl reload "$unit"
-  else kill -HUP "$pid"; fi
-}
 cp --preserve=all "$config" "$tmp/original"
 cp --preserve=all "$config" "$tmp/next"
 {
@@ -140,24 +138,55 @@ if [ "$final" = 0 ]; then
   [ "$(printf '%s\n' "$candidate" | awk '$1=="port"{print $2}' | sort -nu | xargs)" = "$new" ] || exit 41
   [ "$(printf '%s\n' "$candidate" | awk '$1=="listenaddress"{p=$2;sub(/^.*:/,"",p);print p}' | sort -nu | xargs)" = "$new" ] || exit 41
 fi
+# EL systems may enforce a port type independently of firewalld. Never
+# reassign a service's label or remove an existing ssh_port_t mapping.
+if [ -e /sys/fs/selinux/enforce ] || { command -v getenforce >/dev/null && [ "$(getenforce)" != Disabled ]; }; then
+  command -v semanage >/dev/null || exit 49
+  labels=$(semanage port -l) || exit 50
+  type=$(printf '%s\n' "$labels" | awk -v port="$new" '
+    $2 == "tcp" {
+      for (i=3; i<=NF; i++) {
+        sub(/,$/, "", $i)
+        n=split($i,r,"-")
+        if (port >= r[1]+0 && port <= r[n]+0) {
+          if ($1=="ssh_port_t") ssh=1
+          else if ($1 !~ /^(unreserved_port_t|port_t|ephemeral_port_t)$/) conflict=1
+        }
+      }
+    }
+    END { print conflict ? "conflict" : ssh ? "ssh" : "free" }')
+  case "$type" in
+    ssh) ;;
+    free) semanage port -a -t ssh_port_t -p tcp "$new" >/dev/null || exit 50
+          label_added=yes ;;
+    *) exit 50 ;;
+  esac
+fi
 if [ -n "$manager" ]; then
   if [ "$final" = 0 ]; then firewall prepare; else firewall finish; fi
 fi
 original_hash=$(sha256sum < "$tmp/original")
 current_hash=$(sha256sum < "$config")
 [ "$original_hash" = "$current_hash" ] || exit 41
-mv -f "$tmp/next" "$config"
-if reload; then
+install_socket
+mv -f "$tmp/next" "$config" || exit 41
+config_changed=yes
+if reload "$target"; then
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
     if listens "$new"; then
       if [ "$final" = 0 ] && listens "$old"; then exit 0; fi
-      if [ "$final" = 1 ] && ! listens "$old"; then retire_firewall; exit 0; fi
+      if [ "$final" = 1 ] && ! listens "$old"; then
+        # A firewall cleanup retry must not reopen the previous SSH port.
+        config_changed=no
+        socket_changed=no
+        label_added=no
+        retire_firewall
+        exit 0
+      fi
     fi
     sleep 0.2
   done
 fi
-mv -f "$tmp/original" "$config"
-reload || exit 45
 exit 44
 `
 }
@@ -197,7 +226,7 @@ export function probeSshPort(host:Host, port:number, username:string, publicKey:
 
 // A PK_OK probe verifies backup keys without requiring every physical device.
 // Retiring the old listener additionally requires USERAUTH_SUCCESS on a new connection.
-export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string} | {password:string},signal:AbortSignal) {
+export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string} | {password:string},signal:AbortSignal, verifyAdmin?:{agent:BaseAgent; ready:()=>void}) {
   const client = new Client()
   const agent = 'nextAuthentication' in auth ? auth : undefined
   const cancel = () => client.destroy()
@@ -207,11 +236,37 @@ export async function authenticateSshPort(host:Host,port:number,username:string,
     await new Promise<void>((resolve,reject)=>{
       const fail = () => reject(new Error('新端口登录失败或已取消，请核对登录策略与所选凭据后重试'))
       client.once('ready',resolve).on('error',fail).once('close',fail)
-      client.connect({host:host.address,port,username,
+      const options:ConnectConfig={host:host.address,port,username,
         ...('password' in auth ? {password:auth.password,authHandler:['password' as const]} :
           'privateKey' in auth ? {...auth,authHandler:['publickey' as const]} : {agent:auth,authHandler:auth.nextAuthentication.bind(auth)}),
-        hostVerifier:(key:Buffer)=>key.equals(hostKey),readyTimeout:120000})
+        hostVerifier:(key:Buffer)=>key.equals(hostKey),readyTimeout:120000}
+      if(verifyAdmin)options.agentForward=true
+      if(verifyAdmin && !agent){ options.agent=verifyAdmin.agent;options.authHandler=['publickey'] }
+      client.connect(options)
     })
+    if(verifyAdmin){
+      signal.throwIfAborted()
+      verifyAdmin.ready()
+      await new Promise<void>((resolve,reject)=>{
+        const fail=()=>reject(new Error('新账号未通过 sudo 提权验证，请检查代理转发和提权配置'))
+        const timer=setTimeout(fail,110000)
+        const end=()=>{clearTimeout(timer);fail()}
+        client.once('close',end)
+        client.exec("sudo -k -S -p '' -- /usr/bin/id -u",(error,channel)=>{
+          if(error)return end()
+          let output=''
+          channel.stderr.resume()
+          channel.on('data',(chunk:Buffer)=>{if(output.length<64)output+=chunk.toString()})
+          channel.once('error',end).once('close',(code:number)=>{
+            clearTimeout(timer)
+            client.off('close',end)
+            if(code===0 && output.trim()==='0')resolve()
+            else fail()
+          })
+          channel.end()
+        })
+      })
+    }
   } finally {
     signal.removeEventListener('abort',cancel)
     client.destroy()

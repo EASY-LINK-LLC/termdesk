@@ -2,7 +2,7 @@ import { validFidoAlternates, isFidoReference } from '../shared/vault'
 import { createCipheriv, createHmac, createDecipheriv, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
 import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
-import { LOCK_MINUTES, type LockMinutes, type SecurityState } from '../shared/security'
+import { LOCK_MINUTES, NEVER_LOCK, type LockMinutes, type SecurityState } from '../shared/security'
 import { parseSnippets } from '../shared/snippets'
 import type { Protector } from './vault'
 
@@ -14,7 +14,7 @@ const MAX_PLAIN=16_000_000,MAX_ENVELOPE=32_000_000
 const messages={
  locked:'应用已锁定，请输入主密码解锁',cancelled:'应用已锁定，操作已取消，请重新解锁',
  setup:'请先设置主密码',exists:'主密码已设置，请使用同一主密码解锁并继续完成迁移',
- password:'主密码须为 8–1024 个字符',minutes:'自动锁定时间仅支持 1、5、10 或 30 分钟',
+ password:'主密码须为 8–1024 个字符',minutes:'自动锁定时间仅支持 1、5、10 或 30 分钟，也可选择「从不」',
  wrong:'主密码错误，请重试',
  config:'安全配置无法读取或解密，原文件已保留',
  save:'安全配置保存失败，原配置已保留',committed:'安全配置已写入，但磁盘同步失败；请使用最新设置的主密码解锁并重试',data:'加密数据无法解密或格式损坏，原文件已保留',
@@ -123,7 +123,10 @@ export class SecurityManager {
  private unlocked(revision:number){this.current(revision);this.assertUnlocked();this.current(revision)}
  assertUnlocked(){this.checkIdle();if(!this.dataKey)fail(this.error&&!this.configuration?this.error:this.configured?messages.locked:messages.setup)}
  activity(){this.checkIdle();if(this.dataKey)this.lastActivity=this.now()}
- checkIdle(){if(this.dataKey&&this.now()-this.lastActivity>=(this.configuration?.lockMinutes??5)*60_000)this.lock()}
+ checkIdle(){
+  const timeout=this.configuration?.lockMinutes??5
+  if(this.dataKey&&timeout!==NEVER_LOCK&&this.now()-this.lastActivity>=timeout*60_000)this.lock()
+ }
  lock():SecurityState{this.revision++;this.dataKey?.fill(0);this.dataKey=null;this.publish();return this.status()}
  initialize(){return this.serial(()=>this.load())}
  private async load(){

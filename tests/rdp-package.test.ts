@@ -35,6 +35,30 @@ it('reads the packaged Windows main entry and rejects development builds before 
   uncache(archive)
  }
 })
+it.each([
+ ['tests/artifacts/example.png','非运行文件'],
+ ['prototypes/rdp/native/cache.zip','非运行文件'],
+ ['node_modules/@lucide/vue/index.js','重复包含前端依赖'],
+ ['node_modules/@serialport/bindings-cpp/prebuilds/win32-x64/binding.node','串口模块'],
+ ['prototypes/rdp/runtime.cjs','']
+])('checks packaged dependencies and sources with %s',async(extra,error)=>{
+ const appOutDir=await root()
+ const source=join(appOutDir,'source'),resources=join(appOutDir,'TermDesk.app','Contents','Resources')
+ const archive=join(resources,'app.asar')
+ await mkdir(resources,{recursive:true})
+ for(const file of ['out/main/index.js','node_modules/@serialport/bindings-cpp/prebuilds/darwin-x64+arm64/binding.node',extra]){
+  await mkdir(join(source,file,'..'),{recursive:true})
+  await writeFile(join(source,file),'fixture')
+ }
+ await createPackage(source,archive)
+ try {
+  const result=verify({appOutDir,electronPlatformName:'darwin'})
+  if(error)await expect(result).rejects.toThrow(error)
+  else await expect(result).resolves.toBeUndefined()
+ } finally {
+  uncache(archive)
+ }
+})
 async function mac(version:number,cpu=0x0100000c){
  const project=await root(),out=join(project,'prototypes/rdp/native/macos/out');await mkdir(join(out,'lib'),{recursive:true})
  const binary=Buffer.alloc(64);binary.writeUInt32LE(0xfeedfacf,0);binary.writeUInt32LE(cpu,4);binary.writeUInt32LE(1,16);binary.writeUInt32LE(0x32,32);binary.writeUInt32LE(24,36);binary.writeUInt32LE(version,44)

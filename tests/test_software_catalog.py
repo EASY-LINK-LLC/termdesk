@@ -66,12 +66,14 @@ class SoftwareCatalog(unittest.TestCase):
             software.catalog("caddy")
 
     def test_inventory_lists_managed_and_external_containers_including_stopped(self):
-        rows = "\n".join(["1|termdesk-mysql|mysql:8.4|running|mysql",
-                          "2|external|docker.io/library/postgres:17|exited|",
-                          "3|unrelated|registry.test:5000/redis:8|running|",
-                          "4|cache|redis:8|running|"])
+        rows = "\n".join(["1|termdesk-mysql|mysql:8.4|running|mysql|Up 5 hours (healthy)|127.0.0.1:3306->3306/tcp",
+                          "2|external|docker.io/library/postgres:17|exited||Exited (0)|",
+                          "3|unrelated|registry.test:5000/redis:8|running||Up 1 hour|6379/tcp",
+                          "4|cache|redis:8|running||Up 1 hour|6379/tcp"])
         with patch.object(software.shutil, "which", side_effect=lambda name: name=="docker"), patch.object(software, "query", return_value=rows):
             db = software.database_inventory()["containers"]
+        self.assertEqual(db["mysql"][0]["ports"], "127.0.0.1:3306->3306/tcp")
+        self.assertIn("(healthy)", db["mysql"][0]["status"])
         self.assertTrue(db["mysql"][0]["managed"])
         self.assertEqual(db["postgresql"][0]["state"], "exited")
         self.assertFalse(db["postgresql"][0]["managed"])

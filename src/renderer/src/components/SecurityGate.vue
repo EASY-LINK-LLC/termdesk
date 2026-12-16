@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Eye, EyeOff, LockKeyhole, ShieldCheck } from '@lucide/vue'
-import { isPresentedKeyError, LOCK_MINUTES, type LockMinutes } from '../../../shared/security'
+import { isPresentedKeyError, LOCK_MINUTES, lockMinutesLabel, type LockMinutes } from '../../../shared/security'
 import { securityState, securityReady, securityPreview, startSecurity, refreshSecurity, setupSecurity, unlockSecurity } from '../security'
 import { applySkin, terminalPreferences } from '../terminalPreferences'
 import { platform, windowsTitleBarOverlay } from '../platform'
@@ -161,7 +161,7 @@ onBeforeUnmount(() => {
               <label v-if="!hardware">{{ setup ? '主密码' : '输入主密码' }}<span class="security-secret-field"><Input v-model="password" @input="clearLockTip" label="主密码" :type="revealPassword ? 'text' : 'password'" :autocomplete="setup ? 'new-password' : 'current-password'" minlength="8" maxlength="2048" :disabled="busy" spellcheck="false" /><PasswordVisibilityButton class="security-secret-toggle" :aria-label="revealPassword ? '隐藏主密码' : '显示主密码'" :aria-pressed="revealPassword" :disabled="busy" @click="revealPassword = !revealPassword"><EyeOff v-if="revealPassword" aria-hidden="true"/><Eye v-else aria-hidden="true"/></PasswordVisibilityButton></span></label>
               <template v-if="setup">
                 <label>确认主密码<span class="security-secret-field"><Input v-model="confirmation" label="确认主密码" :type="revealConfirmation ? 'text' : 'password'" autocomplete="new-password" minlength="8" maxlength="2048" :disabled="busy" spellcheck="false" /><PasswordVisibilityButton class="security-secret-toggle" :aria-label="revealConfirmation ? '隐藏确认主密码' : '显示确认主密码'" :aria-pressed="revealConfirmation" :disabled="busy" @click="revealConfirmation = !revealConfirmation"><EyeOff v-if="revealConfirmation" aria-hidden="true"/><Eye v-else aria-hidden="true"/></PasswordVisibilityButton></span></label>
-                <fieldset><legend>无操作自动锁定</legend><div class="security-time-options"><Button v-for="value in LOCK_MINUTES" :key="value" :class="{ selected: lockMinutes === value }" :aria-pressed="lockMinutes === value" :disabled="busy" @click="lockMinutes = value">{{ value }} 分钟</Button></div></fieldset>
+                <fieldset><legend>自动锁定时间</legend><div class="security-time-options"><Button v-for="value in LOCK_MINUTES" :key="value" :class="{ selected: lockMinutes === value }" :aria-pressed="lockMinutes === value" :disabled="busy" @click="lockMinutes = value">{{ lockMinutesLabel(value) }}</Button></div></fieldset>
                 <p class="security-notice">请妥善保管主密码。忘记后无法找回，请确认能够妥善保存。</p>
               </template>
               <div v-if="hardware && !setup" class="lock-guide">
@@ -176,7 +176,7 @@ onBeforeUnmount(() => {
                 <Button variant="primary" :disabled="!!securityState.otherTask" @click="choosePassword(true)">使用主密码创建</Button>
               </template>
               <template #pair-options="{ disabled }">
-                <fieldset><legend>无操作自动锁定</legend><div class="security-time-options"><Button v-for="value in LOCK_MINUTES" :key="value" :class="{ selected: lockMinutes === value }" :aria-pressed="lockMinutes === value" :disabled="disabled" @click="lockMinutes = value">{{ value }} 分钟</Button></div></fieldset>
+                <fieldset><legend>自动锁定时间</legend><div class="security-time-options"><Button v-for="value in LOCK_MINUTES" :key="value" :class="{ selected: lockMinutes === value }" :aria-pressed="lockMinutes === value" :disabled="disabled" @click="lockMinutes = value">{{ lockMinutesLabel(value) }}</Button></div></fieldset>
               </template>
             </DatabaseActions>
           </template>

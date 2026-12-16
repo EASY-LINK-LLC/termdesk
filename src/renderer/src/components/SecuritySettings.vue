@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Eye, EyeOff, LockKeyhole } from '@lucide/vue'
-import { isExpiredApproval, isPresentedKeyError, LOCK_MINUTES } from '../../../shared/security'
+import { isExpiredApproval, isPresentedKeyError, LOCK_MINUTES, lockMinutesLabel } from '../../../shared/security'
 import { securityState, securityReady, securityPreview, useSecurityTask, setSecurityMinutes, changeSecurityPassword } from '../security'
 import { notify } from '../tips'
 import DatabaseActions from './DatabaseActions.vue'
@@ -16,7 +16,7 @@ const busy = ref(false), editing = ref(false), current = ref(''), next = ref('')
 const showCurrent = ref(false), showNext = ref(false), showConfirmation = ref(false)
 const disabled = computed(() => securityPreview || !securityReady.value || !securityState.configured || securityState.locked || Boolean(securityState.error))
 const showBusy = computed(() => busy.value && editing.value)
-const options = LOCK_MINUTES.map(value => ({ value: String(value), label: `${value} 分钟` }))
+const options = LOCK_MINUTES.map(value => ({ value: String(value), label: lockMinutesLabel(value) }))
 let disposed = false
 function clearSecrets() { current.value = ''; next.value = ''; confirmation.value = ''; showCurrent.value = false; showNext.value = false; showConfirmation.value = false }
 function errorTip(error: unknown) { if (!disposed && !isPresentedKeyError(error)) notify(error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : '安全设置操作失败，请重试。', 'error') }
@@ -51,7 +51,9 @@ async function changePassword() {
   catch (error) { if(isExpiredApproval(error))editing.value=false; errorTip(error) }
   finally { clearSecrets(); if (!disposed) busy.value = false }
 }
-watch(disabled, value => { if (value) { reservation.end();editing.value = false; clearSecrets() } })
+watch([disabled, () => securityState.lockEpoch], ([value, epoch], [, previous]) => {
+  if (value || epoch !== previous) { reservation.end();editing.value = false; clearSecrets() }
+})
 watch(editing, value => { if (!value) {reservation.end();clearSecrets()} })
 onBeforeUnmount(() => { disposed = true; reservation.end();clearSecrets() })
 </script>

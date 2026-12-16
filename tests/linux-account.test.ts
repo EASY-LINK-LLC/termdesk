@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { PassThrough } from 'node:stream'
 import type { Client, ClientChannel } from 'ssh2'
 import { describe, expect, it, vi } from 'vitest'
+import { initializationUsed } from '../src/main/sshInitialization'
 import { portCommand } from '../src/main/sshPortMigration'
 import { initialSshPort } from '../src/shared/linuxAccount'
 import { LinuxAccountOperations, validateAccountInput, isRootSession, listLinuxUsers, removeLinuxUser, terminalCleanupScript } from '../src/main/linuxAccount'
@@ -40,6 +41,130 @@ function accountOperations(...args: [ConstructorParameters<typeof LinuxAccountOp
 }
 
 describe('Linux account shortcut', () => {
+  it('rejects an already claimed machine and never runs the action if its status is unknown',async()=>{
+    const operations=accountOperations(vi.fn(),portAccess),create=vi.fn()
+    for(const reply of [{code:0,output:'used'},{code:71,output:''},{code:0,output:'unexpected'}]){
+      await expect(operations.initializeOnce(async()=>reply,create)).rejects.toThrow('初始化')
+    }
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it.skipIf(process.platform==='win32')('allows only one concurrent claim and recognizes legacy provisioning without a username or port heuristic',async()=>{
+    let script=''
+    await initializationUsed(async value=>{script=value;return {code:0,output:'available'}},true)
+    expect(spawnSync('sh',['-n'],{input:script}).status).toBe(0)
+    const result=spawnSync('sh',['-s'],{encoding:'utf8',input:`
+set -eu
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+mkdir -p "$dir/etc/termdesk-sudo/operator" "$dir/etc/pam.d"
+cd "$dir"
+cat > probe <<'SCRIPT'
+${script.replaceAll('/etc','./etc').replaceAll('$(id -u)','0')}
+SCRIPT
+sh probe > a & one=$!
+sh probe > b & two=$!
+wait "$one";wait "$two"
+cat a b | sort
+rmdir etc/termdesk-initialized
+touch etc/pam.d/termdesk-sudo-operator
+for f in uid namespace signers; do echo fixture > "etc/termdesk-sudo/operator/$f"; done
+sh probe
+touch etc/termdesk-sudo/operator/standalone
+sh probe
+`})
+    expect(result.status,result.stderr).toBe(0)
+    expect(result.stdout.trim().split('\n')).toEqual(['available','used','used','available'])
+  })
+
+  it('hands a failed key installation to account management without changing the port, policy or password',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:1},{code:0},{code:0})
+    const save=vi.fn(),ops=accountOperations(save,portAccess)
+    const result=await ops.initializeOnce(async()=>({code:0,output:'available'}),()=>ops.create(ssh.client,{
+      ...input,mode:'initialize',port:25222,rootPolicy:'no'
+    },[publicKey],ns))
+    expect(result).toMatchObject({pendingStep:'keys',recoveryTool:'accounts',port:22})
+    expect((await ops.retry(ssh.client,input.username,'')).pendingStep).toBeUndefined()
+    expect(ssh.commands.join(' ')).not.toMatch(/sshd_config|PermitRootLogin|&& chpasswd/)
+    expect(save).toHaveBeenCalledWith(undefined,expect.objectContaining({port:22}))
+  })
+
+  it('routes only the local save to password retry and releases an unused claim on preflight failure',async()=>{
+    const run=vi.fn().mockResolvedValue({code:0,output:'available'})
+    const save=vi.fn().mockRejectedValueOnce(Error('locked')).mockResolvedValue(undefined)
+    const ssh=remote({code:22},{code:0}),ops=accountOperations(save,portAccess)
+    await expect(ops.initializeOnce(run,()=>ops.create(ssh.client,input,[publicKey],ns))).rejects.toThrow('账户已存在')
+    expect(run.mock.calls[1][0]).toContain('action=release')
+    const result=await ops.initializeOnce(run,()=>ops.create(ssh.client,{mode:'maintenance',oneClick:true,username:'root',sudo:false,rootPassword:input.rootPassword},[],ns))
+    expect(result).toMatchObject({pendingStep:'save',recoveryTool:'password'})
+    expect(await ops.retry(ssh.client,'root','')).toMatchObject({passwordSaved:true})
+    expect(ssh.commands.filter(c=>c.endsWith('&& chpasswd'))).toHaveLength(1)
+  })
+
+  it('changes only the root password and retries a failed local save without rotating again',async()=>{
+    const ssh=remote({code:0})
+    const save=vi.fn().mockRejectedValueOnce(Error('locked')).mockResolvedValue(undefined)
+    const operations=accountOperations(save,portAccess)
+    const request={mode:'maintenance' as const,username:'root',sudo:false as const,rootPassword:input.rootPassword}
+    expect(await operations.create(ssh.client,request,[],ns)).toMatchObject({pendingStep:'save',maintenance:true})
+    expect(await operations.retry(ssh.client,'root','')).toMatchObject({passwordSaved:true})
+    expect(ssh.commands).toHaveLength(1)
+    expect(ssh.commands[0]).toMatch(/&& chpasswd$/)
+    expect(ssh.commands[0]).not.toContain(input.rootPassword)
+    expect(save).toHaveBeenLastCalledWith(input.rootPassword,undefined)
+  })
+
+  it('keeps the password and login policy unchanged when switching just the login',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:0})
+    const save=vi.fn(), login=vi.fn()
+    const operations=accountOperations(save,{...portAccess,login})
+    const request={mode:'initialize' as const,username:'devops',port:22,sudo:false,credentialId:input.credentialId,rotateRoot:false as const}
+    expect((await operations.create(ssh.client,request,[publicKey],ns)).pendingStep).toBeUndefined()
+    expect(ssh.commands.join(' ')).not.toMatch(/chpasswd|PermitRootLogin|sshd_config/)
+    expect(login).toHaveBeenCalledWith(22,'devops',[input.credentialId])
+    expect(save).toHaveBeenCalledWith(undefined,{username:'devops',port:22,credentialIds:[input.credentialId]})
+  })
+
+  it('requires an elevated alternative before restricting root and rejects unsupported policy values',async()=>{
+    const ssh=remote({code:0,output:'prohibit-password'})
+    const save=vi.fn(), verifyAdminSession=vi.fn().mockRejectedValueOnce(Error('no alternative')).mockResolvedValue(undefined)
+    const operations=accountOperations(save,{...portAccess,verifyAdminSession})
+    const request={mode:'maintenance' as const,username:'root',sudo:false as const,rootPolicy:'prohibit-password' as const}
+    await expect(operations.create(ssh.client,{...request,rootPolicy:'bad' as never},[],ns)).rejects.toThrow('策略')
+    await expect(operations.create(ssh.client,request,[],ns)).rejects.toThrow('no alternative')
+    expect(ssh.commands).toHaveLength(0)
+    expect(await operations.create(ssh.client,request,[],ns)).toMatchObject({rootPolicy:'prohibit-password'})
+    expect(ssh.commands).toHaveLength(1)
+    expect(ssh.commands[0]).not.toMatch(/useradd|chpasswd|firewall-cmd/)
+    expect(save).not.toHaveBeenCalled()
+  })
+
+  it('requires verified login and sudo even without moving the SSH listener before restricting root',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:0},{code:0},{code:0},{code:0,output:'no'})
+    const save=vi.fn(), login=vi.fn().mockRejectedValueOnce(Error('sudo unavailable')).mockResolvedValue(undefined)
+    const operations=accountOperations(save,{...portAccess,login})
+    const request={...input,mode:'initialize' as const,port:22,rootPolicy:'no' as const}
+    await expect(operations.create(ssh.client,{...request,sudo:false},[publicKey],ns)).rejects.toThrow('提权')
+    expect(await operations.create(ssh.client,request,[publicKey],ns)).toMatchObject({pendingStep:'verify',detail:'sudo unavailable'})
+    expect(login).toHaveBeenCalledWith(22,input.username,[input.credentialId],false,true)
+    expect(save).not.toHaveBeenCalled()
+    expect(ssh.inputs.join('')).not.toContain(input.rootPassword)
+    expect(ssh.commands.join(' ')).not.toContain('PermitRootLogin')
+    expect(await operations.retry(ssh.client,input.username,'')).toMatchObject({passwordSaved:true,rootPolicy:'no'})
+    expect(ssh.commands.filter(c=>c.includes('useradd -p'))).toHaveLength(1)
+  })
+
+  it('can migrate just the root SSH port without changing the password or policy',async()=>{
+    const ssh=remote(), login=vi.fn(),savePort=vi.fn(),save=vi.fn()
+    const ops=accountOperations(save,{...portAccess,login,savePort})
+    const result=await ops.create(ssh.client,{mode:'port',username:'root',port:25222,sudo:false,credentialId:input.credentialId},[],ns)
+    expect(result).toMatchObject({portOnly:true,portSaved:true})
+    expect(login).toHaveBeenCalledWith(25222,'root',[input.credentialId],true)
+    expect(savePort).toHaveBeenCalledWith(25222)
+    expect(save).not.toHaveBeenCalled()
+    expect(ssh.commands.every(s=>s.startsWith('new=25222'))).toBe(true)
+  })
+
   it('creates through the elevated terminal without touching the root draft, login binding or port', async () => {
     const save=vi.fn(), draft={save:vi.fn(),read:vi.fn(),clear:vi.fn()}, probe=vi.fn(), login=vi.fn()
     const ops=new LinuxAccountOperations(save,{...portAccess,probe,login},draft)
@@ -210,7 +335,7 @@ describe('Linux account shortcut', () => {
     const ssh=remote({code:0,output:'1001'},{code:0},{code:0})
     const attempts:string[]=[]
     const operation=accountOperations(async password=>{
-      attempts.push(password)
+      attempts.push(password!)
       if(attempts.length===1)throw Error('fixture save failure')
     },portAccess)
     expect(await operation.create(ssh.client,{...input,sudo:false},[publicKey],ns)).toMatchObject({pendingStep:'save'})
@@ -300,7 +425,7 @@ describe('Linux account shortcut', () => {
     expect(ssh.commands.filter(command=>command.endsWith('&& chpasswd'))).toHaveLength(1)
   })
 
-  it('only admits Debian, Ubuntu, CentOS and Rocky by os-release ID before making changes',async()=>{
+  it('admits the five supported distributions by exact os-release ID before making changes',async()=>{
     const ssh=remote({code:21})
     const operation=accountOperations(async()=>{},portAccess)
     await expect(operation.create(ssh.client,input,[publicKey],ns)).rejects.toThrow('不支持当前系统')
@@ -310,7 +435,7 @@ describe('Linux account shortcut', () => {
     if (process.platform==='win32') return
     for (const id of ['debian','ubuntu','centos','rocky','fedora','rhel','almalinux','arch','linuxmint','']) {
       const {status}=spawnSync('sh',['-c',gate],{env:{ID:id,ID_LIKE:'debian rhel'}})
-      expect(status).toBe(['debian','ubuntu','centos','rocky'].includes(id)?0:21)
+      expect(status).toBe(['debian','ubuntu','centos','rocky','almalinux'].includes(id)?0:21)
     }
   })
 

@@ -1,11 +1,12 @@
 import { accountLoginKeys, isFidoReference } from '../shared/vault'
 import { atFirewallShellPrompt, readTerminalFirewall, runTerminalCommand, type FirewallTerminalCapture } from './terminalFirewall'
 import { applyInRootTerminal, confirmFirewallConnection, sshConnectionEnvironment } from './firewallActivation'
-import { managedTerminalScript, directoryScanScript, parseOperationResult, runOperation } from './operations'
+import { managedTerminalScript, directoryScanScript, parseOperationResult, runOperation, type SupervisorRow } from './operations'
 import { reviewedInstall, databaseActionScript, submitSoftwareScript, officialInstallScript, runRootInstall, waitForInstall, removeCommand, softwareProduct } from './softwareInstall'
 import type { SoftwareRemoval, SoftwareSelection } from '../shared/software'
 import type { DatabaseAction } from '../shared/dockerDatabase'
-import type { OpsKind, OpsResponse } from '../shared/operations'
+import type { OpsInput, OpsKind, OpsResponse } from '../shared/operations'
+import { followManagedLog } from './managedLog'
 import { sudoNamespace, SudoAgent } from './sudoAgent'
 import { SoftwareSudoAgent, type ElevationKeys } from './softwareSudoAgent'
 import { FidoAgent, type HardwareIdentity } from './fidoAgent'
@@ -18,7 +19,9 @@ import type { Host } from '../shared/model'
 import { terminalRootRequired, yubikeyInsertPrompt, yubikeyTouchPrompt, type Credentials, type ElevationStage, type SshEvent, type SessionMode, type SessionState } from '../shared/ssh'
 import { runTerminalAccountScript, foregroundShellUid, existingAccountScript, listAuthorizedAccountKeys, loginAccountAdminEnabled, terminalIsRoot, withVerifiedTerminalScript } from './terminalAccount'
 import { authenticateSshPort, probeSshPort } from './sshPortMigration'
-import { isRootSession, listLinuxUsers, removeLinuxUser, checkCleanupResult, terminalCleanupScript, LinuxAccountOperations, type TerminalRunner, type RootDraft } from './linuxAccount'
+import { initializationUsed } from './sshInitialization'
+import { rootLoginPolicy } from './rootLoginPolicy'
+import { execute, isRootSession, listLinuxUsers, removeLinuxUser, checkCleanupResult, terminalCleanupScript, LinuxAccountOperations, type TerminalRunner, type RootDraft } from './linuxAccount'
 import type { InitializedLogin, LinuxAccountInput, LinuxAccountResult, LinuxUser } from '../shared/linuxAccount'
 import { readRemoteSystem } from './remoteSystem'
 
@@ -51,17 +54,21 @@ export class HostTrust {
     return accepted
   }
 }
-interface Session { migratedPort?:number; firewallCapture?:FirewallTerminalCapture; editingInput?:boolean; inputRevision?:number; promptLine?:string; operations?:Map<OpsKind,AbortController>; portLogin?:{agent?:FidoAgent;cancel:()=>void}; clearAuth?:()=>void; shellRootVerified?:boolean; terminalAccount?:AbortController; hostKey?:Buffer; sudoAgent?:SudoAgent|SoftwareSudoAgent; accounts?: LinuxAccountOperations; hardware?:FidoAgent; host: Host; mode: SessionMode; client?: Client; channel?: ClientChannel; state: SessionState; cols: number; rows: number; pending: number; inputBytes: number; sftp?: Promise<SFTPWrapper>; systemProbed?: boolean; systemProbe?: AbortController; fail?: (message:string)=>void }
+interface Session {
+  logFollow?:{token:string;controller:AbortController}
+  supervisorLogs?:Map<string,NonNullable<SupervisorRow['logs']>>
+  migratedPort?:number; firewallCapture?:FirewallTerminalCapture; editingInput?:boolean; inputRevision?:number; promptLine?:string; operations?:Map<OpsKind,AbortController>; portLogin?:{agent?:FidoAgent;sudo?:SudoAgent|SoftwareSudoAgent;target:Host;cancel:()=>void}; clearAuth?:()=>void; shellRootVerified?:boolean; terminalAccount?:AbortController; hostKey?:Buffer; sudoAgent?:SudoAgent|SoftwareSudoAgent; accounts?: LinuxAccountOperations; hardware?:FidoAgent; host: Host; mode: SessionMode; client?: Client; channel?: ClientChannel; state: SessionState; cols: number; rows: number; pending: number; inputBytes: number; sftp?: Promise<SFTPWrapper>; systemProbed?: boolean; systemProbe?: AbortController; fail?: (message:string)=>void }
 export class SshSessions {
   private sessions = new Map<string,Session>()
-  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string,login:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[])=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}|{password:string}>, private elevationKeys?:ElevationKeys, private saveSshPort?:(host:Host,port:number)=>Promise<void>) {}
+  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string|undefined,login?:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[])=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}|{password:string}>, private elevationKeys?:ElevationKeys, private saveSshPort?:(host:Host,port:number)=>Promise<void>) {}
   create(host: Host, mode: SessionMode = 'terminal') { if (this.sessions.size >= 32) throw new Error('最多同时打开 32 个 SSH 会话'); const id = randomUUID(); this.sessions.set(id,{host,mode,state:'idle',cols:100,rows:30,pending:0,inputBytes:0}); return id }
   private get(id: string) { const session=this.sessions.get(id); if (!session) throw new Error('会话不存在或已关闭'); return session }
   private state(id:string,state:SessionState,message:string) {
     const session=this.sessions.get(id)
     if(!session)return
     session.state=state
-    if(state==='closed'||state==='error'){this.releaseLogin(session);session.portLogin?.cancel();session.accounts?.close();session.terminalAccount?.abort();session.systemProbe?.abort();session.sudoAgent?.close()}
+    if(state==='closed'||state==='error')session.logFollow?.controller.abort()
+    if(state==='closed'||state==='error'){session.supervisorLogs=undefined;session.operations?.get('supervisorLog')?.abort();session.operations?.get('logs')?.abort();session.operations?.get('performance')?.abort();this.releaseLogin(session);session.portLogin?.cancel();session.accounts?.close();session.terminalAccount?.abort();session.systemProbe?.abort();session.sudoAgent?.close()}
     if(state==='closed'||state==='error'||state==='connected'){
       session.hardware?.cancel()
       session.hardware=undefined
@@ -156,19 +163,27 @@ export class SshSessions {
       finally { options.password=undefined; options.privateKey=undefined; options.passphrase=undefined }
     } catch {fail('无法启动 SSH 连接，请检查私钥格式和口令')}
   }
+  elevationHost(id:string){const s=this.get(id);return s.portLogin?.target??s.host}
   answerElevation(id:string,requestId:string,password:string|null){
-    const agent=this.get(id).sudoAgent
+    const s=this.get(id)
+    const agent=s.portLogin?.sudo??s.sudoAgent
     if(!(agent instanceof SoftwareSudoAgent))throw new Error('当前会话没有普通密钥提权请求')
     return agent.answer(requestId,password)
   }
   waitingForKey(id:string){
     const session=this.sessions.get(id)
     return !!(session?.hardware?.waitingForKey || session?.portLogin?.agent?.waitingForKey ||
+      (session?.portLogin?.sudo instanceof SudoAgent && session.portLogin.sudo.waitingForKey) ||
       (session?.sudoAgent instanceof SudoAgent && session.sudoAgent.waitingForKey))
   }
   submitPin(id:string,pin:string){
     const session=this.get(id)
-    if(session.portLogin){if(pin)session.portLogin.agent?.submitPin(pin);else session.portLogin.cancel();return}
+    if(session.portLogin){
+      if(!pin)session.portLogin.cancel()
+      else if(session.portLogin.sudo instanceof SudoAgent)session.portLogin.sudo.submitPin(pin)
+      else session.portLogin.agent?.submitPin(pin)
+      return
+    }
     if(session.state==='connected' && session.sudoAgent instanceof SudoAgent){session.sudoAgent.submitPin(pin);return}
     if(!session.hardware)throw new Error('YubiKey 认证已结束')
     session.hardware.submitPin(pin)
@@ -182,7 +197,8 @@ export class SshSessions {
     }
   }
   lock(){
-    for(const session of this.sessions.values()){session.shellRootVerified=false;session.operations?.get('softwareInstall')?.abort();session.operations?.get('applyTuning')?.abort();session.operations?.get('directories')?.abort();session.operations?.get('firewall')?.abort();session.operations?.get('apply')?.abort();session.portLogin?.cancel();session.terminalAccount?.abort();session.sudoAgent?.cancel();session.hardware?.clearPin()}
+    for(const session of this.sessions.values())session.logFollow?.controller.abort()
+    for(const session of this.sessions.values()){session.shellRootVerified=false;session.supervisorLogs=undefined;session.operations?.get('supervisorLog')?.abort();session.operations?.get('logs')?.abort();session.operations?.get('performance')?.abort();session.operations?.get('softwareInstall')?.abort();session.operations?.get('applyTuning')?.abort();session.operations?.get('directories')?.abort();session.operations?.get('firewall')?.abort();session.operations?.get('apply')?.abort();session.portLogin?.cancel();session.terminalAccount?.abort();session.sudoAgent?.cancel();session.hardware?.clearPin()}
   }
   write(id: string,data: string) {
     const s=this.get(id);if(s.state!=='connected'||!s.channel)throw new Error('终端尚未连接')
@@ -207,7 +223,7 @@ export class SshSessions {
   ack(id: string,bytes: number){const s=this.sessions.get(id);if(!s)return;s.pending=Math.max(0,s.pending-bytes);if(s.pending<131072){s.channel?.resume();s.channel?.stderr.resume()}}
   close(id: string){const s=this.sessions.get(id);if(!s)return;this.state(id,'closed','连接已关闭');this.sessions.delete(id);s.channel?.destroy();s.client?.destroy()}
   host(id:string){return {...this.get(id).host}}
-  private async verifyPortLogin(id:string,session:Session,port:number,username:string,ids:string[],existing=false) {
+  private async verifyPortLogin(id:string,session:Session,port:number,username:string,ids:string[],existing=false,admin=false) {
     if(!session.hostKey || session.state!=='connected')throw new Error('新端口登录会话不可用')
     const selected=accountLoginKeys(ids)
     const identity=isFidoReference(selected[0]) ? this.loginHardware?.(selected) : undefined
@@ -215,13 +231,35 @@ export class SshSessions {
     const agent=identity ? new FidoAgent(identity,()=>progress('pin'),()=>progress('touch'),()=>progress('insert')) : undefined
     const controller=new AbortController()
     session.sudoAgent?.pause()
-    session.portLogin={agent,cancel:()=>{agent?.cancel();controller.abort()}}
+    const loginHost:Host=existing ? session.host : {...session.host,port,username,auth:'key'}
+    let sudo:SudoAgent|SoftwareSudoAgent|undefined
+    const verification:NonNullable<Session['portLogin']>={agent,target:loginHost,cancel:()=>{sudo?.cancel();agent?.cancel();controller.abort()}}
+    session.portLogin=verification
     try {
-      const loginHost:Host=existing ? session.host : {...session.host,port,username,auth:'key'}
       const auth=agent ?? await this.loginSoftware?.(loginHost,selected[0])
       if(!auth)throw new Error('新端口登录凭据不可用')
-      await authenticateSshPort(session.host,port,username,session.hostKey,auth,controller.signal)
+      const namespace=()=>sudoNamespace(session.hostKey!,username)
+      if(admin && 'privateKey' in auth && this.elevationKeys){
+        const key=Buffer.from(auth.privateKey)
+        try{
+          sudo=SoftwareSudoAgent.prepare(randomUUID(),key,auth.passphrase,this.elevationKeys,namespace,
+            requestId=>this.emit({id,type:'software-elevation',requestId,target:{username,port}}))
+        }finally{key.fill(0)}
+      }
+      const forward=agent??(sudo instanceof SoftwareSudoAgent?sudo:undefined)
+      if(admin && !forward)throw new Error('验证提权需要使用支持签名的 SSH 密钥')
+      await authenticateSshPort(session.host,port,username,session.hostKey,auth,controller.signal,admin&&forward ? {
+        agent:forward,ready:()=>{
+          if(agent){
+            const signer=new SudoAgent(agent.selectedIdentity,namespace,progress)
+            sudo=signer
+            agent.getStream=cb=>signer.stream(cb)
+          }
+          verification.sudo=sudo
+        }
+      }:undefined)
     } finally {
+      sudo?.close()
       session.portLogin=undefined
       session.sudoAgent?.resume()
       if(agent)progress('closed')
@@ -231,11 +269,14 @@ export class SshSessions {
     if (session.state !== 'connected' || session.inputRevision !== revision)
       throw new Error('终端正在使用或会话已变化，请回到原主机后重试')
   }
-  private async checkOperationTarget(session: Session) {
-    const revision = session.inputRevision, client = session.client
-    if (!client || !session.channel || session.state !== 'connected') throw new Error('请先连接 SSH 终端')
+  private async checkOperationTarget(session: Session, kind?: OpsKind) {
+    const { inputRevision, client, channel } = session
+    if (!client || !channel || session.state !== 'connected') throw new Error('请先连接 SSH 终端')
     const uid = await foregroundShellUid(client)
-    this.checkTerminalRevision(session,revision)
+    if (session.state !== 'connected' || session.client !== client || session.channel !== channel)
+      throw new Error('SSH 会话已变化，请重新连接后重试')
+    // Input changes don't invalidate independent reads. A PTY fallback rechecks the prompt.
+    if (kind !== 'performance' && kind !== 'supervisorLog' && kind !== 'logs') this.checkTerminalRevision(session,inputRevision)
     return uid
   }
   private async accountSession(id: string) {
@@ -246,7 +287,9 @@ export class SshSessions {
     if (!saveRoot || !this.rootDraft) throw new Error('主机凭据库不可用')
     session.accounts ??= new LinuxAccountOperations((password,login) => saveRoot(session.host,password,login), {
       current:session.host.port,probe:(port,username,key)=>probeSshPort(session.host,port,username,key,session.hostKey!),
-      login:(port,username,ids,existing)=>this.verifyPortLogin(id,session,port,username,ids,existing),
+      login:(port,username,ids,existing,admin)=>this.verifyPortLogin(id,session,port,username,ids,existing,admin),
+      verifyAdminSession:()=>this.verifyAdminSession(session),
+      migrated:port=>{session.migratedPort=port;session.host={...session.host,port}},
       savePort:async port=>{
         session.terminalAccount?.signal.throwIfAborted()
         if (!this.saveSshPort) throw new Error('主机凭据库不可用')
@@ -320,39 +363,98 @@ export class SshSessions {
     if (code!==0 && change) throw new Error('账户变更未全部确认，请刷新并核对 SSH 公钥和提权授权')
     if (code!==0) throw new Error('账户配置未完成：'+(output.slice(-300) || '退出码 '+code))
   }
+  private supervisorRows(session:Session, rows:SupervisorRow[]) {
+    const paths:NonNullable<Session['supervisorLogs']>=new Map()
+    const result=rows.map(({logs,...row})=>{
+      if(logs)paths.set(row.name,logs)
+      return row
+    })
+    session.supervisorLogs=paths
+    return result
+  }
   async operation(id:string,kind:OpsKind,input:unknown) {
     const session=this.get(id)
     if(session.mode!=='terminal'||session.state!=='connected'||!session.client)throw new Error('请先连接 SSH 终端')
+    if(kind==='stopManagedLog'){
+      const watch=session.logFollow
+      if(watch && watch.token===(input as OpsInput['stopManagedLog'])?.token)watch.controller.abort()
+      return true
+    }
     const tasks=session.operations??=new Map()
-    const taskKey = kind === 'setZoneTarget' ? 'apply' : (kind === 'softwareRemove' || kind === 'dockerDatabase' || kind === 'serviceAction') ? 'softwareInstall' : kind
-    if(kind==='unitConfig'||kind==='softwareVersions'||kind==='softwareInventory')tasks.get(taskKey)?.abort()
+    const serviceChange = kind === 'databaseMetrics' || kind === 'nginxSiteWrite' || kind === 'nginxSiteRead' || kind === 'nginxAction' || kind === 'dockerContainerAction' || kind === 'supervisorProcessAction' || kind === 'serviceAction' || kind === 'writeSupervisorConfig' || kind === 'updateSupervisorConfig'
+    const taskKey = kind === 'setZoneTarget' ? 'apply' : (kind === 'softwareRemove' || kind === 'dockerDatabase' || serviceChange) ? 'softwareInstall' : kind
+    if(kind==='performance'||kind==='unitConfig'||kind==='softwareVersions'||kind==='softwareInventory')tasks.get(taskKey)?.abort()
     else if(tasks.has(taskKey))throw new Error('该工具正在执行，请稍后重试')
     const controller=new AbortController()
+    let following=false
+    const logRequest=kind==='supervisorLog'||kind==='logs'
+    if(logRequest){
+      session.logFollow?.controller.abort()
+      const token=(input as OpsInput['supervisorLog'|'logs'])?.token
+      if(typeof token==='string' && /^[a-f0-9-]{36}$/.test(token)){
+        session.logFollow={token,controller}
+        controller.signal.addEventListener('abort',()=>{
+          if(session.logFollow?.controller===controller)session.logFollow=undefined
+        },{once:true})
+      }
+    }
     tasks.set(taskKey,controller)
     try {
-      const uid = await this.checkOperationTarget(session)
+      const inputAtStart=session.inputRevision
+      const uid = await this.checkOperationTarget(session,kind)
       controller.signal.throwIfAborted()
       if (kind === 'softwareInventory') {
         const inventory=await runOperation(session.client,kind,undefined,controller.signal)
         if(!inventory.databases?.permissionDenied || uid!=='0' || session.host.username==='root')
           return {...inventory,terminalRoot:uid==='busy'?null:uid==='0'}
       }
-      const serviceDetails=kind==='containers'||kind==='logs'||kind==='supervisorServices'
+      const serviceDetails=kind==='containers'||kind==='logs'||kind==='supervisorServices'||kind==='supervisorLog'||kind==='readSupervisorConfig'
+      const promptChanged=()=>session.inputRevision!==inputAtStart || session.editingInput || !atFirewallShellPrompt(session.promptLine??'')
       if(serviceDetails){
-        try{return await runOperation(session.client,kind,input,controller.signal)}
-        catch(error){
-          if(uid!=='0'||session.host.username==='root'||!(error instanceof Error)||!/permission denied|permissionerror|access denied/i.test(error.message))throw error
+        try{
+          if(kind==='supervisorServices')return this.supervisorRows(session,await runOperation(session.client,kind,input,controller.signal))
+          if(logRequest){
+            const watch=session.logFollow
+            const follow=async(source:string|{id:string;lines:number})=>{
+              if(!watch || !session.client)return false
+              const {token}=watch
+              following=await followManagedLog(session.client,source,controller.signal,
+                text=>this.emit({id,type:'managed-log',token,text}),
+                ()=>{
+                  if(session.logFollow===watch)session.logFollow=undefined
+                  this.emit({id,type:'managed-log',token})
+                })
+              controller.signal.throwIfAborted()
+              return following
+            }
+            if(kind==='logs'){
+              const snapshot=await runOperation(session.client,kind,input,controller.signal)
+              const {id:container,lines}=input as OpsInput['logs']
+              if(snapshot?.running && await follow({id:container,lines}))return {...snapshot,following:true}
+              return snapshot
+            }
+            const {process,stream}=(input??{}) as OpsInput['supervisorLog']
+            const path=stream==='stdout'||stream==='stderr'?session.supervisorLogs?.get(process)?.[stream]:undefined
+            if(typeof path==='string' && path.startsWith('/') && path.length<=4096 && await follow(path))return {following:true}
+            return await runOperation(session.client,kind,input,controller.signal,path)
+          }
+          return await runOperation(session.client,kind,input,controller.signal)
+        }catch(error){
+          if(session.host.username==='root'||!(error instanceof Error)||!/permission denied|permissionerror|access denied/i.test(error.message))throw error
+          // Restricted logs may still require the elevated PTY. Never inject into a busy shell.
+          if(logRequest && (uid==='busy'||uid==='0'&&(session.terminalAccount||promptChanged())))return null
+          if(uid!=='0')throw error
         }
       }
-      if (serviceDetails || kind === 'serviceAction' || kind === 'softwareInventory' || kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
+      if (serviceDetails || serviceChange || kind === 'softwareInventory' || kind === 'nginxOverview' || kind === 'tuning' || kind === 'tuningLimits' || kind === 'applyTuning') {
         const payload = {...(input as object), login:session.host.username}
         if (kind === 'tuning') {
           const info = await runOperation(session.client,kind,payload,controller.signal)
           return {...info,root:uid==='0'}
         }
-        if ((kind === 'serviceAction' || kind === 'nginxAction' || kind === 'applyTuning') && uid !== '0') throw new Error(terminalRootRequired)
+        if ((serviceChange || kind === 'applyTuning') && uid !== '0') throw new Error(terminalRootRequired)
         const elevated = session.host.username !== 'root' && uid === '0'
-          && (serviceDetails || kind === 'serviceAction' || kind === 'softwareInventory' || kind === 'nginxOverview' || kind === 'nginxAction' || kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
+          && (serviceDetails || serviceChange || kind === 'softwareInventory' || kind === 'nginxOverview' || kind === 'applyTuning' || Boolean((input as {unit?:string})?.unit))
         if (!elevated) return await runOperation(session.client,kind,payload,controller.signal)
         const channel = session.channel, revision = session.inputRevision
         if (!channel || session.terminalAccount) throw new Error('当前终端正忙，请稍后重试')
@@ -368,11 +470,15 @@ export class SshSessions {
           const script = managedTerminalScript(kind,payload)
           const result = await withVerifiedTerminalScript(session.client,session.host.username,script,controller.signal,command=>{
             ensureIdle()
-            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,serviceDetails||kind==='serviceAction'||kind==='softwareInventory'?'software':kind.startsWith('nginx')?'nginx':'tuning')
+            return runTerminalCommand(channel,controller.signal,command,capture=>{session.firewallCapture=capture},120000,kind.startsWith('nginx')?'nginx':serviceDetails||serviceChange||kind==='softwareInventory'?'software':'tuning')
           })
           if (result.code) throw new Error('远端操作未完成，请刷新后检查实际状态')
           if(kind==='softwareInventory')return {...parseOperationResult<OpsResponse['softwareInventory']>(result.output),terminalRoot:true}
+          if(kind==='supervisorServices')return this.supervisorRows(session,parseOperationResult<SupervisorRow[]>(result.output))
           return parseOperationResult<OpsResponse[typeof kind]>(result.output)
+        } catch(error) {
+          if(logRequest && !controller.signal.aborted && session.state==='connected' && promptChanged())return null
+          throw error
         } finally { session.firewallCapture=undefined; session.terminalAccount=undefined }
       }
       if (kind === 'softwareInstall' || kind === 'softwareRemove' || kind === 'dockerDatabase') {
@@ -499,7 +605,10 @@ export class SshSessions {
         return {...info,status,active:status.startsWith('Status: active')}
       } finally { session.firewallCapture=undefined; session.terminalAccount = undefined }
     }
-    finally{if(tasks.get(taskKey)===controller)tasks.delete(taskKey)}
+    finally{
+      if(!following && session.logFollow?.controller===controller)session.logFollow=undefined
+      if(tasks.get(taskKey)===controller)tasks.delete(taskKey)
+    }
   }
   cancelScan(id:string){this.get(id).operations?.get('directories')?.abort()}
   async listLinuxUsers(id:string){
@@ -525,26 +634,48 @@ export class SshSessions {
       checkCleanupResult(code)
     } finally {session.terminalAccount=undefined}
   }
+  private async verifyAdminSession(target:Session) {
+    for(const other of this.sessions.values()){
+      if(!other.client || other.mode!=='terminal' || other.state!=='connected' || !other.hostKey?.equals(target.hostKey!) ||
+        other.host.address!==target.host.address || other.host.port!==target.host.port || other.host.username==='root')continue
+      if(!await isRootSession(other.client) && await this.checkOperationTarget(other)==='0')return
+    }
+    throw new Error('请先在本窗口用普通账号登录同一主机并提权到 root，保留该会话后再限制 root 登录')
+  }
+  async initializationUsed(id:string){
+    const session=this.get(id)
+    const client=session.client
+    if(session.state!=='connected'||!client||session.mode!=='terminal')throw new Error('请先连接 SSH 终端')
+    return initializationUsed(script=>execute(client,'exec /bin/sh -s',Buffer.from(script),128,5000))
+  }
+  async rootLoginPolicy(id:string){
+    const {client,foreground}=await this.accountSession(id)
+    const session=this.get(id)
+    if(!session.shellRootVerified || foreground!=='0')throw new Error(terminalRootRequired)
+    if(await isRootSession(client))return rootLoginPolicy(script=>execute(client,script,Buffer.alloc(0)),undefined,session.migratedPort)
+    return this.runElevatedAccount(session,client,run=>rootLoginPolicy(run))
+  }
   async createAccount(id: string, input: LinuxAccountInput, publicKeys: string[]) {
     const {operations, client, foreground} = await this.accountSession(id)
     const session=this.get(id)
     if (!session.shellRootVerified || foreground!=='0') throw new Error(terminalRootRequired)
     if (input.mode==='terminal' && input.username===session.host.username) throw new Error('新用户名不能与当前登录账户相同')
-    if (input.mode==='port' && input.username!==session.host.username) throw new Error('请使用当前登录账户验证新端口')
-    const create=(run?:TerminalRunner)=>operations.create(client,input,publicKeys,sudoNamespace(session.hostKey!,input.username),run)
-    if (input.mode!=='terminal' && input.mode!=='port' && await isRootSession(client)) {
+    if ((input.mode==='port'||input.mode==='maintenance') && input.username!==session.host.username) throw new Error('请使用当前登录账户验证新端口')
+    const create=(run?:TerminalRunner)=>{
+      const apply=()=>operations.create(client,input,publicKeys,sudoNamespace(session.hostKey!,input.username),run)
+      if(input.mode===undefined || input.mode==='initialize'||('oneClick' in input && input.oneClick)){
+        return operations.initializeOnce(run??(script=>execute(client,'exec /bin/sh -s',Buffer.from(script))),apply)
+      }
+      return apply()
+    }
+    if (input.mode!=='terminal' && !session.migratedPort && await isRootSession(client)) {
       if (!session.shellRootVerified) throw new Error(terminalRootRequired)
       return create()
     }
     return this.runTerminalMigration(session,client,create)
   }
   private async runTerminalMigration(session:Session,client:Client,action:(run:TerminalRunner)=>Promise<LinuxAccountResult>) {
-    const result=await this.runElevatedAccount(session,client,action)
-    if (!result.pendingStep && result.port && result.port!==session.host.port) {
-      session.migratedPort=result.port
-      session.host={...session.host,port:result.port}
-    }
-    return result
+    return this.runElevatedAccount(session,client,action)
   }
   async enableAccountSu(id: string, username: string) {
     const {operations, client} = await this.accountSession(id)

@@ -4,7 +4,7 @@ export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [ -r /etc/os-release ]; then . /etc/os-release
 elif [ -r /usr/lib/os-release ]; then . /usr/lib/os-release
 else exit 21; fi
-case "$ID" in debian|ubuntu|centos|rocky) ;; *) exit 21;; esac
+case "$ID" in debian|ubuntu|centos|rocky|almalinux) ;; *) exit 21;; esac
 
 users() {
   accounts=$(getent passwd) || return 1
@@ -81,7 +81,7 @@ if "$managed"; then
     awk -v u="$user" '$0!=u' "$base/.su/users" > "$tmp"
     mv -f -- "$tmp" "$base/.su/users"
   fi
-  rm -f -- "$base/$user/uid" "$base/$user/namespace" "$base/$user/auth" "$base/$user/signers" "$base/$user/"[0-9]*.pub "$base/$user/"key-*.pub
+  rm -f -- "$base/$user/standalone" "$base/$user/uid" "$base/$user/namespace" "$base/$user/auth" "$base/$user/signers" "$base/$user/"[0-9]*.pub "$base/$user/"key-*.pub
   rmdir -- "$base/$user"
 fi
 [ "$deleted" = 0 ] && [ ! -e "$home" ] && [ ! -L "$home" ] || exit 34

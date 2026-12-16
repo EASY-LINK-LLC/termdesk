@@ -77,7 +77,7 @@ describe('master password security manager',()=>{
   await expect(security.setup('short',5)).rejects.toThrow('8–1024')
   await expect(security.setup('😀😀😀😀',5)).rejects.toThrow('8–1024')
   await expect(security.setup('x'.repeat(1025),5)).rejects.toThrow('8–1024')
-  for(const value of [0,2,60,'5',undefined,NaN])await expect(security.setup(master,value)).rejects.toThrow('1、5、10 或 30')
+  for(const value of [-1,2,60,'0','5',undefined,NaN])await expect(security.setup(master,value)).rejects.toThrow('1、5、10 或 30')
   await expect(readFile(file)).rejects.toMatchObject({code:'ENOENT'})
  })
 
@@ -132,6 +132,20 @@ describe('master password security manager',()=>{
   security.activity();clock+=value*60_000-1;security.checkIdle();expect(security.status().locked).toBe(false)
   clock++;security.checkIdle();expect(security.status().locked).toBe(true)
   security.activity();expect(security.status().locked).toBe(true)
+ })
+
+ it('keeps never-lock sessions open until manually locked',async()=>{
+  let clock=0
+  const security=manager(undefined,()=>clock)
+  await security.setup(master,0)
+  clock+=86_400_000
+  security.checkIdle()
+  security.assertUnlocked()
+  expect(security.lock().locked).toBe(true)
+  const restarted=manager()
+  await restarted.initialize()
+  expect(restarted.status()).toMatchObject({locked:true,lockMinutes:0})
+  await expect(restarted.unlock(master)).resolves.toMatchObject({locked:false,lockMinutes:0})
  })
 
  it('checks expiry before accepting activity or encrypted operations',async()=>{

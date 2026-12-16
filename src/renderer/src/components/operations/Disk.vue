@@ -6,71 +6,79 @@ import type { OpsResponse } from '../../../../shared/operations'
 import ToolHeader from './ToolHeader.vue'
 import Button from '../ui/Button.vue'
 import DropdownMenu from '../ui/DropdownMenu.vue'
+import { size, usage } from '../../../../shared/capacity'
 import { read, errorText } from './client'
 
-const props = defineProps<{ title:string; session: string; visible: boolean }>()
+const props = defineProps<{ title?:string; session: string; visible: boolean; liveMounts?:OpsResponse['mounts'] }>()
 const emit = defineEmits<{ back:[]; directory: [path: string]; file: [path: string] }>()
 type Mount = OpsResponse['mounts'][number]
 const mounts = ref<Mount[]>([])
 const activeMount = ref('')
 const dirs = ref<OpsResponse['directories']>([])
 const path = ref(''), selected = ref(''), trail = ref<string[]>([])
-const loading = ref(true), busy = ref(false), error = ref(''), scanned = ref(false)
+const directoryList = ref<HTMLElement>()
+const listHeight = ref(0)
+const loading = ref(!props.liveMounts), busy = ref(false), error = ref(''), scanned = ref(false)
 const single = computed(() => mounts.value.length === 1 ? mounts.value[0] : undefined)
 const largest = computed(() => dirs.value.reduce((max, dir) => Math.max(max, dir.size), 0))
 let disposed = false
 
-function size(bytes: number) {
-  const units = ['B','KiB','MiB','GiB','TiB']
-  let i = 0
-  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++ }
-  return bytes.toFixed(i ? 1 : 0) + ' ' + units[i]
+function updateMounts(result:Mount[]) {
+  mounts.value = result
+  if (activeMount.value && result.some(m => m.path === activeMount.value)) return
+  if (busy.value) void cancel()
+  trail.value = []
+  listHeight.value = 0
+  selected.value = ''
+  dirs.value = []
+  scanned.value = false
+  error.value = ''
+  activeMount.value = result.find(m => m.path === '/')?.path ?? result[0]?.path ?? ''
+  path.value = activeMount.value
 }
-function usage(m: Mount) { return m.total > 0 ? Math.min(100, 100 * m.used / m.total) : 0 }
+
+// Performance ticks only refresh capacity. Directory scans stay user-initiated.
+watch(() => props.liveMounts, result => {
+  if (result) updateMounts(result)
+}, {immediate:true})
+
 async function load() {
   loading.value = true
   error.value = ''
   try {
     const result = await read(props.session, 'mounts')
     if (disposed) return
-    mounts.value = result
-    if (activeMount.value && result.some(m => m.path === activeMount.value)) {
-      if (scanned.value) await scan(path.value)
-      return
-    }
-    trail.value = []
-    selected.value = ''
-    dirs.value = []
-    scanned.value = false
-    activeMount.value = result.find(m => m.path === '/')?.path ?? result[0]?.path ?? ''
-    path.value = activeMount.value
+    updateMounts(result)
+    if (scanned.value) await scan(path.value)
   } catch (e) { if (!disposed) error.value = errorText(e) }
   finally { loading.value = false }
 }
-async function scan(target: string) {
+async function scan(target: string, nextTrail = trail.value, mount = activeMount.value) {
   if (busy.value || !target) return
-  if (path.value !== target) {
-    selected.value = ''
-    dirs.value = []
-    scanned.value = false
-  }
-  path.value = target
+  const origin = activeMount.value
   busy.value = true
   error.value = ''
   try {
     const result = await read(props.session, 'directories', {path: target})
-    if (disposed) return
+    if (disposed || origin !== activeMount.value || !mounts.value.some(m => m.path === mount)) return
+    // Swap the path and rows together. Keep the list viewport from collapsing
+    // when a shorter directory would otherwise scroll the performance panel.
+    if (directoryList.value) {
+      listHeight.value = directoryList.value.offsetHeight
+      if (path.value !== target) directoryList.value.scrollTop = 0
+    }
+    activeMount.value = mount
+    path.value = target
+    trail.value = nextTrail
     dirs.value = result
     if (!result.some(dir => dir.path === selected.value)) selected.value = ''
     scanned.value = true
-  } catch (e) { if (!disposed) error.value = errorText(e) }
+  } catch (e) { if (!disposed && origin === activeMount.value) error.value = errorText(e) }
   finally { busy.value = false }
 }
 function chooseMount(m: Mount) {
   if (busy.value || loading.value) return
-  activeMount.value = m.path
-  trail.value = []
-  void scan(m.path)
+  void scan(m.path, [], m.path)
 }
 function openInSftp() {
   if (busy.value) return
@@ -80,26 +88,25 @@ function openInSftp() {
 }
 function down(target: string) {
   if (busy.value) return
-  trail.value.push(path.value)
-  void scan(target)
+  void scan(target, [...trail.value, path.value])
 }
 async function cancel() {
   try { await window.termdesk?.ssh.cancelScan(props.session) }
   catch (e) { if (!disposed) notify(errorText(e),'error') }
 }
 watch(() => props.visible, visible => { if (!visible && busy.value) void cancel() })
-onMounted(load)
+onMounted(() => { if (!props.liveMounts) void load() })
 onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
 </script>
 
 <template>
   <div class="disk-panel">
-    <ToolHeader :title="title" refresh-label="刷新磁盘占用" :refreshing="loading || busy" @back="emit('back')" @refresh="load"/>
+    <ToolHeader v-if="title" :title="title" refresh-label="刷新磁盘占用" :refreshing="loading || busy" @back="emit('back')" @refresh="load"/>
     <button v-if="single" type="button" class="mount-card surface" :disabled="busy" :title="'扫描挂载点 '+single.path" @click="chooseMount(single)">
       <span class="card-top">
         <span class="drive-icon"><HardDrive /></span>
         <span class="mount-label"><small>挂载点</small><strong class="mono" :title="single.path">{{ single.path }}</strong></span>
-        <b class="percent">{{ Math.round(usage(single)) }}<small>%</small></b>
+        <b class="percent">{{ usage(single).toFixed(1) }}<small>%</small></b>
       </span>
       <span class="rail" aria-hidden="true"><i :class="{ high: usage(single) >= 85 }" :style="{width: usage(single)+'%'}" /></span>
       <span class="card-meta"><span>已用 <b>{{ size(single.used) }}</b> / {{ size(single.total) }}</span><span>inode 使用率 <b>{{ single.inodes }}%</b></span></span>
@@ -110,10 +117,10 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
         <button v-for="m in mounts" :key="m.path" class="mount-grid mount-row" :aria-pressed="activeMount === m.path" :disabled="busy" @click="chooseMount(m)">
           <span class="mount-name"><HardDrive /><strong class="mono" :title="m.path">{{ m.path }}</strong></span>
           <span class="volume">
-            <span class="amount"><span>{{ size(m.used) }} / {{ size(m.total) }}</span><b>{{ Math.round(usage(m)) }}%</b></span>
+            <span class="amount"><span>{{ size(m.used) }} / {{ size(m.total) }}</span><b>{{ usage(m).toFixed(1) }}%</b></span>
             <span class="rail" aria-hidden="true"><i :class="{high: usage(m) >= 85}" :style="{width: usage(m)+'%'}" /></span>
           </span>
-          <span class="inode right">{{ m.inodes }}%</span>
+          <span class="inode right"><span>inode </span>{{ m.inodes }}%</span>
           <Check v-if="activeMount === m.path" class="check" />
         </button>
       </div>
@@ -123,19 +130,20 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
     <template v-if="path">
       <div class="disk-toolbar">
         <strong class="directory-path mono" :title="path"><Folder /><span>{{ path }}</span></strong>
-        <Button v-if="trail.length" size="sm" :disabled="busy" @click="scan(trail.pop()!)"><CornerRightUp />上一级</Button>
-        <Button v-if="busy" size="sm" @click="cancel">取消扫描</Button>
+        <Button v-if="trail.length" size="sm" class="up-button" aria-label="上一级" title="上一级" :disabled="busy" @click="scan(trail.at(-1)!,trail.slice(0,-1))"><CornerRightUp /><span>上一级</span></Button>
+        <Button variant="ghost" size="sm" class="sftp-button" :disabled="busy" @click="openInSftp">在 SFTP 中打开 <ExternalLink /></Button>
+        <Button v-if="busy" size="sm" @click="cancel"><RefreshCw />取消扫描</Button>
         <Button v-else size="sm" class="scan-button" @click="scan(path)"><RefreshCw />扫描目录</Button>
       </div>
     </template>
     <p v-if="error" class="op-error" role="alert">{{ error }}</p>
-    <p v-if="busy" class="op-note" role="status">正在计算文件和目录占用…</p>
-    <div v-if="dirs.length" class="directory-list surface">
+    <p v-if="busy && !scanned" class="op-note" role="status">正在计算文件和目录占用…</p>
+    <div v-if="scanned" ref="directoryList" class="directory-list surface" :aria-busy="busy" :style="{'--list-height':listHeight+'px'}">
       <div class="dir-grid dir-head column-head"><span>名称</span><span class="relative">相对大小</span><span class="size-label">占用空间 <ArrowDown /></span></div>
       <DropdownMenu context appearance="files" :items="[{id:'sftp',label:'在 SFTP 中打开',icon:ExternalLink,disabled:busy}]" @select="openInSftp">
         <div>
           <div v-for="d in dirs" @contextmenu="selected = d.path" @focusin="selected = d.path" :key="d.path" class="dir-grid dir-row" :class="{chosen: selected === d.path}">
-            <button class="dir-select" :title="d.path" :aria-pressed="selected === d.path" :disabled="busy" @click="selected = d.path" @dblclick="d.kind === 'file' ? openInSftp() : down(d.path)">
+            <button class="dir-select" :title="d.path" :aria-pressed="selected === d.path" :disabled="busy" @click="selected = d.path" @dblclick.stop="d.kind === 'file' ? openInSftp() : down(d.path)">
               <span class="dir-name"><File v-if="d.kind === 'file'" /><Folder v-else /><span>{{ d.path.split('/').pop() }}</span></span>
               <span class="rail relative" aria-hidden="true"><i :style="{width: (largest ? 100*d.size/largest : 0)+'%'}" /></span>
               <span class="right">{{ size(d.size) }}</span>
@@ -144,9 +152,8 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
           </div>
         </div>
       </DropdownMenu>
+      <p v-if="!dirs.length" class="op-note">没有文件或子目录</p>
     </div>
-    <p v-else-if="scanned && !busy && !error" class="op-note">没有文件或子目录</p>
-    <div v-if="path" class="disk-footer"><Button variant="ghost" size="sm" :disabled="busy" @click="openInSftp">在 SFTP 中打开 <ExternalLink /></Button></div>
   </div>
 </template>
 
@@ -185,12 +192,14 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
 .mount-name svg,.dir-name svg,.directory-path svg { color:var(--muted-foreground); }
 .volume { display:grid; gap:5px; font-size:11px; }
 .inode { font-size:12px; }
+.inode span { display:none; }
 .disk-toolbar { display:flex; align-items:center; gap:6px; margin:22px 0 10px; }
 .directory-path { flex:1; font-size:14px; }
 .disk-toolbar .button { flex:none; }
-.disk-toolbar .button svg,.disk-footer .button svg,.size-label svg { width:13px; height:13px; }
+.disk-toolbar .button svg,.size-label svg { width:13px; height:13px; }
 .disk-toolbar .scan-button { background:color-mix(in srgb,var(--success) 17%,var(--toolbar-control-background)); border-color:color-mix(in srgb,var(--success) 35%,var(--toolbar-divider)); color:var(--foreground); }
-.directory-list { max-height:clamp(220px,45vh,480px); }
+.directory-list { --list-limit:clamp(220px,45vh,480px); min-height:min(var(--list-height),var(--list-limit)); max-height:var(--list-limit); overflow-anchor:none; }
+.directory-list .op-note { padding-inline:10px; }
 .dir-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(40px,14%) 78px 24px; align-items:center; column-gap:10px; padding:0 10px; }
 .dir-head { position:sticky; top:0; min-height:29px; background:var(--toolbar-background); z-index:1; }
 .size-label { display:inline-flex; align-items:center; justify-content:flex-end; white-space:nowrap; }
@@ -198,7 +207,6 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
 .dir-select .right { font-size:12px; color:var(--muted-foreground); }
 .dir-select .rail i { background:var(--muted-foreground); }
 .enter-dir.button { width:24px; height:28px; color:var(--muted-foreground); }
-.disk-footer { display:flex; justify-content:flex-end; margin-top:10px; }
 @container(max-width:460px) {
   .mount-grid { grid-template-columns:minmax(0,1fr) minmax(105px,1.35fr) 56px 13px; gap:6px; padding-inline:8px; }
   .amount { flex-wrap:wrap; gap:0 4px; }
@@ -206,5 +214,25 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
   .dir-grid { grid-template-columns:minmax(0,1fr) 73px 24px; column-gap:6px; }
   .dir-select { grid-column:span 2; }
   .relative { display:none; }
+}
+@container(max-width:400px) {
+  .disk-toolbar { flex-wrap:wrap; gap:6px; margin-top:14px; }
+  .directory-path { flex-basis:100%; }
+  .disk-toolbar .sftp-button { margin-left:auto; }
+}
+@container(max-width:340px) {
+  .mount-grid.column-head { display:none; }
+  .mount-row { grid-template-columns:minmax(0,1fr) auto 14px; gap:6px; padding:10px; }
+  .mount-name { grid-area:1/1; }
+  .inode { grid-area:1/2; }
+  .inode span { display:inline; }
+  .check { grid-area:1/3; }
+  .volume { grid-area:2/1/3/-1; }
+  .mount-card { padding:12px; }
+  .disk-toolbar .button { padding-inline:6px; gap:4px; }
+  .up-button span { display:none; }
+}
+@container(max-width:250px) {
+  .sftp-button svg { display:none; }
 }
 </style>

@@ -35,7 +35,7 @@ def database_inventory():
     if not shutil.which("docker"):
         result["error"] = "请先在常用软件中安装 Docker 和 Compose 插件"
         return result
-    template = '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Label "com.termdesk.database"}}'
+    template = '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Label "com.termdesk.database"}}|{{.Status}}|{{.Ports}}'
     try:
         # A read-only inventory must not wake a socket-activated Docker daemon.
         if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
@@ -52,14 +52,14 @@ def database_inventory():
         return result
     for row in rows.splitlines():
         fields = row.split("|")
-        if len(fields) != 5:
+        if len(fields) != 7:
             continue
-        cid, name, image, state, label = fields
+        cid, name, image, state, label, status, ports = fields
         repo = re.fullmatch(r"(?:(?:docker\.io/)?library/|docker\.io/)?(mysql|postgres|redis)(?::[\w.-]+)?(?:@sha256:[a-f0-9]{64})?", image)
         managed = label in containers and name == "termdesk-" + label
         product = label if managed else ({"mysql":"mysql", "postgres":"postgresql", "redis":"redis"}[repo[1]] if repo else None)
         if product:
-            containers[product].append(dict(id=cid, name=name, image=image, state=state, managed=managed))
+            containers[product].append(dict(id=cid, name=name, image=image, state=state, managed=managed, status=status, ports=ports))
     return result
 
 

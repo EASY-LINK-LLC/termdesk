@@ -1,0 +1,11 @@
+FROM almalinux:9
+
+RUN dnf -y --repo=baseos --setopt=install_weak_deps=False --setopt=max_parallel_downloads=8 install \
+      systemd dbus firewalld nftables iptables-nft openssh-server openssh-clients \
+      sudo util-linux shadow-utils python3 openssl iproute procps-ng passwd \
+      hostname iputils tar gzip less vim-minimal nano \
+ && dnf clean all
+
+# The port migration test rewrites Port in the main file and keeps drop-ins intact.
+ENV LAB_SSH_PORT=22225 LAB_FIREWALL=firewalld
+RUN sed -i "1iPort ${LAB_SSH_PORT}\\nPermitRootLogin yes\\nPasswordAuthentication yes" /etc/ssh/sshd_config

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { SftpFileTarget } from '../../shared/sftpWorkspace'
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, provide, reactive, ref, watch } from 'vue'
+import { nginxTemplateKey } from './nginxTemplate'
+import { supervisorTemplateKey } from './supervisorTemplate'
 import { independentSurface, rdpPortal } from '../../../prototypes/rdp/renderer/controlsWindow'
 import { Cloud, ShieldCheck, ChevronRight, Terminal, Server, KeyRound, Trash2, FolderSync, Settings2, Search, Plus, Folder, LayoutGrid, List, X, Pencil, Copy, Check, Ellipsis, PanelsTopLeft, Rows2, Square, LockKeyhole } from '@lucide/vue'
 import { MAX_GROUP_DEPTH, groupId, groupRows, type GroupRow } from '../../shared/hostGroups'
@@ -458,6 +460,23 @@ function startSplitResize(event:PointerEvent,index:number){
  stopSplitResize=cleanup;document.addEventListener('pointermove',move);document.addEventListener('pointerup',end);document.addEventListener('pointercancel',end);window.addEventListener('blur',cleanup,{once:true})
 }
 function splitKey(event:KeyboardEvent,index:number){const group=activeSplit.value;if(!group)return;if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();resizeSplit(group,index,group.weights[index]+(event.key==='ArrowUp'?-.05:.05))}else if(event.key==='Home'){event.preventDefault();group.weights=group.weights.map(()=>1/group.tabs.length)}}
+provide(nginxTemplateKey, {
+  read: key => workspace.value.nginxTemplates?.[key],
+  save: (key, original, text) => persistHostWorkspace(() => {
+    const templates=workspace.value.nginxTemplates
+    const current=templates?.[key]
+    if (current !== original && current !== text) throw new Error('模板已在其他窗口更新，请重新打开「生成配置」')
+    return {...workspace.value, nginxTemplates:{...templates,[key]:text}}
+  })
+})
+provide(supervisorTemplateKey, {
+  read: () => workspace.value.supervisorTemplate,
+  save: (original, text) => persistHostWorkspace(() => {
+    const current = workspace.value.supervisorTemplate
+    if (current !== original && current !== text) throw new Error('模板已在其他窗口更新，请重新打开「生成配置」')
+    return {...workspace.value, supervisorTemplate:text}
+  })
+})
 async function commitFirewallTemplate(original:FirewallTemplate|undefined,next?:FirewallTemplate){
  await persistHostWorkspace(()=>{
    const entries=[...(workspace.value.firewallTemplates??[])]

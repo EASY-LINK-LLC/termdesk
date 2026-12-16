@@ -14,9 +14,9 @@ class DockerDatabase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.addCleanup(os.umask, os.umask(0o077))
-        for target, attr, value in [(db, "PROJECT_ROOT", self.root), (os, "geteuid", lambda: 0)]:
+        for target, attr, value in [(db, "PROJECT_ROOT", self.root), (db, "ROOT_UID", os.geteuid())]:
             mock = patch.object(target, attr, value)
             mock.start()
             self.addCleanup(mock.stop)
@@ -32,7 +32,8 @@ class DockerDatabase(unittest.TestCase):
             password = (project / ".env").read_text()
             self.assertEqual((project / ".env").stat().st_mode & 0o777, 0o600)
             self.assertEqual((project / "compose.yaml").read_text(), compose)
-            self.assertEqual(run.call_args.args[0][-5:], ["up", "-d", "--no-build", "--no-recreate", "database"])
+            self.assertEqual(run.call_args_list[-2].args[0][-3:], ["-", "config", "--quiet"])
+            self.assertEqual(run.call_args.args[0][-8:], ["up", "-d", "--no-build", "--no-recreate", "--wait", "--wait-timeout", "180", "database"])
             (project / "data").mkdir()
             (project / "data" / "PG_VERSION").write_text("17")
             db.manage_database("postgresql", "deploy", compose, "")
@@ -57,3 +58,15 @@ class DockerDatabase(unittest.TestCase):
             inspect.return_value = cid + " /termdesk-redis redis"
             db.manage_database("redis", "remove", "", cid)
             self.assertEqual([call.args[0][-2:] for call in run.call_args_list], [["stop", cid], ["rm", cid]])
+
+    def test_validation_failure_preserves_manifest_and_does_not_start(self):
+        project = self.root / "mysql"
+        project.mkdir()
+        original = project / "compose.yaml"
+        original.write_text("existing")
+        with patch.object(db.subprocess, "check_output", return_value=""), \
+             patch.object(db.subprocess, "run", side_effect=[None, ValueError("invalid")]) as run:
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                db.manage_database("mysql", "deploy", "broken", "")
+            self.assertEqual(original.read_text(), "existing")
+            self.assertEqual(run.call_count, 2)

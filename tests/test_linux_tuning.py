@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 source = Path(__file__).resolve().parents[1] / "src/main"
 ops = types.ModuleType("tuning_tests")
-for name in ("linux-tuning.py", "linux-operations.py"):
+for name in ("linux-metrics.py", "linux-tuning.py", "linux-operations.py"):
     exec(compile((source / name).read_text(), name, "exec"), ops.__dict__)
 
 

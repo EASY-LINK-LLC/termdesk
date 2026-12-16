@@ -1,14 +1,21 @@
-"""Inspect the packaged Nginx service on the current SSH host."""
+"""Inspect and manage the packaged Nginx service on the current SSH host."""
+import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 os.environ.update(LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin")
+LOCK_FILE = "/run/termdesk-nginx.lock"
 ACTIONS = ("start", "stop", "restart", "reload")
 # Preserve delimiters in quoted strings, escaped characters and ${variables}.
 TOKEN = re.compile(r"""\s+|\#[^\n]*|[{};]|(?:\\.|\$\{[^}]*\}|"(?:(?:\\.)|[^"\\])*"|'(?:(?:\\.)|[^'\\])*'|[^\s;{}\\"'])+""", re.S)
@@ -44,6 +51,7 @@ def parse_dump(dump):
     sites, stack = [], []
     workers, http_root = "", ""
     masks = {}
+    directories = []
 
     def walk(path, parents):
         nonlocal workers, http_root
@@ -56,6 +64,10 @@ def parse_dump(dump):
             key, values = args[0], args[1:]
             if key == "include" and end == ";":
                 pattern = os.path.normpath(os.path.join(base, values[0]))
+                if stack == ["http"] and os.path.basename(pattern) in ("*.conf", "*"):
+                    directory = os.path.dirname(pattern)
+                    if os.path.isdir(directory):
+                        directories.append(directory)
                 if pattern not in masks:
                     parts = pattern.split("/")
                     masks[pattern] = [p for p in files if len(p.split("/")) == len(parts)
@@ -67,7 +79,7 @@ def parse_dump(dump):
                 continue
             if end == "{":
                 if key == "server" and stack == ["http"]:
-                    sites.append(dict(names=[], listen=[], roots=[], proxies=[], file=path, default=False))
+                    sites.append(dict(names=[], listen=[], roots=[], proxies=[], file=path, default=False, ssl=False, redirect=False))
                 stack.append(key)
                 continue
             if key == "worker_processes" and not stack:
@@ -80,6 +92,7 @@ def parse_dump(dump):
             if len(stack) == 2 and key == "server_name":
                 site["names"].extend(values)
             if len(stack) == 2 and key == "listen":
+                site["ssl"] |= "ssl" in values[1:]
                 endpoint = values[0]
                 if endpoint.startswith("unix:"):
                     address = endpoint
@@ -91,6 +104,8 @@ def parse_dump(dump):
                 transport = "udp" if "quic" in values[1:] else "tcp"
                 site["listen"].append(address if endpoint.startswith("unix:") else address + "/" + transport)
                 site["default"] |= bool({"default_server", "default"} & set(values[1:]))
+            if len(stack) == 2 and key == "return" and values[0] in ("301", "302", "307", "308"):
+                site["redirect"] = True
             if key in ("root", "alias"):
                 site["roots"].append(" ".join(values))
             if key in ("proxy_pass", "fastcgi_pass", "uwsgi_pass", "grpc_pass", "scgi_pass"):
@@ -106,7 +121,8 @@ def parse_dump(dump):
             site["roots"] = [http_root]
     # nginx -T appends one newline after each file, including empty files.
     raw = files[main]
-    return dict(path=main, text=raw[:-1] if raw.endswith("\n") else raw, workers=workers, sites=sites)
+    directory = next((d for d in directories if os.path.basename(d) == "conf.d"), directories[0] if directories else "")
+    return dict(path=main, directory=directory, text=raw[:-1] if raw.endswith("\n") else raw, workers=workers, sites=sites)
 
 
 def run(argv, check=True):
@@ -138,6 +154,112 @@ def config_args(command):
     return args
 
 
+def inspect_sites(args):
+    result = run([*args, "-T"])
+    if len(result.stdout) > 8 * 1024 * 1024:
+        raise ValueError("Nginx 配置转储超过 8 MiB")
+    conflicts = [line.partition("conflicting server name")[2] for line in result.stderr.splitlines() if "conflicting server name" in line]
+    return parse_dump(result.stdout), conflicts
+
+
+def site_revision(path):
+    if not path.is_file() or path.stat().st_size > 262144 or path.stat().st_nlink != 1:
+        raise ValueError("请选择独立的站点配置文件（最大 256 KiB）")
+    raw = path.read_bytes()
+    return dict(text=raw.decode("utf-8"), revision=hashlib.sha256(os.fsencode(path) + b"\0" + raw).hexdigest())
+
+
+@contextmanager
+def finish_publication():
+    # A disappearing SSH channel must not interrupt validation or restoration.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGTERM, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+
+def manage_site(kind, data, args):
+    config, warnings = inspect_sites(args)
+    path = Path(data["path"])
+    main = Path(config["path"]).resolve()
+    existing = kind == "nginxSiteRead" or "revision" in data
+    if existing:
+        if str(path) not in {site["file"] for site in config["sites"]}:
+            raise ValueError("站点配置已变化，请刷新")
+    elif not config["directory"] or str(path.parent) != config["directory"] or not re.fullmatch(
+            r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.conf", path.name) or ".." in path.name or len(path.name) > 255:
+        raise ValueError("请使用 http 块包含的配置目录和有效的 .conf 文件名")
+    target = path.resolve()
+    # Support sites-enabled symlinks only within the same trusted configuration tree.
+    if not path.is_absolute() or ".." in path.parts or target == main or main.parent not in target.parents or (not existing and path.is_symlink()):
+        raise ValueError("仅允许管理主配置目录内的独立站点文件")
+    for directory in target.parents:
+        info = directory.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("站点配置目录必须由 root 管理，且其他用户不可写")
+        if directory == main.parent:
+            break
+    if existing:
+        original = site_revision(target)
+        if kind == "nginxSiteRead":
+            return original
+        if original["revision"] != data["revision"]:
+            raise ValueError("文件已被其他操作修改，请重新打开后编辑")
+    elif os.path.lexists(path):
+        raise ValueError("同名文件已存在，请从站点列表编辑或更换文件名")
+    text = data["text"]
+    if len(text) > 65536 or "{{" in text or "\0" in text:
+        raise ValueError("请检查站点配置长度和待填项")
+    depth = servers = 0
+    for words, end in directives(text):
+        if not depth and (not words or words[0] != "server" or end != "{"):
+            raise ValueError("站点文件顶层仅允许 server 块")
+        if end == "{":
+            if not depth:
+                servers += 1
+            depth += 1
+        elif end == "}":
+            depth -= 1
+    if not servers or depth:
+        raise ValueError("请检查 server 配置块")
+    # Dot files stay outside both *.conf and sites-enabled/* globs.
+    with finish_publication(), tempfile.TemporaryDirectory(prefix=".termdesk-", dir=target.parent) as tmp:
+        candidate = Path(tmp) / "candidate"
+        backup = Path(tmp) / "original"
+        with candidate.open("xb") as stream:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if existing:
+            meta = target.stat()
+            if meta.st_uid != os.geteuid() or meta.st_mode & 0o022:
+                raise ValueError("仅可编辑由 root 管理且其他用户不可写的配置文件")
+            os.chown(candidate, meta.st_uid, meta.st_gid)
+            candidate.chmod(stat.S_IMODE(meta.st_mode))
+            if site_revision(target)["revision"] != data["revision"]:
+                raise ValueError("文件已变化，请重新打开")
+            os.link(target, backup)
+            os.replace(candidate, target)
+        else:
+            candidate.chmod(0o640)
+            os.link(candidate, target)
+        try:
+            # -T runs the full syntax check and verifies this exact include was loaded.
+            checked, conflicts = inspect_sites(args)
+            if path.resolve() != target or not any(site["file"] == str(path) for site in checked["sites"]):
+                raise ValueError("站点未被当前 Nginx 配置引用")
+            if len(conflicts) > len(warnings) or any(w not in warnings for w in conflicts):
+                raise ValueError("域名和监听端口与已有站点冲突")
+        except BaseException as exc:
+            if existing:
+                os.replace(backup, target)
+            else:
+                target.unlink()
+            raise ValueError("Nginx 校验失败，已回滚：" + str(exc)) from exc
+    return dict(path=str(path))
+
+
 def operation(kind, data):
     binary = shutil.which("nginx")
     if not binary:
@@ -149,19 +271,28 @@ def operation(kind, data):
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             state, command, status_error = "unknown", "", str(error)
         try:
-            dump = run([binary, *config_args(command), "-T"]).stdout
-            if len(dump) > 8 * 1024 * 1024:
-                raise ValueError("Nginx 配置转储超过 8 MiB")
-            config = parse_dump(dump)
+            config, _ = inspect_sites([binary, *config_args(command)])
             return dict(state=state, config=config, error="", statusError=status_error)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
             return dict(state=state, config=None, error=str(error), statusError=status_error)
     action = data.get("action")
-    if kind != "nginxAction" or action not in ACTIONS:
+    if kind not in ("nginxSiteRead", "nginxSiteWrite") and (kind != "nginxAction" or action not in ACTIONS):
         raise ValueError("未知 Nginx 操作")
     if os.geteuid() != 0:
         raise ValueError("请在当前终端切换到 root 后重试")
+    # Serialize edits and service reloads across SSH sessions.
+    with open(LOCK_FILE, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("另一个会话正在操作 Nginx，请稍后刷新重试")
+        return change(kind, data, binary, action)
+
+
+def change(kind, data, binary, action):
     state, command = service()
+    if kind in ("nginxSiteRead", "nginxSiteWrite"):
+        return manage_site(kind, data, [binary, *config_args(command)])
     if state != ("stopped" if action == "start" else "running"):
         raise ValueError("服务状态已变化，请刷新后重试")
     args = [binary, *config_args(command)]

@@ -41,6 +41,52 @@ function workspace(directory=dir){
 beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'td-db-test-'));native=new TestNative(nativeFile)})
 afterEach(()=>rmSync(dir,{force:true,recursive:true}))
 describe('SQLCipher portable workspace',()=>{
+ it('restores the shared Supervisor template after restart and keeps it on backup merge',async()=>{
+  const {supervisorTemplate}=await import('../src/shared/supervisorConfig')
+  const {db}=workspace(),source=workspace(join(dir,'incoming')).db
+  await db.initialize();await db.setup(pass,10)
+  await source.initialize();await source.setup(next,5)
+  source.write('workspace-v1.json',JSON.stringify({...createDemo(),supervisorTemplate}))
+  const backup=source.inspectBackup(source.file)
+  await db.importBackup(backup,next)
+  db.lock()
+  const restarted=workspace().db
+  await restarted.initialize();await restarted.unlock(pass)
+  const saved=JSON.parse(restarted.read('workspace-v1.json')!)
+  expect(saved.supervisorTemplate).toBe(supervisorTemplate)
+  const edited=supervisorTemplate+'; local edit\n'
+  restarted.write('workspace-v1.json',JSON.stringify({...saved,supervisorTemplate:edited}))
+  await restarted.importBackup(backup,next)
+  expect(JSON.parse(restarted.read('workspace-v1.json')!).supervisorTemplate).toBe(edited)
+ })
+ it('persists never-lock and starts a fresh deadline when automatic locking is re-enabled',async()=>{
+  const {db}=workspace()
+  await db.initialize()
+  await db.setup(pass,5)
+  expect(db.autoLockDisabled).toBe(false)
+  await db.setLockMinutes(0)
+  expect(db.autoLockDisabled).toBe(true)
+  expect(db.lock().locked).toBe(true)
+  const restarted=workspace().db
+  await restarted.initialize()
+  expect(restarted.status()).toMatchObject({locked:true,lockMinutes:0})
+  expect(restarted.autoLockDisabled).toBe(false)
+  await restarted.unlock(pass)
+  expect(restarted.autoLockDisabled).toBe(true)
+  const now=Date.now()+86_400_000
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now)
+  try{
+   restarted.checkIdle()
+   restarted.assertUnlocked()
+   await expect(restarted.setLockMinutes(1)).resolves.toMatchObject({locked:false,lockMinutes:1})
+   expect(restarted.autoLockDisabled).toBe(false)
+   clock.mockReturnValue(now+59_999)
+   restarted.assertUnlocked()
+   clock.mockReturnValue(now+60_000)
+   restarted.checkIdle()
+   expect(restarted.status().locked).toBe(true)
+  }finally{clock.mockRestore()}
+ })
  it('preserves the destination when the temporary database exceeds its read limit',()=>{
   const file=join(dir,'existing.db')
   writeFileSync(file,'untouched')

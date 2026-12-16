@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { notify } from '../../tips'
-import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
+import {computed,onBeforeUnmount,onMounted,ref,useId} from 'vue'
+import { ArrowLeftRight, ChevronDown, Files, Gauge, ListOrdered, Network } from '@lucide/vue'
 import type {LimitDetails,TuningChange,TuningOverview} from '../../../../shared/linuxTuning'
 import Button from '../ui/Button.vue'
 import Select from '../ui/Select.vue'
@@ -11,6 +12,7 @@ import {read,errorText} from './client'
 
 const props=defineProps<{session:string;title:string}>()
 defineEmits<{back:[]}>()
+const group=useId()
 const info=ref<TuningOverview>(), limits=ref<LimitDetails>(), services=ref<string[]>([])
 const busy=ref(false), error=ref(''), limitError=ref(''), serviceError=ref('')
 const unit=ref(''), algorithm=ref(''), persist=ref(false), restart=ref(false), soft=ref(''), hard=ref('')
@@ -84,9 +86,12 @@ async function apply(){
 }
 function mib(value:number|null){return value==null?'—':(value/1024).toLocaleString('zh-CN',{maximumFractionDigits:1})+' MiB'}
 function rate(value:number|null){return value==null?'—':(value/1024).toFixed(1)+' KiB/s'}
-const connRatio=computed(()=>{
-  const count=info.value?.connCount,max=Number(info.value?.connMax)
-  return count!=null&&max>0?'（'+(Number(count)*100/max).toFixed(1)+'%）':''
+function percent(used:number|string|null,total:number|string|null){
+  return used!=null&&Number(total)>0?(Number(used)*100/Number(total)).toFixed(1)+'%':'—'
+}
+const swapUsed=computed(()=>{
+  const host=info.value
+  return host?.swapTotal!=null&&host.swapFree!=null?host.swapTotal-host.swapFree:null
 })
 onMounted(refresh)
 </script>
@@ -97,52 +102,101 @@ onMounted(refresh)
   <p v-if="busy&&!info" class="op-note">正在读取主机参数…</p>
   <template v-if="info">
     <RootSessionNotice v-if="!info.root"/>
-    <h3>TCP 拥塞控制</h3>
-    <div class="op-box tuning-box">
-      <div class="op-field"><span>当前算法</span><strong>{{info.algorithm??'不可用'}}</strong></div>
-      <div class="op-field"><span>BBR</span><span>{{info.available.includes('bbr')?'已注册':info.bbrModule?'可加载模块':'未检测到'}}</span></div>
-      <details><summary>出口队列 · {{info.iface||'未知网卡'}}</summary><pre>{{info.qdisc||'未取得队列规则'}}</pre></details>
-      <p v-if="info.savedAlgorithm" class="op-note">TermDesk 启动配置 · {{info.savedAlgorithm}}</p>
-      <label class="op-field">目标算法<Select v-model="algorithm" :options="algorithms" label="目标拥塞控制算法" :disabled="!editable"/></label>
-      <label><input v-model="persist" type="checkbox" :disabled="!editable"/> 同时写入启动配置</label>
-      <div class="op-actions"><Button size="sm" :disabled="!editable||!algorithm||(algorithm===info.algorithm&&(!persist||info.savedAlgorithm===algorithm))" @click="review('algorithm')">审查更改</Button></div>
-    </div>
-    <h3>打开文件数</h3>
-    <div class="op-box tuning-box">
-      <label class="op-field">作用对象<Select :model-value="unit" :options="targets" label="选择登录用户或服务" :disabled="busy" @update:model-value="selectTarget"/></label>
-      <p v-if="serviceError" class="op-note">{{serviceError}}</p>
-      <p v-if="limitError" class="op-error">{{limitError}}</p>
-      <template v-if="limits">
-        <div class="op-field"><span>{{unit?'服务加载值':'SSH 会话值'}} · 软 / 硬</span><strong>{{limits.soft}} / {{limits.hard}}</strong></div>
-        <p v-if="limits.saved.length" class="op-note">已保存 · {{limits.saved.join(' / ')}}</p>
-        <p v-if="!unit" class="op-note">{{limits.pam?'SSH 的 PAM 会话配置包含 pam_limits':'未检测到 SSH PAM 会话加载 pam_limits'}}。{{limits.usePam===null?'SSH 的 UsePAM 状态未核实':limits.usePam?'SSH 已启用 PAM':'SSH 已关闭 PAM，登录时不会应用此配置'}}。</p>
-        <details v-if="unit"><summary>运行进程 · {{limits.processCount}}</summary>
-          <p v-for="p in limits.processes" :key="p.pid" class="op-note">PID {{p.pid}} · 已用 {{p.used??'—'}} · 软 {{p.soft??'—'}} / 硬 {{p.hard??'—'}}</p>
-          <p v-if="limits.processCount>limits.processes.length" class="op-note">显示前 {{limits.processes.length}} 个进程</p>
-        </details>
-        <div class="limit-inputs"><label>软限制<input v-model="soft" class="input" inputmode="numeric" :disabled="!editable"/></label><label>硬限制<input v-model="hard" class="input" inputmode="numeric" :disabled="!editable"/></label></div>
-        <p class="op-note">单进程硬限制上界 {{info.nrOpen??'—'}} · 整机已分配 / 上限 {{info.fileNr[0]??'—'}} / {{info.fileNr[2]??'—'}}</p>
-        <label v-if="unit&&limits.active"><input v-model="restart" type="checkbox" :disabled="!editable"/> 保存后重启此服务</label>
-        <div class="op-actions"><Button size="sm" :disabled="!editable||!validLimits" @click="review('nofile')">审查更改</Button></div>
-      </template>
-    </div>
-    <h3>TCP 监听队列</h3>
-    <div class="op-box tuning-box">
-      <div class="op-field"><span>监听 / 半连接队列上限</span><strong>{{info.somax??'—'}} / {{info.syn??'—'}}</strong></div>
-      <p class="op-note">{{info.seconds}} 秒采样新增监听溢出 {{info.overflows??'—'}} 次</p>
-      <details><summary>监听端点 · {{info.listenersTotal??'未取得'}}</summary>
-        <div v-for="(row,i) in info.listeners" :key="i" class="op-field"><span>{{row.address}}</span><span>{{row.queued}} / {{row.limit}}</span></div>
-        <p class="op-note">当前排队 / backlog，最多显示 100 项</p>
+    <h3>参数设置</h3>
+    <div class="op-box tuning-group">
+      <details :name="group">
+        <summary class="op-row">
+          <Gauge/><span>TCP 拥塞控制</span>
+          <strong>{{info.algorithm??'不可用'}}</strong><ChevronDown/>
+        </summary>
+        <div class="tuning-body">
+          <label class="op-field">目标算法<Select v-model="algorithm" :options="algorithms" label="目标拥塞控制算法" :disabled="!editable"/></label>
+          <p class="op-note">BBR {{info.available.includes('bbr')?'已注册':info.bbrModule?'可加载模块':'未检测到'}}<template v-if="info.savedAlgorithm"> · 启动配置 {{info.savedAlgorithm}}</template></p>
+          <details>
+            <summary>出口队列 · {{info.iface||'未知网卡'}}</summary>
+            <pre>{{info.qdisc||'未取得队列规则'}}</pre>
+          </details>
+          <div class="op-actions">
+            <label><input v-model="persist" type="checkbox" :disabled="!editable"/>写入启动配置</label>
+            <Button size="sm" :disabled="!editable||!algorithm||(algorithm===info.algorithm&&(!persist||info.savedAlgorithm===algorithm))" @click="review('algorithm')">审查更改</Button>
+          </div>
+        </div>
+      </details>
+      <details :name="group">
+        <summary class="op-row">
+          <Files/><span>打开文件数<small v-if="unit" :title="unit">{{unit}}</small></span>
+          <strong v-if="limits" :title="(unit?'服务加载值':'SSH 会话值')+' · '+limits.target+' · 软限制 / 硬限制'">{{limits.soft}} / {{limits.hard}}</strong>
+          <strong v-else>{{limitError?'读取失败':'读取中…'}}</strong><ChevronDown/>
+        </summary>
+        <div class="tuning-body">
+          <label class="op-field">作用对象<Select :model-value="unit" :options="targets" label="选择登录用户或服务" :disabled="busy" @update:model-value="selectTarget"/></label>
+          <p v-if="serviceError" class="op-note">{{serviceError}}</p>
+          <p v-if="limitError" class="op-error" role="alert">{{limitError}}</p>
+          <template v-if="limits">
+            <div class="limit-inputs">
+              <label>软限制<input v-model="soft" class="input" inputmode="numeric" :disabled="!editable"/></label>
+              <label>硬限制<input v-model="hard" class="input" inputmode="numeric" :disabled="!editable"/></label>
+            </div>
+            <p v-if="!validLimits&&editable" class="op-error">{{info.nrOpen?'请输入正整数，软限制 ≤ 硬限制 ≤ '+info.nrOpen:'无法读取单进程上限'}}</p>
+            <p v-if="limits.saved.length" class="op-note">已保存 · {{limits.saved.join(' / ')}}</p>
+            <p v-if="!unit&&limits.usePam===false" class="op-note">SSH 已关闭 PAM，登录时不会应用此配置。</p>
+            <p v-else-if="!unit&&!limits.pam" class="op-note">未检测到 SSH 加载 pam_limits，登录时可能不生效。</p>
+            <details>
+              <summary>{{unit?'系统限制与运行进程':'系统限制与 PAM'}}</summary>
+              <p class="op-note">单进程上限 {{info.nrOpen??'—'}} · 整机已分配 / 上限 {{info.fileNr[0]??'—'}} / {{info.fileNr[2]??'—'}}</p>
+              <p v-if="!unit" class="op-note">pam_limits {{limits.pam?'已配置':'未检测到'}} · UsePAM {{limits.usePam==null?'未核实':limits.usePam?'已开启':'已关闭'}}</p>
+              <template v-else>
+                <p class="op-note">运行进程 {{limits.processCount}}<template v-if="limits.processCount>limits.processes.length"> · 显示前 {{limits.processes.length}} 个</template></p>
+                <p v-for="p in limits.processes" :key="p.pid" class="op-note">PID {{p.pid}} · 已用 {{p.used??'—'}} · 软 {{p.soft??'—'}} / 硬 {{p.hard??'—'}}</p>
+              </template>
+            </details>
+            <div class="op-actions">
+              <label v-if="unit&&limits.active"><input v-model="restart" type="checkbox" :disabled="!editable"/>保存后重启服务</label>
+              <Button size="sm" :disabled="!editable||!validLimits" @click="review('nofile')">审查更改</Button>
+            </div>
+          </template>
+        </div>
       </details>
     </div>
-    <h3>连接跟踪</h3>
-    <div class="op-box tuning-box"><div class="op-field"><span>已用 / 上限</span><strong>{{info.connCount??'—'}} / {{info.connMax??'—'}} {{connRatio}}</strong></div></div>
-    <h3>内存交换</h3>
-    <div class="op-box tuning-box">
-      <div class="op-field"><span>可用内存</span><strong>{{mib(info.memAvailable)}}</strong></div>
-      <div class="op-field"><span>Swap 已用 / 总量</span><span>{{mib(info.swapTotal!=null&&info.swapFree!=null?info.swapTotal-info.swapFree:null)}} / {{mib(info.swapTotal)}}</span></div>
-      <div class="op-field"><span>换入 / 换出</span><span>{{rate(info.swapRates[0])}} / {{rate(info.swapRates[1])}}</span></div>
-      <div class="op-field"><span>swappiness</span><strong>{{info.swappiness??'—'}}</strong></div>
+
+    <h3>运行状态</h3>
+    <div class="op-box tuning-group">
+      <details :name="group">
+        <summary class="op-row">
+          <ListOrdered/><span>TCP 监听队列</span>
+          <strong>{{info.overflows==null?'—':'溢出 '+info.overflows+' 次'}}</strong><ChevronDown/>
+        </summary>
+        <div class="tuning-body">
+          <div class="op-field"><span>监听 / 半连接上限</span><strong>{{info.somax??'—'}} / {{info.syn??'—'}}</strong></div>
+          <p class="op-note">{{info.seconds}} 秒采样 · 监听端点 {{info.listenersTotal??'未取得'}}</p>
+          <div v-if="info.listeners?.length" class="op-scroll">
+            <div class="op-field"><span>监听地址</span><span>排队 / 上限</span></div>
+            <div v-for="(row,i) in info.listeners" :key="i" class="op-field"><span>{{row.address}}</span><strong>{{row.queued}} / {{row.limit}}</strong></div>
+            <p v-if="info.listenersTotal&&info.listenersTotal>info.listeners.length" class="op-note">显示前 {{info.listeners.length}} 项</p>
+          </div>
+        </div>
+      </details>
+      <details :name="group">
+        <summary class="op-row">
+          <Network/><span>连接跟踪</span>
+          <strong>{{percent(info.connCount,info.connMax)}}</strong><ChevronDown/>
+        </summary>
+        <div class="tuning-body">
+          <div class="op-field"><span>已用 / 上限</span><strong>{{info.connCount??'—'}} / {{info.connMax??'—'}}</strong></div>
+        </div>
+      </details>
+      <details :name="group">
+        <summary class="op-row">
+          <ArrowLeftRight/><span>内存交换</span>
+          <strong>{{info.swapTotal===0?'未启用':percent(swapUsed,info.swapTotal)}}</strong><ChevronDown/>
+        </summary>
+        <div class="tuning-body">
+          <div class="op-field"><span>可用内存</span><strong>{{mib(info.memAvailable)}}</strong></div>
+          <div class="op-field"><span>Swap 已用 / 总量</span><strong>{{mib(swapUsed)}} / {{mib(info.swapTotal)}}</strong></div>
+          <div class="op-field"><span>换入 / 换出</span><strong>{{rate(info.swapRates[0])}} / {{rate(info.swapRates[1])}}</strong></div>
+          <div class="op-field"><span>swappiness</span><strong>{{info.swappiness??'—'}}</strong></div>
+        </div>
+      </details>
     </div>
   </template>
   <Dialog v-model:open="reviewing" :busy="busy" title="审查参数更改" :description="info?.host">
@@ -161,12 +215,32 @@ onMounted(refresh)
 </template>
 
 <style scoped>
-.tuning-box{padding:6px 10px 8px}
-.tuning-box label,.tuning-box summary{font-size:12px}
-.tuning-box summary{cursor:pointer;padding:6px 0}
-.tuning-box pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
-.tuning-box .op-actions{margin-bottom:0}
-.limit-inputs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.tuning-group{font-variant-numeric:tabular-nums}
+.tuning-group>details+details{border-top:1px solid var(--toolbar-divider)}
+summary{cursor:pointer}
+summary:focus-visible{outline:1px solid var(--ring);outline-offset:-1px}
+.op-row{min-height:46px;padding-inline:12px;gap:10px;list-style:none}
+.op-row svg{flex:none;color:var(--muted-foreground)}
+.op-row small{display:block;max-width:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
+.op-row strong{max-width:52%;font-weight:500;overflow-wrap:anywhere;text-align:right}
+details[open]>.op-row svg{color:var(--success)}
+details[open]>.op-row svg:last-child{transform:rotate(180deg)}
+.tuning-body{padding:10px 12px;border-top:1px solid var(--toolbar-divider);background:var(--toolbar-background);font-size:12px;color:var(--muted-foreground);overflow-wrap:anywhere}
+.tuning-body summary{padding:5px 0}
+.tuning-body pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+.tuning-body .op-field{min-height:28px}
+.tuning-body .op-field strong{text-align:right}
+.tuning-body .op-actions{margin-bottom:0}
+.op-actions label{display:flex;align-items:center;gap:6px;margin-right:auto;color:var(--foreground)}
+.op-actions input{margin:0}
+.limit-inputs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-block:10px}
 .limit-inputs label{display:grid;gap:4px;min-width:0}
 .limit-inputs input{width:100%;min-width:0}
+@container(max-width:300px){
+  .op-row{padding-inline:9px;gap:6px}
+  .op-row strong{font-size:12px}
+  .tuning-body{padding-inline:9px}
+  .tuning-body .op-field{flex-wrap:wrap;gap:4px;padding-block:3px}
+  .op-field strong{margin-left:auto}
+}
 </style>

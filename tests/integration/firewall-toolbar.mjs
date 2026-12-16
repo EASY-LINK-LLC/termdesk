@@ -36,6 +36,7 @@ try {
       resize:async()=>{}, close:async()=>{}, history:async()=>[],
       onEvent:f=>{onEvent=f;return ()=>{}},
       operation:async(id,kind,input)=>{
+        if(kind==='performance')return {cpu:{cores:1,total:1,idle:1},memory:{used:1,total:2},disks:[],network:{time:1,interfaces:[]}}
         window.reads.push({id,kind,input})
         const readable=window.rootShell && input.useTerminal===true
         return {manager:'ufw',peer:'192.0.2.1',port:22,terminalOnly:true,
@@ -50,7 +51,7 @@ try {
     await tool('防火墙快捷设置').click()
     await (root?page.getByText('已启用',{exact:true}):page.getByText('需要当前终端的 root 权限')).waitFor()
     await tool('运维工具').click()
-    await page.getByText('账户管理',{exact:true}).waitFor()
+    await page.getByText('常用功能',{exact:true}).waitFor()
   }
   assert.deepEqual(await page.evaluate(()=>window.reads.filter(r=>r.kind==='firewall')),Array.from({length:3},()=>({
     id:'fixture-session',kind:'firewall',input:{useTerminal:true}

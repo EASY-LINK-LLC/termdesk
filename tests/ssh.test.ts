@@ -479,6 +479,127 @@ describe('directory scan after su', () => {
   })
 })
 
+it('follows Docker output on a separate channel and closes only the matching subscription',async()=>{
+  const ops=await import('../src/main/operations')
+  const {EventEmitter}=await import('node:events')
+  const snapshot={lines:['old'],running:true,exit:0,restarts:2}
+  const run=vi.spyOn(ops,'runOperation').mockResolvedValue(snapshot)
+  const events:SshEvent[]=[]
+  const sessions=new SshSessions(event=>events.push(event),async()=>true)
+  const id=sessions.create(host)
+  const token='01234567-89ab-cdef-0123-456789abcdef'
+  const container='a'.repeat(64)
+  try{
+    sessions.connect(id,{})
+    const client=mocks.clients[0]
+    await vi.waitFor(()=>expect(client.channel.listenerCount('data')).toBeGreaterThan(0))
+    const stream=Object.assign(new EventEmitter(),{stderr:{resume:vi.fn()},write:vi.fn(),end:vi.fn()})
+    client.exec=vi.fn((_cmd,ready)=>ready(null,stream))
+    const opened=sessions.operation(id,'logs',{id:container,lines:100,token})
+    sessions.write(id,'echo')
+    await vi.waitFor(()=>expect(stream.write).toHaveBeenCalledWith(JSON.stringify({id:container,lines:100})+'\n'))
+    expect(client.exec.mock.calls[0][0]).toContain('"--follow"')
+    stream.emit('data',Buffer.from('1hello'))
+    await expect(opened).resolves.toEqual({...snapshot,following:true})
+    await vi.waitFor(()=>expect(events).toContainEqual({type:'managed-log',id,token,text:'hello'}))
+    await sessions.operation(id,'stopManagedLog',{token})
+    expect(stream.end).toHaveBeenCalledOnce()
+    expect(client.channel.write).toHaveBeenCalledOnce()
+  }finally{sessions.closeAll();run.mockRestore()}
+})
+
+it('streams Supervisor logs on an independent channel across terminal input and lock', async()=>{
+  const ops=await import('../src/main/operations')
+  const {EventEmitter}=await import('node:events')
+  const run=vi.spyOn(ops,'runOperation').mockResolvedValue([{name:'web',state:'RUNNING',config:'web.conf',logs:{stdout:'/var/log/web.log',stderr:''}}])
+  const events:SshEvent[]=[]
+  const sessions=new SshSessions(event=>events.push(event),async()=>true)
+  const id=sessions.create(host)
+  const token='01234567-89ab-cdef-0123-456789abcdef'
+  const guard=vi.mocked(terminalAccount.foregroundShellUid)
+  try{
+    sessions.connect(id,{})
+    const client=mocks.clients[0]
+    await vi.waitFor(()=>expect(client.channel.listenerCount('data')).toBeGreaterThan(0))
+    guard.mockResolvedValue('0')
+    expect(await sessions.operation(id,'supervisorServices',undefined)).toEqual([{name:'web',state:'RUNNING',config:'web.conf'}])
+    const stream=Object.assign(new EventEmitter(),{stderr:{resume:vi.fn()},write:vi.fn(),end:vi.fn()})
+    client.exec=vi.fn((_cmd,ready)=>ready(null,stream))
+    const request={process:'web',stream:'stdout',token,logFile:'/tmp/ignored'}
+    const opened=sessions.operation(id,'supervisorLog',request)
+    sessions.write(id,'wget')
+    await vi.waitFor(()=>expect(stream.write).toHaveBeenCalledWith('"/var/log/web.log"\n'))
+    expect(client.exec.mock.calls[0][0]).toContain('"-F"')
+    stream.emit('data',Buffer.from('1'))
+    await expect(opened).resolves.toEqual({following:true})
+    sessions.write(id,' example.test\r')
+    const bytes=Buffer.from('新日志\n')
+    stream.emit('data',bytes.subarray(0,1))
+    stream.emit('data',bytes.subarray(1))
+    await vi.waitFor(()=>expect(events).toContainEqual({type:'managed-log',id,token,text:'新日志\n'}))
+    expect(client.channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['wget',' example.test\r'])
+    await sessions.operation(id,'stopManagedLog',{token:'stale'})
+    expect(stream.end).not.toHaveBeenCalled()
+    sessions.lock()
+    expect(stream.end).toHaveBeenCalledOnce()
+    stream.emit('data',Buffer.from('late'))
+    expect(events.filter(e=>e.type==='managed-log')).toHaveLength(1)
+  } finally {sessions.closeAll();run.mockRestore()}
+})
+
+it('keeps independent Supervisor reads active and defers privileged fallback during shell input',async()=>{
+  const ops=await import('../src/main/operations')
+  const run=vi.spyOn(ops,'runOperation').mockResolvedValue('log')
+  const sessions=new SshSessions(()=>{},async()=>true)
+  const id=sessions.create(host)
+  const request={process:'web',stream:'stdout'}
+  try{
+    sessions.connect(id,{})
+    const client=mocks.clients[0]
+    await vi.waitFor(()=>expect(client.channel.listenerCount('data')).toBeGreaterThan(0))
+    const guard=vi.mocked(terminalAccount.foregroundShellUid)
+    guard.mockResolvedValue('0')
+    const pending=sessions.operation(id,'supervisorLog',request)
+    sessions.write(id,'wget')
+    await expect(pending).resolves.toBe('log')
+    run.mockRejectedValue(new Error('Permission denied'))
+    await expect(sessions.operation(id,'supervisorLog',request)).resolves.toBeNull()
+    guard.mockResolvedValueOnce('busy')
+    await expect(sessions.operation(id,'supervisorLog',request)).resolves.toBeNull()
+    expect(client.channel.write).toHaveBeenCalledOnce()
+    guard.mockRejectedValueOnce(new Error('嵌套 SSH'))
+    await expect(sessions.operation(id,'supervisorLog',request)).rejects.toThrow('嵌套 SSH')
+  } finally {sessions.closeAll();run.mockRestore()}
+})
+
+it('keeps sampling on the login connection while typing during the foreground check', async () => {
+  const ops=await import('../src/main/operations')
+  const snapshot={cpu:{cores:2,total:220,idle:100},memory:{total:1024,used:300},network:{time:1,defaultName:'',interfaces:[]},disks:[]}
+  const run=vi.spyOn(ops,'runOperation').mockResolvedValue(snapshot)
+  const sessions=new SshSessions(()=>{},async()=>true)
+  const id=sessions.create(host)
+  try {
+    sessions.connect(id,{})
+    const client=mocks.clients[0]
+    await vi.waitFor(()=>expect(client.channel.listenerCount('data')).toBeGreaterThan(0))
+    const guard=vi.mocked(terminalAccount.foregroundShellUid)
+    const first=sessions.operation(id,'performance',undefined)
+    sessions.write(id,'cat /etc/s')
+    await expect(first).resolves.toEqual(snapshot)
+    guard.mockResolvedValueOnce('busy')
+    const second=sessions.operation(id,'performance',undefined)
+    sessions.write(id,'hells\r')
+    await expect(second).resolves.toEqual(snapshot)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run).toHaveBeenCalledWith(client,'performance',undefined,expect.any(AbortSignal))
+    expect(client.channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['cat /etc/s','hells\r'])
+    const pending=sessions.operation(id,'performance',undefined)
+    sessions.close(id)
+    await expect(pending).rejects.toThrow()
+    expect(run).toHaveBeenCalledTimes(2)
+  } finally { sessions.closeAll(); run.mockRestore() }
+})
+
 it('blocks nested SSH management at dispatch and allows the next request after exit', async () => {
   const ops=await import('../src/main/operations')
   const run=vi.spyOn(ops,'runOperation').mockResolvedValue([])
@@ -489,6 +610,7 @@ it('blocks nested SSH management at dispatch and allows the next request after e
     await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
     const guard=vi.mocked(terminalAccount.foregroundShellUid)
     guard.mockRejectedValue(new Error('终端正在使用嵌套 SSH'))
+    await expect(sessions.operation(id,'performance',undefined)).rejects.toThrow('嵌套 SSH')
     await expect(sessions.operation(id,'apply',{})).rejects.toThrow('嵌套 SSH')
     await expect(sessions.listLinuxUsers(id)).rejects.toThrow('嵌套 SSH')
     await expect(sessions.removeLinuxUser(id,{username:'old',uid:1002,home:'/home/old',status:'ok'},true)).rejects.toThrow('嵌套 SSH')
@@ -516,6 +638,10 @@ it('allows software inventory without root and checks the foreground UID again b
     await expect(sessions.operation(id,'softwareInventory',undefined)).resolves.toMatchObject({terminalRoot:false})
     await expect(sessions.operation(id,'softwareInstall',{})).rejects.toThrow('切换到 root')
     await expect(sessions.operation(id,'softwareRemove',{})).rejects.toThrow('切换到 root')
+    await expect(sessions.operation(id,'writeSupervisorConfig',{})).rejects.toThrow('切换到 root')
+    await expect(sessions.operation(id,'updateSupervisorConfig',{})).rejects.toThrow('切换到 root')
+    await expect(sessions.operation(id,'supervisorProcessAction',{process:'web',action:'stop'})).rejects.toThrow('切换到 root')
+    await expect(sessions.operation(id,'dockerContainerAction',{id:'a'.repeat(64),action:'stop'})).rejects.toThrow('切换到 root')
     expect(query).toHaveBeenCalledTimes(1)
     const selection={product:'nginx',manager:'apt',packages:{nginx:'1.2'}}
     probe.mockResolvedValueOnce('0').mockResolvedValueOnce('1001')

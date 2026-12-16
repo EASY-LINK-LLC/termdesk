@@ -139,9 +139,19 @@ function windowSecurity(context:WindowContext,state=security.status()):SecurityS
 function broadcastSecurity(state=security.status()){
  for(const context of contexts.values())if(alive(context))context.window.webContents.send('security:state',windowSecurity(context,state))
 }
+function cancelSecurityRequests(){
+ platformAccess.abort();platformAccess=new AbortController()
+ securityOwner?.fidoAbort?.abort();securityOwner=undefined
+ flow?.abort.abort();flow=undefined;imports.clear()
+ securityRevision++
+ for(const controller of confirmations.keys())controller.abort()
+}
 function securityChanged(state:SecurityState){
  for(const context of contexts.values()){context.rdp.setSuspended(state.locked)}
- if(state.locked){platformAccess.abort();platformAccess=new AbortController();securityOwner?.fidoAbort?.abort();securityOwner=undefined;flow?.abort.abort();flow=undefined;imports.clear();securityRevision++;for(const controller of confirmations.keys())controller.abort();for(const context of contexts.values()){context.sessions.lock();for(const key of context.keyFiles.values())key.fill(0);context.keyFiles.clear()}}
+ if(state.locked){
+  cancelSecurityRequests()
+  for(const context of contexts.values()){context.sessions.lock();for(const key of context.keyFiles.values())key.fill(0);context.keyFiles.clear()}
+ }
  broadcastSecurity(state)
  if(!state.locked)wakeUnlockWaiters()
 }
@@ -234,7 +244,7 @@ async function runAccountOperation(context:WindowContext,id:string,run:()=>Promi
  let pendingSave = previous?.session === id
  try {
   const result = await run()
-  pendingSave = Boolean(result.pendingStep)
+  pendingSave = Boolean(result.pendingStep && result.recoveryTool!=='policy')
   return result
  } finally {
   rotation.active = false
@@ -982,7 +992,12 @@ app.whenReady().then(async () => {
   ipcMain.on('security:activity',event=>{try{const context=check(event,true);if(context.window.isFocused()&&!context.window.isMinimized())security.activity()}catch{/* Invalid activity cannot extend the idle deadline. */}})
   idleTimer=setInterval(()=>security.checkIdle(),1000);idleTimer.unref()
   const lockForSystem=()=>{
-   security.lock()
+   if(security.autoLockDisabled){
+    // Cancel outstanding authorizations even when the workspace stays open.
+    security.cancel()
+    cancelSecurityRequests()
+    broadcastSecurity()
+   }else security.lock()
    for(const context of contexts.values())context.sessions.cancelHardwareLogin()
   }
   powerMonitor.on('suspend',lockForSystem)
@@ -1056,7 +1071,7 @@ app.whenReady().then(async () => {
   guardedHandle('ssh:confirm-elevation',(event,id,requestId,password)=>{
     if(typeof password!=='string'||password.length>8192)throw new Error('确认信息无效')
     const sessions=check(event).sessions, sid=idOf(id)
-    const host=sessions.host(sid)
+    const host=sessions.elevationHost(sid)
     if(securityOwner)securityOwner.elevationTarget=host.username+'@'+host.address+':'+host.port
     return sessions.answerElevation(sid,idOf(requestId),password)
   })
@@ -1200,22 +1215,24 @@ app.whenReady().then(async () => {
     try {await context.sessions.configureLoginAccount(sid,username,keys,admin,change)}
     finally {rootRotations.delete(endpoint)}
   })
+  guardedHandle('ssh:initialization-used',(event,id)=>check(event).sessions.initializationUsed(idOf(id)))
+  guardedHandle('ssh:root-policy',(event,id)=>check(event).sessions.rootLoginPolicy(idOf(id)))
   guardedHandle('ssh:create-account',async(event,id,input:LinuxAccountInput)=>{
     const context=check(event),sid=idOf(id)
     try {
       const ids=validateAccountInput(input,context.sessions.host(sid).port)
       const revision=context.revision, access=securityRevision
-      const keys=input.mode==='port' ? [] : await vault.accountPublicKeys(input.username,ids)
-      if (input.mode==='port') {
+      const keys=input.mode==='port'||input.mode==='maintenance' ? [] : await vault.accountPublicKeys(input.username,ids)
+      if (input.mode==='port'||input.mode==='maintenance') {
         const host=context.sessions.host(sid)
         if (input.username!==host.username) throw new Error('请使用当前登录账户验证新端口')
-        await vault.resolveCredential(host,input.credentialId)
+        if(input.credentialId)await vault.resolveCredential(host,input.credentialId)
       }
       requireCurrent(context,revision,access)
       // The SSH session reads the password after its asynchronous target check.
       return await runAccountOperation(context,sid,()=>context.sessions.createAccount(sid,input,keys))
     } finally {
-      if (input && typeof input === 'object' && input.mode!=='terminal' && input.mode!=='port') input.rootPassword=''
+      if (input && typeof input === 'object' && input.rootPassword!==undefined) input.rootPassword=''
     }
   })
   guardedHandle('ssh:enable-account-su',(event,id,username)=>check(event).sessions.enableAccountSu(idOf(id),username))
@@ -1292,6 +1309,6 @@ app.on('will-quit',event=>{
  void Promise.allSettled([...cleanupTasks,queue,vault?.whenIdle(),snippets?.whenIdle(),security?.whenIdle(),hostSystems?.whenIdle()]).finally(()=>{security?.lock();setImmediate(()=>{quitCleanupFinished=true;app.quit()})})
 })
 app.on('window-all-closed',()=>{
- if(process.platform==='darwin')security?.lock()
- else app.quit()
+ if(process.platform!=='darwin')app.quit()
+ else if(!security?.autoLockDisabled)security?.lock()
 })

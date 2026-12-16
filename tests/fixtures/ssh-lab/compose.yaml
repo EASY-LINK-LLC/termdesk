@@ -47,3 +47,10 @@ services:
     ports:
       - "127.0.0.1:22224:22224"
       - "127.0.0.1:32224:32224"
+  almalinux:
+    <<: *lab
+    image: termdesk-ssh-lab-almalinux-firewall:local
+    hostname: almalinux-lab
+    ports:
+      - "127.0.0.1:22225:22225"
+      - "127.0.0.1:32225:32225"

@@ -71,8 +71,21 @@ for key in '${b}' '${c}'; do grep -Fxq -- "$key" "$auth"; grep -Fxq -- "tdkeys $
   runIsolated(script)
 },65000)
 
-it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE)('initializes through an elevated shell, verifies the real new SSH listener and rotates root securely',async()=>{
-  const start=spawnSync('docker',['run','--rm','--pull','never','--network','none','-d','--entrypoint','sleep',process.env.TERMDESK_ACCOUNT_TEST_IMAGE!,'90'],{encoding:'utf8'})
+// Opt in to a private systemd namespace only for the socket/service matrix.
+// No host mounts, published ports, or connection to the regular SSH lab.
+const systemdMode=process.env.TERMDESK_ACCOUNT_TEST_SYSTEMD
+it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE).each(['tdlogin','root'])('initializes through %s, verifies the real new SSH listener and rotates root securely',async(username)=>{
+  const image=process.env.TERMDESK_ACCOUNT_TEST_IMAGE!
+  if(systemdMode) expect(['service','generator','static']).toContain(systemdMode)
+  const boot=systemdMode ? [
+    '--cgroupns','private','--cap-add','SYS_ADMIN','--tmpfs','/run','--tmpfs','/run/lock','--tmpfs','/tmp',
+    '-e','container=docker','--entrypoint','/bin/sh',image,'-ec',`
+mount -o remount,bind,rw,nosuid,nodev,noexec /sys/fs/cgroup
+ssh-keygen -A >/dev/null
+systemctl --root=/ disable ufw.service firewalld.service 2>/dev/null || :
+exec setpriv --bounding-set=-sys_admin /usr/lib/systemd/systemd --unit=multi-user.target`
+  ] : ['--entrypoint','sleep',image,'90']
+  const start=spawnSync('docker',['run','--rm','--pull','never','--network','none','-d',...boot],{encoding:'utf8'})
   expect(start.status,start.stderr).toBe(0)
   const id=start.stdout.trim()
   const exec=(script:string)=>{
@@ -101,43 +114,110 @@ while True:
     // No NET_ADMIN in the network-isolated fixture. Test the no-firewall path.
     const login=utils.generateKeyPairSync('ed25519'), next=utils.generateKeyPairSync('ed25519')
     const before=randomBytes(24).toString('hex'),password=randomBytes(24).toString('hex')
+    if(systemdMode) exec(`set -eu
+for i in $(seq 1 100); do
+  case "$(systemctl is-system-running 2>/dev/null || :)" in running|degraded) exit 0;; esac
+  sleep 0.1
+done
+exit 1`)
+    const restart=systemdMode==='service' ? `
+if systemctl cat ssh.socket >/dev/null 2>&1; then systemctl disable --now ssh.socket; fi
+systemctl restart sshd.service || systemctl restart ssh.service` : systemdMode ? `
+${systemdMode==='static' ? `
+rm -f /usr/lib/systemd/system-generators/sshd-socket-generator
+sed -i '/^Port /d' /etc/ssh/sshd_config
+mkdir -p /etc/systemd/system/ssh.socket.d
+printf '%s\\n' '[Socket]' 'ListenStream=' 'ListenStream=127.0.0.1:22222' >/etc/systemd/system/ssh.socket.d/addresses.conf` : 'test -x /usr/lib/systemd/system-generators/sshd-socket-generator'}
+systemctl daemon-reload
+systemctl restart ssh.socket ssh.service` : '/usr/sbin/sshd'
+    const home=username==='root'?'/root':'/home/tdlogin'
     exec(`set -eu
-if command -v ufw >/dev/null; then mv "$(command -v ufw)" /tmp/fixture-ufw; fi
+for tool in ufw firewall-cmd; do
+  if command -v "$tool" >/dev/null; then mv "$(command -v "$tool")" "/tmp/fixture-$tool"; fi
+done
 mkdir -p /run/sshd
 ssh-keygen -A >/dev/null
 printf 'Port 22222\\nHostKey /etc/ssh/ssh_host_ed25519_key\\nPidFile /run/sshd.pid\\nUsePAM yes\\n' >/etc/ssh/sshd_config
 useradd -m -s /bin/bash -p '*' tdlogin
-install -d -m 700 -o tdlogin /home/tdlogin/.ssh
-printf '%s\\n' '${login.public}' >/home/tdlogin/.ssh/authorized_keys
+install -d -m 700 -o ${username} ${home}/.ssh
+printf '%s\\n' '${login.public}' >${home}/.ssh/authorized_keys
 printf 'root:%s\\n' '${before}' | chpasswd
-/usr/sbin/sshd`)
-    const original=exec('getent shadow root | sha256sum')
-    let draft='',saved=false,tail='',changed=false,verified=false
+${restart}`)
+    let original=exec('getent shadow root | sha256sum')
+    const standalonePassword=randomBytes(24).toString('hex')
+    let recoverySaved=false
+    const elevationKeys=new Map<string,Buffer>()
+    const verifyPolicy=systemdMode==='service'
+    let draft='',saved=false,tail='',changed=false,verified=false,signed=false
     sessions=new SshSessions(event=>{
+      if(event.type==='software-elevation' && event.requestId){
+        signed=true
+        void sessions!.answerElevation(event.id,event.requestId,'test')
+      }
       if(event.type==='data') {
         tail=(tail+Buffer.from(event.data,'base64').toString()).slice(-4000)
-        if(tail.includes(password)) changed=true
+        if(tail.includes(password)||tail.includes(standalonePassword)) changed=true
       }
     },async()=>true,async(_host,value,account)=>{
+      if(!account){recoverySaved=value===standalonePassword;return}
       saved=value===password && account.port===25222 && account.username==='devops'
       expect(exec('ss -H -ltn "sport = :22222"')).toBeTruthy()
     },()=>({save:v=>{draft=v},read:()=>draft,clear:()=>{draft=''}}),undefined,async host=>{
       verified=host.port===25222 && host.username==='devops'
       return {privateKey:next.private}
-    })
-    const sid=sessions.create({username:'tdlogin',port:22222,address:'example.test',auth:'key',id:'fixture',name:'fixture',group:'',note:'',tags:[],favorite:false})
+    },verifyPolicy?{
+      assertUnlocked(){},
+      storeElevationKey(id,key){elevationKeys.set(id,Buffer.from(key))},
+      clearElevationKey(id){elevationKeys.get(id)?.fill(0);elevationKeys.delete(id)},
+      async withElevationKey(id,_password,sign){return sign(elevationKeys.get(id)!)}
+    }:undefined)
+    const sid=sessions.create({username,port:22222,address:'example.test',auth:'key',id:'fixture',name:'fixture',group:'',note:'',tags:[],favorite:false})
     sessions.connect(sid,{},Buffer.from(login.private))
     const waitFor=async(pattern:RegExp)=>vi.waitFor(()=>expect(pattern.test(tail)).toBe(true),{timeout:8000})
-    await waitFor(/\$\s*$/)
-    expect(await sessions.terminalAccountRoot(sid)).toBe(false)
-    sessions.write(sid,'su -\r')
-    await waitFor(/Password:\s*$/)
-    sessions.write(sid,before+'\r')
+    if(username!=='root') {
+      await waitFor(/\$\s*$/)
+      expect(await sessions.terminalAccountRoot(sid)).toBe(false)
+      sessions.write(sid,'su -\r')
+      await waitFor(/Password:\s*$/)
+      sessions.write(sid,before+'\r')
+    }
     await waitFor(/#\s*$/)
     expect(await sessions.terminalAccountRoot(sid)).toBe(true)
-    const account={username:'devops',port:25222,sudo:true,credentialId:'00000000-0000-4000-a000-000000000001',rootPassword:password}
+    if(verifyPolicy) {
+      const only={mode:'maintenance' as const,username,sudo:false as const}
+      const config=exec('sha256sum /etc/ssh/sshd_config')
+      if(username==='root'){
+        await expect(sessions.createAccount(sid,{...only,rootPolicy:'no'},[])).rejects.toThrow('普通账号')
+      }
+      const rotation=await sessions.createAccount(sid,{...only,rootPassword:standalonePassword},[])
+      expect(rotation.passwordSaved).toBe(true)
+      expect(recoverySaved).toBe(true)
+      expect(exec('sha256sum /etc/ssh/sshd_config')).toBe(config)
+      expect(exec('getent shadow root | sha256sum')).not.toBe(original)
+      original=exec('getent shadow root | sha256sum')
+      expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+    }
+    expect(await sessions.initializationUsed(sid)).toBe(false)
+    const account={...(verifyPolicy?{mode:'initialize' as const,rootPolicy:'no' as const}:{}),username:'devops',port:25222,sudo:true,credentialId:'00000000-0000-4000-a000-000000000001',rootPassword:password}
     const result=await sessions.createAccount(sid,account,[next.public.split(' ').slice(0,2).join(' ')])
     expect(result.pendingStep,result.detail).toBeUndefined()
+    expect(await sessions.initializationUsed(sid)).toBe(true)
+    expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+    await expect(sessions.createAccount(sid,{...account,username:'seconduser'},[next.public.split(' ').slice(0,2).join(' ')])).rejects.toThrow('已执行过')
+    expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+    await expect(sessions.createAccount(sid,{mode:'maintenance',oneClick:true,username,sudo:false,rootPassword:standalonePassword},[])).rejects.toThrow('已执行过')
+    expect(exec('! getent passwd seconduser')).toBe('')
+    if(verifyPolicy){
+      expect(signed).toBe(true)
+      expect(result.rootPolicy).toBe('no')
+      expect(exec('sshd -T | grep ^permitrootlogin')).toBe('permitrootlogin no')
+      expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+      expect(await sessions.rootLoginPolicy(sid)).toBe('no')
+      expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+      const edit=await sessions.createAccount(sid,{mode:'maintenance',username,sudo:false,rootPolicy:'yes'},[])
+      expect(edit.rootPolicy).toBe('yes')
+      expect(exec('sshd -T | grep ^permitrootlogin')).toBe('permitrootlogin yes')
+    }
     expect(verified).toBe(true)
     expect(saved).toBe(true)
     expect(draft).toBe('')
@@ -146,6 +226,15 @@ printf 'root:%s\\n' '${before}' | chpasswd
     expect(exec('find /run -maxdepth 1 -name "termdesk-rotate.*"')).toBe('')
     expect(exec('ss -H -ltn "sport = :22222"')).toBe('')
     expect(exec('ss -H -ltn "sport = :25222"')).toBeTruthy()
+    if(systemdMode==='static' || systemdMode==='generator') {
+      const actual=exec('systemctl show -p Listen ssh.socket')
+      if(systemdMode==='static') expect(actual).toBe('Listen=127.0.0.1:25222 (Stream)')
+      else {
+        expect(actual).toContain('0.0.0.0:25222')
+        expect(actual).toContain('[::]:25222')
+        exec('test ! -e /etc/systemd/system/ssh.socket.d/zz-termdesk-port.conf')
+      }
+    } else if(systemdMode==='service') exec('! systemctl is-active --quiet ssh.socket && ! systemctl is-active --quiet sshd.socket')
   } finally {
     sessions?.closeAll()
     proxy.mockRestore()

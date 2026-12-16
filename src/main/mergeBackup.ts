@@ -60,7 +60,7 @@ function workspace(local:string|undefined, incoming:string){
   const names=new Set(templates.map(t=>t.name))
   const merged=appendMissing(templates,backup.firewallTemplates??[],t=>t.id)
   const firewallTemplates=merged.map((t,i)=>i<templates.length?t:{...t,name:availableName(t.name,names,80)})
-  return parseWorkspace({...current,groups,hosts,firewallTemplates})
+  return parseWorkspace({...current,groups,hosts,firewallTemplates,nginxTemplates:{...backup.nginxTemplates,...current.nginxTemplates},supervisorTemplate:current.supervisorTemplate??backup.supervisorTemplate})
 }
 
 type Entry={id:string;name:string;username?:string;kind:string;revision?:number;password?:string;privateKey?:string;passphrase?:string;publicKey?:string}

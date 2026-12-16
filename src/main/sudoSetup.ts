@@ -17,6 +17,7 @@ u=${username}
 umask 022
 base=/etc/termdesk-sudo/$u
 install -d -m 755 /etc/termdesk-sudo "$base"
+if [ ! -d /etc/termdesk-initialized ]; then touch "$base/standalone"; fi
 printf '%s\\n' ${uid} > "$base/uid"
 printf '%s\\n' ${namespace} > "$base/namespace"
 cat > "$base/auth" <<'TERMDESK_AUTH'

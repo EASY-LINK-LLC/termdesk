@@ -19,6 +19,7 @@
     "prebuild": "node scripts/prepare-ssh2.mjs && npm run build:native-drag",
     "build": "npm run typecheck && electron-vite build",
     "package:mac": "npm run build && electron-builder --mac --publish never",
+    "package:mac:compact": "npm run build && electron-builder --mac tar.xz --arm64 --publish never",
     "package:win": "npm run build && electron-builder --win --x64 --publish never",
     "package:all": "npm run build && electron-builder --mac --publish never && electron-builder --win --x64 --publish never",
     "build:native-drag": "node scripts/build-native-drag.mjs",
@@ -32,27 +33,27 @@
     "rdp:prototype:build": "node prototypes/rdp/run.mjs --build-only"
   },
   "dependencies": {
-    "@lucide/vue": "^1.31.0",
     "@serialport/bindings-cpp": "^13.0.1",
     "@serialport/stream": "^13.0.0",
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/addon-search": "^0.16.0",
-    "@xterm/xterm": "^6.0.0",
-    "reka-ui": "^2.6.0",
-    "ssh2": "1.17.0",
-    "uqr": "^0.1.2",
-    "vue": "^3.5.41"
+    "ssh2": "1.17.0"
   },
   "devDependencies": {
+    "@lucide/vue": "^1.31.0",
     "@types/node": "^24.3.0",
     "@types/ssh2": "^1.15.6",
     "@vitejs/plugin-vue": "^6.0.8",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/xterm": "^6.0.0",
     "electron": "43.8.10",
     "electron-builder": "26.15.3",
     "electron-vite": "^5.0.0",
+    "reka-ui": "^2.6.0",
     "typescript": "5.9.2",
+    "uqr": "^0.1.2",
     "vite": "^7.3.6",
     "vitest": "^4.1.10",
+    "vue": "^3.5.41",
     "vue-tsc": "^3.3.9"
   }
 }

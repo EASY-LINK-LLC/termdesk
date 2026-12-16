@@ -77,8 +77,19 @@ export function previewNginxSite(form: NginxSiteForm) {
     errors.upstream = '请输入 HTTP 后端地址，例如 http://127.0.0.1:3000'
   if (Object.keys(errors).length) return { errors, file: undefined }
 
-  const serverName = '    server_name ' + domain + ';'
   const zone = siteZone([domain, http ? Number(form.httpPort) : '', tls ? Number(form.httpsPort) : ''].join(':'))
+  return {errors, file: {filename: domain.length <= 250 ? domain + '.conf' : 'site.conf', text: renderSite(form,domain,zone)}}
+}
+
+export type NginxPreset = `${NginxSiteForm['mode']}-${NginxSiteForm['siteType']}`
+export function nginxTemplate(mode:NginxSiteForm['mode'],siteType:NginxSiteForm['siteType']) {
+  return renderSite({...nginxSiteDefaults,mode,siteType,root:'{{站点目录}}',upstream:'{{后端地址}}',
+    certificate:'{{证书链路径}}',privateKey:'{{私钥路径}}'},'{{站点域名}}','td_sites')
+}
+
+function renderSite(form:NginxSiteForm,domain:string,zone:string) {
+  const http = form.mode !== 'https', tls = form.mode !== 'http'
+  const serverName = '    server_name ' + domain + ';'
   const proxyCache = form.siteType === 'proxy' && form.cachePublicResponses
   const lines: string[] = []
   if (proxyCache) {
@@ -98,7 +109,7 @@ export function previewNginxSite(form: NginxSiteForm) {
   lines.push('server {')
   if (http && form.mode !== 'redirect') lines.push('    listen ' + Number(form.httpPort) + ';')
   if (tls) lines.push('    listen ' + Number(form.httpsPort) + ' ssl;')
-  lines.push(serverName, '')
+  lines.push(serverName, '    server_tokens off;', '')
   if (tls) lines.push('    ssl_certificate "' + form.certificate + '";',
     '    ssl_certificate_key "' + form.privateKey + '";', '    ssl_protocols TLSv1.2 TLSv1.3;',
     '    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;',
@@ -110,6 +121,7 @@ export function previewNginxSite(form: NginxSiteForm) {
       lines.push('    gzip on;', '    gzip_vary on;', '    gzip_comp_level 4;', '    gzip_min_length 1024;',
         '    gzip_types text/css text/plain text/javascript application/javascript application/json image/svg+xml;', '')
     } else lines.push('    gzip off;', '')
+    lines.push('    location ~ /\\.(?!well-known/) {', '        deny all;', '    }', '')
     const lifetime = assetLifetimes.find(option => option.value === form.assetLifetime)?.value
     if (lifetime && lifetime !== 'off') {
       lines.push('    # 静态资源按有效期复用，HTML 等入口每次重新验证。',
@@ -119,7 +131,8 @@ export function previewNginxSite(form: NginxSiteForm) {
     lines.push('    location / {', '        try_files $uri $uri/ =404;', '    }')
   } else {
     lines.push('    location / {', '        proxy_pass ' + form.upstream.replace(/\/$/, '') + ';',
-      '        proxy_http_version 1.1;', '        proxy_set_header Connection "";',
+      '        proxy_connect_timeout 5s;', '        proxy_read_timeout 60s;', '        proxy_send_timeout 60s;',
+        '        proxy_http_version 1.1;', '        proxy_set_header Connection "";',
       '        proxy_set_header Host $host;', '        proxy_set_header X-Real-IP $remote_addr;',
       '        proxy_set_header X-Forwarded-For $remote_addr;',
       '        proxy_set_header X-Forwarded-Proto $scheme;')
@@ -134,5 +147,37 @@ export function previewNginxSite(form: NginxSiteForm) {
     lines.push('    }')
   }
   lines.push('}', '')
-  return {errors, file: {filename: domain.length <= 250 ? domain + '.conf' : 'site.conf', text: lines.join('\n')}}
+  return lines.join('\n')
+}
+
+export function nginxFilename(name:string) {
+  const filename = name.endsWith('.conf') ? name : name+'.conf'
+  return filename.length<=255 && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.conf$/.test(filename) && !filename.includes('..') ? filename : ''
+}
+
+export function inspectSite(text:string) {
+  const issues:{line:number;message:string;placeholder?:boolean}[]=[]
+  const domain = text.match(/^\s*server_name\s+([a-zA-Z0-9.-]+)[\s;]/m)?.[1] ?? ''
+  const variable = text.match(/\{\{([^{}\n]+)\}\}/)?.[1]
+  if(text.length>65536 || text.includes('\0')) issues.push({line:0,message:'配置不能包含空字符或超过 65536 个字符'})
+  if(!/\bserver\s*\{/.test(text.replace(/^\s*#.*$/gm,''))) issues.push({line:0,message:'需要包含 server 配置块'})
+  text.split('\n').forEach((line,i)=>{
+    const tokens=line.match(/\{\{[^{}\n]+\}\}/g)
+    if(tokens){
+      for(const token of tokens)issues.push({line:i+1,message:'请填写'+token.slice(2,-2),placeholder:true})
+    }else if(line.includes('{{') || /^\s*(?:server_name|root|ssl_certificate(?:_key)?|proxy_pass|listen)\s*(?:""|'')?\s*;/.test(line)){
+      issues.push({line:i+1,message:'请补全配置值'})
+    }else if(/^\s*listen\s+\d+(?=[\s;])/.test(line) && !validPort(line.trim().split(/\s+/)[1].replace(/;$/, ''))){
+      issues.push({line:i+1,message:'端口范围为 1–65535'})
+    }
+  })
+  return {issues,domain,variable}
+}
+
+export function variableError(key:string,value:string) {
+  if(!value.trim() || /[\r\n\0;{}"]/.test(value))return '请填写有效的变量值'
+  if(key==='站点域名' && !validDomain(value))return '请输入单个域名，例如 www.example.com'
+  if(key==='后端地址' && !validUpstream(value))return '例如 http://127.0.0.1:8080'
+  if(['站点目录','证书链路径','私钥路径'].includes(key) && !validPath(value))return '请输入服务器上的绝对路径'
+  return ''
 }

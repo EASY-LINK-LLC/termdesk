@@ -14,11 +14,11 @@ const keys=['主钥匙','备用钥匙','新钥匙','旅行钥匙'].map((name,id)
 const inventory=keys.slice(0,2).map(k=>({fingerprint:k.fingerprint,algorithm:'ED25519',restricted:false}))
 window.calls=[]
 const permitted=ref(false);window.authorize=()=>permitted.value=true
-const direct=location.search==='?root'
+const direct=['?root','?password','?policy'].includes(location.search)
 const revision=ref(0)
 window.input=()=>{permitted.value=false;revision.value++}
 window.termdesk={vault:{list:async()=>['wallet','operator','devops'].map((username,id)=>({...keys[id],username,kind:'key',hosts:[]}))},ssh:{
- isRootSession:async()=>direct, terminalAccountRoot:async()=>direct || permitted.value, loginAccountAdminEnabled:async()=>false,
+ initializationUsed:async()=>location.search==='?initialized', rootLoginPolicy:async()=>'yes', isRootSession:async()=>direct, terminalAccountRoot:async()=>direct || permitted.value, loginAccountAdminEnabled:async()=>false,
  createAccount:async(id,account)=>{
    if(account.rootPassword) {
      const {rootPassword,...fields}=account
@@ -26,6 +26,8 @@ window.termdesk={vault:{list:async()=>['wallet','operator','devops'].map((userna
      return {...fields,keyStatus:'installed'}
    }
    window.calls.push([id,account])
+   if(account.mode==='maintenance')return {...account,maintenance:true,keyStatus:'skipped'}
+   if(account.mode==='initialize')return {...account,keyStatus:'installed'}
    if(account.mode==='port')return {...account,portOnly:true,keyStatus:'skipped'}
    return {...account,keyStatus:'installed',pendingStep:'keys'}
  },
@@ -37,7 +39,7 @@ window.termdesk={vault:{list:async()=>['wallet','operator','devops'].map((userna
 }}
 if(location.search) {
  const host={auth:'key',username:direct?'root':'wallet',address:'example.test',port:22}
- createApp({render:()=>h(Panel,{sessionId:'test',host,visible:true,shellRevision:revision.value,
+ createApp({render:()=>h(Panel,{tool:({accounts:'accounts',port:'port',password:'password',policy:'policy'})[location.search.slice(1)]||'init',sessionId:'test',host,visible:true,shellRevision:revision.value,
    onPortSaved:(...args)=>window.calls.push(['port',...args]),onLoginSaved:()=>window.calls.push('saved'),onOpenAccount:(...args)=>window.calls.push(args)})}).mount('#fixture')
 } else createApp({render:()=>h(Keys,{session:'test',username:'devops',endpoint:'devops@example.test',visible:true,refresh:0,
  permitted:permitted.value,checking:false,admin:'enabled',keys,keysLoading:false})}).mount('#fixture')
@@ -104,8 +106,16 @@ try {
   }]])
   console.log('PASS: stage additions and removals, undo, protect last key, verify and submit once')
 
+  await page.goto(server.resolvedUrls.local[0]+'fixture.html?initialized')
+  await page.getByText('此主机已执行过一键初始化').waitFor()
+  assert.equal(await button('一键初始化').count(),0)
+  assert.equal(await page.getByLabel('root 新密码').count(),0)
+  assert.equal(await page.getByText('选择初始化项目').count(),0)
+  assert.deepEqual(await page.evaluate(()=>window.calls),[])
   await page.goto(server.resolvedUrls.local[0]+'fixture.html?panel')
   const username=page.getByRole('textbox',{name:'用户名',exact:true})
+  const accountCard=page.locator('.group').filter({has:username})
+  const accountAdmin=accountCard.getByRole('switch',{name:/允许 sudo 和 su/})
   const refresh=button('刷新权限')
   const create=button('创建新账户')
   await page.getByText('需要当前终端的 root 权限').waitFor()
@@ -118,8 +128,12 @@ try {
   await page.getByLabel('root 新密码').waitFor()
   assert.equal(await username.inputValue(),'devops')
   assert.equal(await port.inputValue(),'22232')
-  assert(await page.getByRole('switch').isChecked())
+  assert(await accountAdmin.isChecked())
+  assert.equal(await accountCard.locator('.row').nth(1).getByRole('combobox').count(),1)
+  assert.equal(await accountCard.locator('.row').nth(2).getByRole('switch').count(),1)
+  assert.equal(await page.getByRole('heading',{name:'管理员权限',exact:true}).count(),0)
   await username.fill('operator')
+  assert.match(await accountCard.innerText(),/operator 可用所选密钥提权/)
   await port.fill('24001')
   await refresh.click()
   assert.equal(await username.inputValue(),'operator')
@@ -127,25 +141,18 @@ try {
   await page.getByRole('combobox',{name:'SSH 公钥（可多选）'}).click()
   await option('备用钥匙').click()
   await page.keyboard.press('Escape')
-  await button('配置安全登录').click()
+  await button('一键初始化').click()
   await button('以 operator 打开新会话').waitFor()
   assert.deepEqual(await page.evaluate(()=>window.calls),[
-    ['test',{username:'operator',port:24001,sudo:true,credentialIds:['1']},true],'saved'
+    ['test',{mode:'initialize',username:'operator',port:24001,sudo:true,credentialIds:['1']},true],'saved'
   ])
-  await page.reload()
+  await page.goto(server.resolvedUrls.local[0]+'fixture.html?accounts')
   await page.getByText('需要当前终端的 root 权限').waitFor()
   await page.evaluate(()=>window.authorize())
   await refresh.click()
-  await button('管理登录账户').click()
   assert.equal(await username.inputValue(),'wallet')
   await page.getByText('已授权公钥',{exact:false}).first().waitFor()
-  assert.equal(await port.inputValue(),'22')
-  await port.fill('19999')
-  assert(await button('修改 SSH 端口').isDisabled())
-  await port.fill('24222')
-  assert(await page.locator('.managed-keys').isHidden())
-  await button('保留当前端口').click()
-  assert.equal(await port.inputValue(),'22')
+  assert.equal(await port.count(),0)
   await username.fill('operator')
   await button('返回管理 wallet').click()
   assert.equal(await username.inputValue(),'wallet')
@@ -153,8 +160,8 @@ try {
   assert(await create.isDisabled())
   await username.fill('operator')
   assert.equal(await page.getByLabel('root 新密码').count(),0)
-  assert.equal(await port.inputValue(),'22')
-  assert.equal(await page.getByRole('switch').isChecked(),false)
+  assert.equal(await port.count(),0)
+  assert.equal(await accountAdmin.isChecked(),false)
   const selectKey=async()=>{
     await page.getByRole('combobox',{name:'SSH 公钥（可多选）'}).click()
     await option('备用钥匙').waitFor()
@@ -174,31 +181,72 @@ try {
   assert(await create.isDisabled())
   await page.evaluate(()=>window.authorize())
   await refresh.click()
-  await port.fill('60000')
-  assert(await button('创建账户并修改 SSH 端口').isDisabled())
-  await port.fill('24222')
-  await button('创建账户并修改 SSH 端口').click()
+  await create.click()
   await button('重试未完成步骤').click()
   await button('以 operator 打开新会话').click()
   assert.deepEqual(await page.evaluate(()=>window.calls),[
-    ['test',{username:'operator',port:24222,sudo:false,credentialIds:['1'],mode:'terminal'}],['port',24222,true],['operator',24222,'1']
+    ['test',{username:'operator',port:22,sudo:false,credentialIds:['1'],mode:'terminal'}],['operator',22,'1']
   ])
-  await page.reload()
+  await page.goto(server.resolvedUrls.local[0]+'fixture.html?port')
   await page.getByText('需要当前终端的 root 权限').waitFor()
   await page.evaluate(()=>window.authorize())
   await refresh.click()
-  await button('管理登录账户').click()
+  assert.equal(await username.count(),0)
+  assert.equal(await page.getByLabel('root 新密码').count(),0)
+  await port.fill('19999')
+  assert(await button('修改 SSH 端口').isDisabled())
   await port.fill('25000')
   await button('修改 SSH 端口').click()
   await page.getByText('SSH 端口已更新').waitFor()
   assert.deepEqual(await page.evaluate(()=>window.calls),[
     ['test',{username:'wallet',port:25000,mode:'port',sudo:false,credentialId:'0'}],['port',25000,true]
   ])
-  console.log('PASS: edit SSH port separately or with a new account, preserving original login')
+  console.log('PASS: separate account and SSH port actions')
+  await page.goto(server.resolvedUrls.local[0]+'fixture.html?password')
+  await page.getByLabel('root 新密码').waitFor()
+  assert.equal(await username.count(),0)
+  assert.equal(await port.count(),0)
+  await button('修改 root 密码').click()
+  assert.deepEqual(await page.evaluate(()=>window.calls),[['test',{mode:'maintenance',username:'root',sudo:false},true]])
+  await page.goto(server.resolvedUrls.local[0]+'fixture.html?policy')
+  await page.locator('#fixture').evaluate(el=>el.style.width='260px')
+  await page.getByText('当前策略').waitFor()
+  assert.equal(await page.getByLabel('root 新密码').count(),0)
+  assert(await button('应用登录策略').isDisabled())
+  const policySelect=page.getByRole('combobox',{name:'root 登录策略'})
+  await policySelect.click()
+  await option('仅密钥登录').waitFor()
+  const labels=page.locator('.termdesk-select-item-label')
+  assert.deepEqual(await labels.allTextContents(),['禁止登录','仅密钥登录','允许登录'])
+  assert(await labels.evaluateAll(items=>items.every(el=>el.scrollWidth<=el.clientWidth)))
+  await option('仅密钥登录').click()
+  assert(await policySelect.locator('.termdesk-select-value').evaluate(el=>el.scrollWidth<=el.clientWidth))
+  await policySelect.click()
+  await option('禁止登录').click()
+  await button('应用登录策略').click()
+  assert.deepEqual(await page.evaluate(()=>window.calls),[['test',{mode:'maintenance',username:'root',sudo:false,rootPolicy:'no'}]])
+  console.log('PASS: isolated root password and policy actions')
   await page.goto(server.resolvedUrls.local[0]+'fixture.html?root')
   await page.getByLabel('root 新密码').waitFor()
   assert.equal(await username.inputValue(),'devops')
   assert.equal(await page.getByLabel('新 SSH 端口').inputValue(),'22232')
   assert(await page.getByRole('switch').isChecked())
+  const initButton=button('一键初始化')
+  await page.getByRole('checkbox',{name:'修改 root 密码'}).uncheck()
+  await page.getByRole('checkbox',{name:'修改 SSH 端口'}).uncheck()
+  assert.equal(await page.getByLabel('root 新密码').count(),0)
+  assert.equal(await port.count(),0)
+  await page.getByRole('checkbox',{name:'禁止 root 通过 SSH 登录'}).check()
+  await page.getByRole('combobox',{name:'SSH 公钥（可多选）'}).click()
+  await option('新钥匙').click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('switch').uncheck()
+  assert(await initButton.isDisabled())
+  await page.getByRole('switch').check()
+  await initButton.click()
+  await button('以 devops 打开新会话').waitFor()
+  assert.deepEqual(await page.evaluate(()=>window.calls),[
+    ['test',{username:'devops',sudo:true,port:22,credentialIds:['2'],mode:'initialize',rotateRoot:false,rootPolicy:'no'}],'saved'
+  ])
   console.log('PASS: create after su, restore login, clear mismatched keys, refresh permissions, retry, preserve root initialization')
 } finally { await browser?.close(); await server.close() }

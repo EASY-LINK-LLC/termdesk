@@ -4,7 +4,7 @@ const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const net = require('node:net')
 const { setTimeout: delay } = require('node:timers/promises')
-const names = ['debian', 'ubuntu', 'rocky', 'centos']
+const names = ['debian', 'ubuntu', 'rocky', 'centos', 'almalinux']
 const withLogin = process.argv.includes('--password-stdin')
 const password = withLogin ? fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '') : undefined
 if (withLogin && !password) throw Error('需要共用密码才能验收登录')
@@ -36,6 +36,7 @@ async function verify(name, i) {
     await delay(1000)
   }
   assert.equal(run('cat', '/proc/1/comm'), 'systemd')
+  assert.equal(run('sh', '-ec', '. /etc/os-release; printf "%s" "$ID"'), name)
   for (const unit of [ssh, fw]) assert.equal(run('systemctl', 'is-active', unit), 'active', unit)
   const effective = run('/usr/sbin/sshd', '-T').split('\n')
   assert.deepEqual(effective.filter(x => x.startsWith('port ')), ['port ' + port])

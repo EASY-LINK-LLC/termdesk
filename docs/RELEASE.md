@@ -12,6 +12,14 @@
 
 包只包含生产 `out/`、清单及运行依赖，排除源码、测试、截图和真实用户数据。SSH 使用 ssh2 的 JavaScript/Node crypto 实现，排除本机构建的可选 cpu-features 和 sshcrypto 加速模块，避免 Mac 二进制混入 Windows 包；不改变支持的 SSH 认证流程。ssh2 的过滤仅针对 `crypto/build/`，必须保留 `crypto/poly1305.js` 等纯 JS/WASM 运行脚本。Finder 原生拖拽模块只通过 mac.extraResources 放入 App 的 `Contents/Resources/native/`，必须与 App 架构相同。`npm run build` 会先按本机架构检查/编译该模块，因此不要仅修改 builder 的目标架构进行跨架构 Mac 发布。
 
+### 安装包体积
+
+Mac 默认仍生成 ZIP。需要更小的离线包时，执行 `npm run package:mac:compact` 生成 `release/mac/TermDesk-<版本>-mac-arm64.tar.xz`。在空目录用 `tar -xf <压缩包路径>` 解压，得到同样的 TermDesk.app。两种压缩格式的安装占用相同。GitHub Release 继续使用 ZIP。
+
+前端专用库放在 `devDependencies`，由 Vite 编译进渲染进程并在 `out/renderer/licenses/renderer.md` 生成许可清单。主进程直接加载的 SSH 和串口库保留在 `dependencies`。串口预编译模块在全局 `files` 中按目标架构筛选。避免在 `mac.files` 或 `win.files` 中只写排除项，这会让打包工具把项目目录也收进来。
+
+两端只保留 Electron 的简体中文、繁体中文和英文资源。Windows 通过完整 NSIS 安装程序分发，关闭差分打包以提高压缩率。接入差分更新时需重新评估此选项。
+
 ## Windows FIDO2 组件
 
 构建机需要 Python 3（Windows 使用 `python`，macOS 使用 `python3`）。Windows x64 打包时，`scripts/pack-windows-fido.py` 按 `native/fido2/windows-x64.lock` 下载嵌入版 Python 和依赖，校验 SHA256 后缓存到 `native/fido2/out/downloads/`。缓存完整时可以离线组装。Windows 构建机还会使用包内解释器加载凭据脚本和 PC/SC 模块，检查原生依赖。

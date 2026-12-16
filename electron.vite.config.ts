@@ -14,6 +14,7 @@ export default defineConfig(({command})=>{
       build: { rollupOptions: { output: { format: 'cjs', entryFileNames: '[name].cjs' } } }
     },
     renderer: {
+      build: { license: { fileName: 'licenses/renderer.md' } },
       define: { ...define, 'import.meta.env.VITE_APP_VERSION': JSON.stringify(appVersion) },
       resolve: { alias: { '@renderer': resolve('src/renderer'), '@shared': resolve('src/shared') } },
       plugins: [vue()]
