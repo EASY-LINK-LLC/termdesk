@@ -115,8 +115,7 @@ func (s *snapshot) read(key []byte) (json.RawMessage, error) {
 	return data, nil
 }
 
-// Only the lab's own single-document snapshot can be written. There is no
-// production database path, file selector or account migration in this build.
+// Only used for the isolated terminal smoke test.
 func (s *snapshot) save(key []byte, data json.RawMessage) error {
 	if !json.Valid(data) || len(data) > 16_000_000 {
 		return invalid
@@ -133,7 +132,7 @@ func (s *snapshot) save(key []byte, data json.RawMessage) error {
 	s.MAC = s.sign(key)
 	return nil
 }
-func setup(password string, minutes int) (*snapshot, []byte, error) {
+func emptySnapshot(password string, minutes int) (*snapshot, []byte, error) {
 	auth := passwordAuth{Mode: "password", Salt: randomBytes(16)}
 	wrap, err := derive(password, auth.Salt)
 	if err != nil {
@@ -147,6 +146,15 @@ func setup(password string, minutes int) (*snapshot, []byte, error) {
 		return nil, nil, err
 	}
 	s.Auth, err = json.Marshal(auth)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.Documents = encode(object{})
+	s.MAC = s.sign(key)
+	return s, key, nil
+}
+func setup(password string, minutes int) (*snapshot, []byte, error) {
+	s, key, err := emptySnapshot(password, minutes)
 	if err != nil {
 		return nil, nil, err
 	}

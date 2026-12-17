@@ -233,13 +233,8 @@ func (d *Desktop) native(p packet) (any, error) {
 		if err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil {
 			return nil, d.app.Browser.OpenURL(o.URL)
 		}
-	case "readClipboard":
-		text, _ := d.app.Clipboard.Text()
-		return text, nil
-	case "writeClipboard":
-		if d.app.Clipboard.SetText(o.Text) {
-			return true, nil
-		}
+	case "readClipboard", "writeClipboard", "clipboardRevision":
+		return systemClipboard(p)
 	case "fullscreen":
 		if o.Enabled {
 			w.Fullscreen()

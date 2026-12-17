@@ -9,7 +9,7 @@ import {parseHostSystems} from '../../src/main/hostSystems'
 import {parseFidoCredentials,rememberFidoCredentials} from '../../src/main/fidoCredentials'
 import {parseSnippets} from '../../src/shared/snippets'
 import {readVmrackRecord} from '../../src/main/vmrack'
-import {parseRootPasswords,rootPasswordDocument} from '../../src/main/hostRootPasswords'
+import {parseRootPasswords,rootPasswordDocument,sameServer} from '../../src/main/hostRootPasswords'
 import {parseRdpKeyProfiles,rdpKeysDocument} from '../../src/shared/rdpKeys'
 import {validateLegacy} from '../../src/main/security'
 import {rdpPortScript} from 'port-script'
@@ -50,6 +50,14 @@ function merge({incoming,local}){
 export function run(text:string){
  const {kind,args}=JSON.parse(text)
  switch(kind){
+ case 'host':return JSON.stringify(parseWorkspace({version:1,hosts:[args],groups:args?.group?[args.group]:[],theme:'dark',demo:false}).hosts[0])
+ case 'readWorkspace':return JSON.stringify(parseWorkspace(args))
+ case 'retainedRoots':{
+  const hosts=new Map(parseWorkspace(args.workspace).hosts.map(h=>[h.id,h]))
+  const records=parseRootPasswords(args.roots)
+  const retained=records.filter(r=>{const host=hosts.get(r.hostId);return host&&sameServer(r,host)})
+  return JSON.stringify(records.length===retained.length?null:retained)
+ }
  case 'workspace':return JSON.stringify(mergeWorkspace(parseWorkspace(args.base),parseWorkspace(args.edit),parseWorkspace(args.current)))
  case 'validate':for(const [name,value] of Object.entries(args))validate(name,value as string);return 'true'
  case 'rememberFido':{
@@ -68,3 +76,5 @@ export function run(text:string){
 }
 export {platform} from './platform'
 export {sessionRules} from './session-rules'
+
+export {recordRules} from './record-rules'

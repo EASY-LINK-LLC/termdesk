@@ -5,13 +5,16 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strings"
+	"time"
 
 	serialio "go.bug.st/serial"
 )
 
 type serialPort struct {
-	w    int
-	port io.ReadWriteCloser
+	device string
+	w      int
+	port   io.ReadWriteCloser
 }
 
 var serialPath = regexp.MustCompile("^(COM[1-9][0-9]*|/dev/(cu[.]|tty)[^/[:space:]]+)$")
@@ -27,6 +30,18 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 			return append([]string{}, paths...), nil
 		}
 		device := param(p, 1)
+		if len(device) >= 3 && strings.EqualFold(device[:3], "COM") {
+			device = strings.ToUpper(device)
+		}
+		count := 0
+		for _, entry := range s.serials {
+			if entry.w == w {
+				count++
+			}
+		}
+		if count >= 32 || !recordID.MatchString(id) {
+			return nil, invalid
+		}
 		if !slices.Contains(paths, device) || !serialPath.MatchString(device) || s.serials[id] != nil {
 			return nil, invalid
 		}
@@ -56,14 +71,22 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 		if err != nil {
 			return nil, errors.New("无法打开串口")
 		}
-		item := &serialPort{w, port}
+		item := &serialPort{device, w, port}
+		if len(s.serials) == 0 && !s.monitoring {
+			s.monitoring = true
+			go s.monitorSerial()
+		}
 		s.serials[id] = item
 		go func() {
 			buf := make([]byte, 32768)
 			for {
 				n, err := port.Read(buf)
 				if n > 0 {
-					s.emit(w, "serial:event", object{"id": id, "type": "data", "data": buf[:n]})
+					s.mu.Lock()
+					if s.serials[id] == item {
+						s.emit(w, "serial:event", object{"id": id, "type": "data", "data": buf[:n]})
+					}
+					s.mu.Unlock()
 				}
 				if err != nil {
 					break
@@ -80,6 +103,9 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 		return nil, nil
 	}
 	item := s.serials[id]
+	if item == nil && ch == "serial:close" {
+		return nil, nil
+	}
 	if item == nil || item.w != w {
 		return nil, invalid
 	}
@@ -89,7 +115,7 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 	}
 	if ch == "serial:write" {
 		data := param(p, 1)
-		if len(data) > 65536 {
+		if len(data) > 1<<20 {
 			return nil, invalid
 		}
 		s.mu.Unlock()
@@ -101,4 +127,42 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 		return nil, err
 	}
 	return nil, invalid
+}
+
+// Failed enumeration is not evidence that a device has disappeared.
+func (s *service) monitorSerial() {
+	tick := time.NewTicker(3 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-tick.C:
+		}
+		s.mu.Lock()
+		if len(s.serials) == 0 {
+			s.monitoring = false
+			s.mu.Unlock()
+			return
+		}
+		before := make(map[string]*serialPort)
+		for id, port := range s.serials {
+			before[id] = port
+		}
+		s.mu.Unlock()
+		devices, err := serialio.GetPortsList()
+		if err != nil {
+			continue
+		}
+		s.mu.Lock()
+		for id, port := range before {
+			if s.serials[id] != port || slices.Contains(devices, port.device) {
+				continue
+			}
+			delete(s.serials, id)
+			port.port.Close()
+			s.emit(port.w, "serial:event", object{"id": id, "type": "closed", "message": "串口设备已断开，请重新插入后连接"})
+		}
+		s.mu.Unlock()
+	}
 }

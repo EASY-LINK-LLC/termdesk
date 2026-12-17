@@ -13,12 +13,15 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 )
 
 type transfer struct {
+	run             func() error
+	reservation     *fileReservation
 	finished        chan struct{}
 	w               int
 	session, target string
@@ -29,7 +32,7 @@ type transfer struct {
 var fileError = errors.New("文件操作失败，请检查路径、权限和目标是否已存在")
 
 func validName(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00") && filepath.IsLocal(name)
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00") && filepath.IsLocal(name) && len(utf16.Encode([]rune(name))) <= 255 && strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0
 }
 func localFolder(win *workspaceWindow, root string) (object, error) {
 	real, err := filepath.EvalSymlinks(root)
@@ -39,6 +42,14 @@ func localFolder(win *workspaceWindow, root string) (object, error) {
 	info, err := os.Stat(real)
 	if err != nil || !info.IsDir() {
 		return nil, fileError
+	}
+	for token, existing := range win.roots {
+		if existing == real {
+			return object{"token": token, "label": real}, nil
+		}
+	}
+	if len(win.roots) >= 32 {
+		return nil, errors.New("本机目录授权已达上限，请重新选择目录")
 	}
 	id := uniqueID()
 	win.roots[id] = real
@@ -101,7 +112,7 @@ func localList(root, dir string) (object, error) {
 	if dir == "" {
 		dir = "."
 	}
-	if !filepath.IsLocal(dir) {
+	if !localRelative(dir) {
 		return nil, fileError
 	}
 	r, err := os.OpenRoot(root)
@@ -148,6 +159,9 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 			return nil, fileError
 		}
 		for range n {
+			if filepath.Dir(base) == base {
+				return nil, errors.New("本机路径没有更多上级目录")
+			}
 			base = filepath.Dir(base)
 		}
 		root, err := localFolder(win, base)
@@ -158,15 +172,26 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 		return object{"root": root, "listing": items}, err
 	case "files:transfers":
 		out := []object{}
-		for _, t := range s.transfers {
-			if t.w == w {
-				out = append(out, t.state)
+		for _, id := range win.transferIDs {
+			out = append(out, s.transfers[id].state)
+		}
+		for _, d := range s.desktops {
+			if d.w == w && d.copyJob != nil {
+				out = append(out, d.copyJob.state)
 			}
 		}
 		return out, nil
 	case "files:cancel":
+		for _, d := range s.desktops {
+			if j := d.copyJob; d.w == w && j != nil && j.state["id"] == a {
+				j.cancel()
+				j.state["message"] = "正在取消"
+				j.publish()
+				return nil, nil
+			}
+		}
 		if t := s.transfers[a]; t != nil && t.w == w {
-			t.cancel()
+			s.cancelTransfer(t)
 		}
 		return nil, nil
 	case "files:transfer":
@@ -175,6 +200,35 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 	c := s.sessions[a]
 	if c == nil || c.w != w || c.state != "connected" {
 		return nil, invalid
+	}
+	if ch == "files:mutate" {
+		base, name := param(p, 2), param(p, 3)
+		if !remotePath(base) || b != "delete" && !validName(name) {
+			return nil, invalid
+		}
+		base = path.Clean(base)
+		p[2] = encode(base)
+		var pending []access
+		switch b {
+		case "mkdir":
+			pending = []access{remoteAccess(c, path.Join(base, name), true)}
+		case "rename":
+			pending = []access{remoteAccess(c, base, true), remoteAccess(c, path.Join(path.Dir(base), name), true)}
+		case "delete":
+			pending = []access{remoteAccess(c, base, true)}
+		default:
+			return nil, invalid
+		}
+		reservation, err := s.reserve(pending...)
+		if err != nil {
+			return nil, err
+		}
+		defer delete(s.paths, reservation)
+	} else {
+		if !remotePath(b) {
+			return nil, invalid
+		}
+		b = path.Clean(b)
 	}
 	if ch == "files:open-remote" {
 		return s.openCopy(c, b, arg[bool](p, 2))
@@ -188,9 +242,7 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 	if ch == "files:chmod" && (path.Clean(b) == "/" || !validName(path.Base(b)) || len(p) != 3 || !bytes.Equal(encode(arg[int](p, 2)), p[2])) {
 		return nil, fileError
 	}
-	if ch == "files:chmod" && !s.confirm(w, "更改远程权限？", fmt.Sprintf("%s · %s\n%s\n权限：%04o", str(c.host["name"]), str(c.host["address"]), b, arg[int](p, 2))) {
-		return false, nil
-	}
+
 	s.mu.Unlock()
 	defer s.mu.Lock()
 	if c.ctx.Err() != nil {
@@ -238,7 +290,16 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 		case "mkdir":
 			err = fs.Mkdir(path.Join(base, name))
 		case "rename":
-			err = fs.Rename(base, path.Join(path.Dir(base), name))
+			target := path.Join(path.Dir(base), name)
+			if target == base {
+				return true, nil
+			}
+			if _, e := fs.Lstat(target); e == nil {
+				return nil, errors.New("目标名称已存在")
+			} else if !os.IsNotExist(e) {
+				return nil, fileError
+			}
+			err = fs.Rename(base, target)
 		case "delete":
 			if !validName(path.Base(base)) {
 				return nil, invalid
@@ -254,6 +315,16 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 		}
 		st, e := fs.Lstat(b)
 		if e != nil || (!st.Mode().IsRegular() && !st.IsDir()) {
+			return nil, fileError
+		}
+		s.mu.Lock()
+		approved := s.key != nil && c.ctx.Err() == nil && s.confirm(w, "更改远程权限？", fmt.Sprintf("%s · %s\n%s\n权限：%04o", str(c.host["name"]), str(c.host["address"]), b, m))
+		s.mu.Unlock()
+		if !approved {
+			return false, nil
+		}
+		current, e := fs.Lstat(b)
+		if e != nil || st.Mode().Type() != current.Mode().Type() {
 			return nil, fileError
 		}
 		mode := os.FileMode(m & 0777)
@@ -291,40 +362,44 @@ func (s *service) transfer(w int, r object) (any, error) {
 	} else if base == "" || dir != "upload" && dir != "download" {
 		return nil, invalid
 	}
-	if len(s.transfers) >= 200 {
-		for k, t := range s.transfers {
-			if state := t.state["state"]; state == "completed" || state == "failed" || state == "cancelled" {
+	win := s.windows[w]
+	if len(win.transferIDs) >= 200 {
+		for i, k := range win.transferIDs {
+			old := s.transfers[k]
+			if state := old.state["state"]; state != "running" && state != "queued" {
+				win.transferIDs = append(win.transferIDs[:i], win.transferIDs[i+1:]...)
 				delete(s.transfers, k)
 				break
 			}
 		}
-		if len(s.transfers) >= 200 {
-			return nil, errors.New("传输任务已达上限")
+		if len(win.transferIDs) >= 200 {
+			return nil, errors.New("传输队列已满")
 		}
+	}
+	reservation, err := s.reserveTransfer(c, d, r, base)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
-	t := &transfer{make(chan struct{}), w, session, target, object{"id": id, "session": session, "direction": dir, "name": name, "state": "queued", "done": 0, "total": 0, "message": "等待传输"}, cancel}
-	if target != "" {
+	t := &transfer{finished: make(chan struct{}), w: w, session: session, reservation: reservation, cancel: cancel, state: object{"id": id, "session": session, "direction": dir, "name": name, "state": "queued", "done": 0, "total": 0, "message": "等待传输"}}
+	if dir == "remote-copy" {
+		t.target = target
 		t.state["targetSession"] = target
 	}
-	s.transfers[id] = t
-	go func() {
-		defer cancel()
-		defer close(t.finished)
-		err := t.copy(ctx, c, d, base, r)
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		state, msg := "completed", "传输完成"
-		if err != nil {
-			state, msg = "failed", "传输失败，请检查源文件和目标权限"
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				state, msg = "cancelled", "传输已取消"
-			}
+	t.run = func() error {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		t.state["state"] = state
-		t.state["message"] = msg
-		s.emit(w, "files:event", t.state)
-	}()
+		err := t.copy(ctx, c, d, base, r)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	s.transfers[id] = t
+	win.transferIDs = append(win.transferIDs, id)
+	s.emit(w, "files:event", t.state)
+	s.pump(w)
 	return id, nil
 }
 
@@ -455,7 +530,16 @@ func (t *transfer) copy(ctx context.Context, c, d *connection, base string, r ob
 			title = "覆盖本地文件？"
 		}
 		c.s.mu.Lock()
-		accepted := c.ctx.Err() == nil && c.s.confirm(c.w, title, dst)
+		for c.s.key == nil && ctx.Err() == nil && c.s.unlockWait != nil {
+			wake := c.s.unlockWait
+			c.s.mu.Unlock()
+			select {
+			case <-wake:
+			case <-ctx.Done():
+			}
+			c.s.mu.Lock()
+		}
+		accepted := ctx.Err() == nil && c.s.key != nil && c.s.confirm(c.w, title, dst)
 		c.s.mu.Unlock()
 		if !accepted {
 			return context.Canceled

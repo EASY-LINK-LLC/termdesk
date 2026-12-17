@@ -119,13 +119,38 @@ export async function verifyDesktop(){
     if(!(await api.rdp.info()).available||!(await api.vault.available()))throw Error()
     const sid=await api.ssh.create(host)
     await api.ssh.close(sid)
+    stage=25
+    const nav=label=>wait(()=>Array.from(document.querySelectorAll('nav[aria-label="主导航"] button')).find(b=>b.textContent.includes(label)))
+    ;(await nav('密钥管理')).click()
+    const add=await wait(()=>Array.from(document.querySelectorAll('.keychain-direct-action:not(:disabled)')).find(b=>b.textContent.includes('新增密码')))
+    add.click()
+    const form=await find('#vault-form')
+    const secret=crypto.randomUUID(), name='Desktop credential'
+    const fields=form.querySelectorAll('input')
+    input(fields[0],name)
+    input(fields[1],host.username)
+    input(fields[2],secret)
+    ;(await find('button[type="submit"][form="vault-form"]:not(:disabled)')).click()
+    await wait(()=>!document.querySelector('#vault-form')&&document.querySelector('.keychain-content')?.textContent.includes(name))
+    stage=26
+    const [item]=await api.vault.list()
+    if(item.name!==name||item.password!==undefined)throw Error()
+    await api.vault.bind(host,item.id,null)
+    if((await api.vault.forHost(host))?.id!==item.id)throw Error()
+    if(await api.vault.exportCredential(item.id,item.revision??0,password)!==secret)throw Error()
+    const snippet=await api.snippets.save({name:'Desktop snippet',command:'pwd'})
+    if(!(await api.snippets.list()).some(row=>row.id===snippet.id))throw Error()
+    ;(await nav('主机')).click()
+    await find('.host-library-card')
     stage=24
     const lock=await find('button[aria-label="锁定工作区"]')
     lock.click()
     input(await find('.workspace-lock input[type="password"]'),password)
     await submit('.workspace-lock form.security-form')
     await wait(()=>!document.querySelector('.workspace-lock'))
-    if((await api.load()).hosts[0].id!==host.id)throw Error()
+    if((await api.load()).hosts[0].id!==host.id||(await api.vault.forHost(host))?.id!==item.id)throw Error()
+    await api.snippets.remove(snippet.id,snippet.updatedAt)
+    if((await api.snippets.list()).length)throw Error()
     stage=100
   }catch{
     // The phase is sufficient to locate a failure.

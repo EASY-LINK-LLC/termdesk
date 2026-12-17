@@ -71,11 +71,11 @@ func TestClipboardMaterialization(t *testing.T) {
 
 func TestWindowsSurface(t *testing.T) {
 	rect := object{"x": 40, "y": 20, "width": 800, "height": 600}
-	v, covered := fitSurface(rect, []any{object{"x": 0, "y": 0, "width": 800, "height": 40}, object{"x": 600, "y": 40, "width": 200, "height": 560}}, 1.5)
-	if covered || number(v["height"]) != 840 || number(v["width"]) != 900 || number(v["y"]) != 90 || number(rect["height"]) != 600 {
+	v, regions, covered := fitSurface(rect, []any{object{"x": 0, "y": 0, "width": 800, "height": 40}, object{"x": 600, "y": 40, "width": 200, "height": 560}}, 1.5)
+	if covered || len(regions) != 2 || number(regions[0]["height"]) != 60 || number(regions[1]["x"]) != 900 || number(v["height"]) != 900 || number(v["width"]) != 1200 || number(v["y"]) != 30 || number(rect["height"]) != 600 {
 		t.Fatal("incorrect layout")
 	}
-	if _, covered = fitSurface(rect, []any{rect}, 1.5); !covered {
+	if _, _, covered = fitSurface(rect, []any{object{"x": 0, "y": 0, "width": 800, "height": 600}}, 1.5); !covered {
 		t.Fatal("startup cover")
 	}
 }

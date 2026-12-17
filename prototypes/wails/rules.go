@@ -22,6 +22,14 @@ var compiledRules = sync.OnceValues(func() (*goja.Program, error) {
 	return goja.Compile("rules.js", string(data), false)
 })
 
+func validHost(input object) (object, error) {
+	raw, err := rule("host", input)
+	var h object
+	if err != nil || json.Unmarshal(raw, &h) != nil || h == nil {
+		return nil, invalid
+	}
+	return h, nil
+}
 func rule(kind string, args any) (json.RawMessage, error) {
 	return evaluate(kind, args, nil)
 }
@@ -74,8 +82,9 @@ func evaluate(kind string, args any, configure func(*goja.Runtime) error) (json.
 	if _, err = vm.RunProgram(prog); err != nil {
 		return nil, errors.New("内置规则初始化失败")
 	}
+	async := kind == "platform" || kind == "sessionRules" || kind == "recordRules"
 	fn := "run"
-	if kind == "platform" || kind == "sessionRules" {
+	if async {
 		fn = kind
 	}
 	call, ok := goja.AssertFunction(vm.Get("rules").ToObject(vm).Get(fn))
@@ -83,11 +92,11 @@ func evaluate(kind string, args any, configure func(*goja.Runtime) error) (json.
 		return nil, invalid
 	}
 	var input any = object{"kind": kind, "args": args}
-	if kind == "platform" || kind == "sessionRules" {
+	if async {
 		input = args
 	}
 	result, err := call(goja.Undefined(), vm.ToValue(string(encode(input))))
-	if err == nil && (kind == "platform" || kind == "sessionRules") {
+	if err == nil && async {
 		promise, ok := result.Export().(*goja.Promise)
 		if !ok || promise.State() != goja.PromiseStateFulfilled {
 			return nil, errors.New("请求未完成，请检查连接、权限和终端状态")
@@ -164,6 +173,7 @@ func (s *service) merge(source *snapshot, key []byte) (any, error) {
 	s.revision++
 	s.broadcast("vault:changed")
 	s.broadcast("vmrack:changed")
+	s.refreshSystems()
 	data, err := s.read(document, nil)
 	if err == nil {
 		s.broadcast("workspace:changed", object{"data": data, "revision": s.revision, "imported": true})

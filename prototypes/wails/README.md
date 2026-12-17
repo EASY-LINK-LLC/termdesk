@@ -17,12 +17,12 @@
 
 | 平台和口径 | Electron 0.2.13 | 上一版 Wails 含 Node | 当前 Wails | 相对 Electron 降幅 |
 |---|---:|---:|---:|---:|
-| Mac ARM64 ZIP | 117.06 | 54.72 | 17.62 | 84.95% |
-| Mac ARM64 应用文件 | 267.34 | 159.35 | 42.89 | 83.95% |
-| Windows x64 NSIS | 103.01 | 44.73 | 22.78 | 77.88% |
-| Windows x64 应用文件 | 388.26 | 164.29 | 81.21 | 79.08% |
+| Mac ARM64 ZIP | 117.06 | 54.72 | 17.65 | 84.92% |
+| Mac ARM64 应用文件 | 267.34 | 159.35 | 42.96 | 83.93% |
+| Windows x64 NSIS | 103.01 | 44.73 | 22.80 | 77.87% |
+| Windows x64 应用文件 | 388.26 | 164.29 | 81.27 | 79.07% |
 
-当前 Mac ULMO DMG 为 14.93 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取 Electron NSIS 内的 app-64.7z 或 Wails NSIS 应用载荷。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
+当前 Mac ULMO DMG 为 14.87 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取 Electron NSIS 内的 app-64.7z 或 Wails NSIS 应用载荷。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
 
 ## 运行架构
 
@@ -30,18 +30,29 @@
 - `service.go` 管理窗口、会话、操作取消和安全状态。`database.go` 通过校验摘要的原生 SQLCipher 助手读写，校验 MAC、解密文档、轮换数据密钥，并在替换数据库前回读临时文件。`rules.mjs` 和 `session-build.mjs` 在构建时复用原有 TypeScript 校验、合并、主机运维和平台规则，由 Go 内嵌的 goja 执行。应用仍含这些 JavaScript 规则及 Vue。
 - SSH 传输、密码及软件私钥、硬件签名校验、PTY、受限的单次提权签名与端口验证走 Go。SFTP 由 pkg/sftp 编解码。Finder 文件承诺使用 AppKit，拖入文件先暂存再传输。远端运维脚本仍要求目标系统具备相应工具及 Python。
 - PIV 使用原生安全助手。FIDO2 复用原 Python 助手，Windows 使用随包的私有运行环境和受保护服务。RDP 继续使用 Mac FreeRDP 和 Windows ActiveX 助手。VMRack 官网操作使用单独的临时 WKWebView 或 WebView2 登录窗口，页面不加载桌面绑定。
+- `record-rules.ts` 复用原版 Vault、Snippets、HostSystems 和私钥来源检查。Go 负责文件令牌、私钥解析、生成、二次验证、用户确认及原子写库。跨窗口共享同一服务，安全操作持有者关闭窗口后释放占用。
+- SFTP 每个窗口按提交顺序最多运行两项传输。已提交的传输保留到任务结束或取消，锁屏期间需要确认的覆盖操作等待解锁。RDP 目录复制单独受会话限制，在同一传输面板展示进度并支持取消。Mac RDP 使用系统剪贴板，在前台且焦点位于已连接的远程桌面时同步。切换会话、失焦和锁屏后停止轮询。
 
 ## 验证边界
 
+以下结果基于 2026-12-17 的本地构建。Go 竞态检查、模块校验、静态检查、13 组服务集成测试和 2 项 Electron 互通测试通过。在源码中对照了 preload 的 157 个直接调用通道及对应分发名称。该检查只核对名称，不能推断所有参数、错误分支或页面行为一致。
+
 | 范围 | 本机已验证 | 仍需验收 |
 |---|---|---|
-| 界面 | 解压后的 Mac 应用在仅系统目录的 PATH 下完成建库、主机卡片、会话创建关闭、锁定解锁。另用内存测试端验证 xterm 320 KiB 回显 | 所有页面逐屏对照、原生窗口装饰、弹窗、快捷键、多窗口、高 DPI 和辅助功能。没有逐像素或全流程一致性结论 |
-| SSH、SFTP | Mac 临时回环 SSH 服务器验证指纹拒绝、错密、密码和加密 Ed25519、握手取消、终端流控和锁屏恢复。系统 OpenSSH SFTP 子系统完成 2,097,289 字节随机文件和中文目录往返、预览、改名、拖入后端和链接拒绝 | 系统拖放手势、跨服务器复制、大文件、断线恢复、其他服务器及私钥格式、长时间运行 |
-| 数据库 | 临时 SQLCipher 文件双向互通，Electron 重新打开 Wails 导出数据。主机、凭据、片段、错密、损坏数据及合并用例 | 个人原库未访问。历史系统密钥与真实硬件加密库待验证 |
+| 界面 | 解压后的 Mac 应用在仅系统目录的 PATH 下完成建库、主机卡片、会话创建关闭、密钥管理页面新增密码、绑定、验证导出、片段存取、锁定解锁。另用内存测试端验证 xterm 320 KiB 回显 | 所有页面逐屏对照、原生窗口装饰、弹窗、快捷键、多窗口、高 DPI 和辅助功能。没有逐像素或全流程一致性结论 |
+| SSH、SFTP | Mac 临时回环 SSH 服务器验证指纹拒绝、错密、密码和加密 Ed25519、握手取消、终端流控和锁屏恢复。系统 OpenSSH SFTP 子系统完成 2,097,289 字节随机文件和中文目录往返、预览、改名、拖入后端和链接拒绝。单元测试覆盖队列并发、排队取消、路径冲突和跨会话保护 | 系统拖放手势、跨服务器复制、大文件、断线恢复、其他服务器及私钥格式、长时间运行 |
+| 数据库 | 临时 SQLCipher 文件双向互通，Electron 重新打开 Wails 导出数据。主机、凭据去重及编辑冲突、取消删除或解除引用、私钥文件授权、片段排序、错密、损坏库保护、主机变更清除失效的 root 密码、多窗口安全任务隔离及备份合并 | 个人原库未访问。历史系统密钥与真实硬件加密库待验证 |
 | YubiKey、提权 | 原生测试读卡器模拟 PIV，配对、添加、改名、主钥匙授权移除、禁止移除最后一把、密码切换、取消与冷却。软件 SK 签名、软件提权确认、错误口令、重放及锁屏拒绝 | 实体设备、PIN、触摸、热插拔、FIDO2 驻留凭据、实际 sudo、服务安装和设备权限 |
-| 远程桌面 | Mac FreeRDP 连接本机 TLS fixture，收到 800×600 帧并应答。文件回执、过期与路径校验、Windows 布局为模拟测试 | 真 Windows 服务器、ActiveX、NLA、网关、文件插件、剪贴板联动、全屏和焦点切换。Windows 使用内联 Vue 工具栏预留区域，原版独立浮层行为需对照 |
+| 远程桌面 | Mac FreeRDP 连接本机 TLS fixture，收到 800×600 帧并应答。独立 NSPasteboard 实测文本、文件 URL 和过期写入保护。模拟文件插件验证目录收发、分页、取消、共享变更和大小变化。焦点与剪贴板联动、Windows 布局为模拟测试 | 真 Windows 服务器、ActiveX、NLA、网关、文件插件、剪贴板联动、全屏和焦点切换。Windows 使用原 Vue 工具栏，在 ActiveX 窗口上排除控件占用的矩形，保持远程视口尺寸。与 Electron 独立浮窗的显示和交互差异待真机对照 |
 | 其他 | 模拟平台签名读取、登录域名限制、运维规则及分段终端回执。原项目类型检查、9 个相关测试文件共 102 项以及原 RDP 140 项通过 | 未连接真实云账号，未下单，未执行服务器账户变更、端口迁移、软件安装或防火墙变更。串口硬件待测。原版测试不能代替 Wails 端到端测试 |
 | 交付 | ZIP 完整性和解包差异检查、DMG 只读挂载与签名校验、Windows 交叉编译、NSIS 解包和应用目录逐文件比对 | Windows 真机安装、运行、升级、卸载保留数据以及签名公证 |
+
+## 真机对照顺序
+
+1. 在独立用户目录分别启动 Electron 和 Wails。使用同一份脱敏备份和一致的系统缩放，逐页对照主题、字号、布局、弹窗、快捷键、全屏与多窗口。分别检查取消、重试、锁定、应用重启和错误提示。
+2. 使用测试库覆盖首次创建、导入合并、跨窗口修改冲突、旧密钥迁移、恢复备份与旧版重新打开。导出前验证主密码或硬件，取消后确认不会继续导出。
+3. 使用测试服务器覆盖首次信任及指纹变化、密码和加密私钥、FIDO2 登录、多设备切换和取消、主备钥匙配对及撤销、SFTP 跨服务器与拖放。单独验证串口热插拔和锁屏恢复。
+4. 在 Windows 安装、升级、卸载，核对服务、数据保留和实际安装后占用。用测试 RDP 服务器验证两端登录、焦点、展开与隐藏工具栏、文件插件、剪贴板及锁屏后恢复。跨系统测试使用无敏感信息的独立剪贴板环境。
 
 ## 构建和复查
 
@@ -69,10 +80,12 @@ makensis -V2 prototypes/wails/installer.nsi
 ```sh
 npm run typecheck
 (cd prototypes/wails && go vet ./... && go mod verify && go test -race -count=1 ./...)
-(cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestService(Database|SSHAndSFTP|SSHCancelHandshake|MergeCredentials|PIV|RDP|Approval)$' -timeout 150s -v .)
+(cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestService(Database|SSHAndSFTP|SSHCancelHandshake|MergeCredentials|PIV|RDP|Approval|CredentialFlows|KeySources|Remember|SnippetFlows|Recovery|MultiWindow)$' -timeout 240s -v .)
 TERMDESK_WAILS_INTEROP=1 TERMDESK_WAILS_SERVICE_TEST=1 ./node_modules/.bin/vitest run prototypes/wails/interop.test.ts
 (cd native/fido2/service && go test -race ./...)
 (cd native/security && go test -mod=vendor -run 'Test(PairTouchAndDualEnvelope|SingleRecipient|MultiDeviceSelection|EnrollmentLimitAndLegacyRecipients)$' .)
+stage=$(mktemp -d /private/tmp/termdesk-board.XXXXXXXX)
+clang -Os -framework AppKit -mmacosx-version-min=12.0 prototypes/wails/service/ClipboardCheck.m -o "$stage/check" && "$stage/check"
 node --test prototypes/rdp/tests/*.check.cjs
 ./node_modules/.bin/vitest run tests/{file-access,host-systems,remote-system,sftp-protocol,ssh-protocol,fido-cancel,fido-service,workspace-database,rdp-package}.test.ts
 ```

@@ -1,3 +1,4 @@
+import {buildWindowsHost} from './windows.mjs'
 import {buildLogin} from '../portal/build.mjs'
 // Build-time only. The app launches Go and fixed native helpers.
 import {readdirSync, cpSync, mkdirSync} from 'node:fs'
@@ -24,7 +25,7 @@ export async function buildService(target,res){
       copy('prototypes/rdp/native/macos/out/'+name,'rdp/'+name)
     }
   }else{
-    copy('prototypes/rdp/native/windows/out/termdesk-rdp-host.exe','rdp/termdesk-rdp-host.exe')
+    buildWindowsHost(join(res,'rdp/termdesk-rdp-host.exe'))
     copy('native/fido2/windows_reader.py','fido2/windows_reader.py')
     await require('../../../scripts/pack-windows-fido.cjs')({
       electronPlatformName:'win32',appOutDir:dirname(res),wailsPreview:true

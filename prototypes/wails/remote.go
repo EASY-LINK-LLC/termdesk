@@ -15,9 +15,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 type remoteDesktop struct {
+	clipboardState
 	remoteFiles
 	desktopFocused, released, connected bool
 	pauseRequest                        string
@@ -197,15 +199,10 @@ func (d *remoteDesktop) observe(e object) {
 		d.reply(e)
 		return
 	case "clipboard-capabilities":
-		s.emit(d.w, "rdp:event", object{"type": "metrics", "id": d.id, "metrics": object{"clipboardText": e["text"], "clipboardFiles": e["files"], "nativeClipboard": e["nativeSync"]}})
+		s.emit(d.w, "rdp:event", object{"type": "metrics", "id": d.id, "metrics": object{"clipboardText": e["text"], "clipboardFiles": e["files"], "nativeClipboard": e["nativeSync"], "clipboardActive": e["active"]}})
 		return
 	case "clipboard-text":
-		d.clipboardItems = nil
-		d.clipboardGeneration = number(e["generation"])
-		if d.clipboard && d.canClipboard() && time.Now().Before(d.intent) && len(str(e["text"])) <= 16384 {
-			d.intent = time.Time{}
-			s.native(packet{Window: d.w, Native: "writeClipboard", Options: encode(object{"text": str(e["text"])})})
-		}
+		d.remoteOffer(e)
 		return
 	case "certificate":
 		fp := str(e["fingerprint"])
@@ -248,7 +245,19 @@ func (d *remoteDesktop) observe(e object) {
 	s.emit(d.w, "rdp:event", e)
 }
 func (s *service) startRDP(w int, v object) (any, error) {
-	h := obj(v["host"])
+	h, err := validHost(obj(v["host"]))
+	if err != nil {
+		return nil, err
+	}
+	for _, field := range []string{"keyLogin", "smartcard", "credentialId", "passphrase", "keyToken"} {
+		if _, ok := v[field]; ok {
+			return nil, invalid
+		}
+	}
+	_, provided := v["password"]
+	if flag(v["useSaved"]) && (provided || flag(v["remember"])) || !flag(v["useSaved"]) && !provided || len(utf16.Encode([]rune(str(v["password"])))) > 4096 {
+		return nil, errors.New("RDP 认证信息无效")
+	}
 	if number(v["width"]) < 1 || number(v["height"]) < 1 || number(v["width"]) > 8192 || number(v["height"]) > 8192 || number(h["port"]) < 1 || number(h["port"]) > 65535 || str(h["address"]) == "" || h["protocol"] != "rdp" || h["auth"] != "password" || len(s.desktops) >= 4 {
 		return nil, invalid
 	}
@@ -392,8 +401,9 @@ func (s *service) rdp(w int, ch string, p params) (any, error) {
 			if scale <= 0 {
 				scale = 1
 			}
-			surface, covered := fitSurface(rect, list(v["overlays"]), scale)
+			surface, regions, covered := fitSurface(rect, list(v["overlays"]), scale)
 			req["rect"] = surface
+			req["overlays"] = regions
 			req["focused"] = d.visible
 			req["startupCovered"] = !d.connected && covered
 			req["displayWidth"] = max(1, min(8192, int(float64(number(rect["width"]))*scale+0.5)))
@@ -438,19 +448,25 @@ func (s *service) rdp(w int, ch string, p params) (any, error) {
 			return nil, invalid
 		}
 		switch v["action"] {
-		case "copy-intent", "to-local":
-			d.intent = time.Now().Add(8 * time.Second)
-			return nil, d.send(object{"type": "clipboard-copy-intent"})
-		case "to-remote":
-			text, err := s.native(packet{Window: w, Native: "readClipboard", Options: encode(object{})})
-			if err != nil || str(text) == "" || len(str(text)) > 16384 {
-				return nil, errors.New("请复制不超过 4096 字符的文本后重试")
-			}
-			d.generation++
-			if _, err = d.exchange(d.ctx, strconv.Itoa(d.generation), object{"type": "clipboard-set", "generation": d.generation, "text": text}, false); err != nil {
+		case "copy-intent":
+			revision, err := d.boardRevision()
+			if err != nil {
 				return nil, err
 			}
-			return nil, d.send(object{"type": "key", "action": "paste"})
+			d.intentRevision = revision
+			d.intent = time.Now().Add(5 * time.Second)
+			return nil, d.send(object{"type": "clipboard-copy-intent"})
+		case "to-local":
+			if d.hasText {
+				return nil, d.writeBoard(object{"text": d.remoteText})
+			}
+			revision, err := d.boardRevision()
+			if err != nil {
+				return nil, err
+			}
+			return nil, d.receiveBoard(revision)
+		case "to-remote":
+			return nil, d.syncFromLocal(false)
 		}
 	case "rdp:command":
 		if v["action"] == "fullscreen" {
@@ -474,28 +490,36 @@ func (d *remoteDesktop) syncClipboard() {
 		return
 	}
 	d.clipboard = active
+	d.activation++
 	d.intent = time.Time{}
+	if active && runtime.GOOS == "darwin" {
+		go d.pollBoard(d.activation)
+	}
 	d.send(object{"type": "clipboard-enable", "enabled": active})
 }
 
-// The ActiveX surface is an owned native window. Leave the measured Vue
-// toolbar and side panels visible, without resizing the remote desktop.
-func fitSurface(rect object, overlays []any, scale float64) (object, bool) {
-	width, height := number(rect["width"]), number(rect["height"])
-	top, right, covered := 0, width, false
+// Keep the original viewport and display resolution fixed as controls
+// appear. Send clipped, viewport-relative device pixels to the native host.
+func fitSurface(rect object, overlays []any, scale float64) (object, []object, bool) {
+	px := func(v int) int { return int(float64(v)*scale + 0.5) }
+	width, height := max(1, min(px(number(rect["width"])), 8192)), max(1, min(px(number(rect["height"])), 8192))
+	surface := object{"x": max(0, px(number(rect["x"]))), "y": max(0, px(number(rect["y"]))), "width": width, "height": height}
+	regions := []object{}
+	covered := false
 	for _, v := range overlays {
 		box := obj(v)
 		x, y, w, h := number(box["x"]), number(box["y"]), number(box["width"]), number(box["height"])
-		if w >= width && h >= height {
-			covered = true
+		l, t := max(px(x), 0), max(px(y), 0)
+		r, b := min(width, px(x+w)), min(height, px(y+h))
+		if l >= r || t >= b {
 			continue
 		}
-		if x > width/2 && h > 100 {
-			right = min(right, x)
-		} else {
-			top = max(top, min(height-1, y+h))
+		if l == 0 && t == 0 && r == width && b == height || len(regions) >= 64 {
+			covered = true
+			regions = []object{{"x": 0, "y": 0, "width": width, "height": height}}
+			break
 		}
+		regions = append(regions, object{"x": l, "y": t, "width": r - l, "height": b - t})
 	}
-	px := func(v int) int { return int(float64(v)*scale + 0.5) }
-	return object{"x": px(number(rect["x"])), "y": px(number(rect["y"]) + top), "width": max(1, px(right)), "height": max(1, px(height-top))}, covered
+	return surface, regions, covered
 }

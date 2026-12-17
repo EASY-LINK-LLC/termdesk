@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -21,6 +22,7 @@ import (
 )
 
 type prompt struct {
+	fido   bool
 	w      int
 	id     string
 	ctx    context.Context
@@ -56,11 +58,17 @@ func (s *service) deviceReply(w int, ch string, p params) (any, error) {
 		return nil, invalid
 	}
 	if ch == "security:cancel" {
+		if d.ctx.Err() != nil {
+			return nil, nil
+		}
 		if time.Now().After(s.hardware.cooldown) {
 			s.hardware.cooldown = time.Now().Add(15 * time.Second)
 		}
 		d.cancel()
 		return nil, nil
+	}
+	if (ch == "fido:pin") != d.fido || d.ctx.Err() != nil {
+		return nil, invalid
 	}
 	v := arg[object](p, 1)
 	if ch == "security:select-device" {
@@ -91,7 +99,7 @@ func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) 
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 180*time.Second)
 	defer cancel()
-	d := &prompt{w, uniqueID(), ctx, cancel, make(chan object, 1)}
+	d := &prompt{role == "fido", w, uniqueID(), ctx, cancel, make(chan object, 1)}
 	s.hardware.active = d
 	epoch := s.epoch
 	fields := object{"role": role}
@@ -368,8 +376,11 @@ func (s *service) openHardware(w int, db *snapshot) ([]byte, error) {
 	}
 	return base64.StdEncoding.DecodeString(str(r))
 }
-func (s *service) keyNames() ([]string, error) {
-	a := authInfo(s.db)
+func validLabel(name string) bool {
+	return strings.TrimSpace(name) != "" && len(utf16.Encode([]rune(name))) <= 40 && strings.IndexFunc(name, func(r rune) bool { return r < 32 || r == 127 }) < 0
+}
+func (db *snapshot) keyNames(key []byte) ([]string, error) {
+	a := authInfo(db)
 	keys := list(a["keys"])
 	var names []string
 	if a["names"] != nil {
@@ -377,24 +388,34 @@ func (s *service) keyNames() ([]string, error) {
 		if json.Unmarshal(encode(a["names"]), &item) != nil {
 			return nil, invalid
 		}
-		data, err := s.db.open(s.key, item, "key-names")
+		data, err := db.open(key, item, "key-names")
+		defer clear(data)
 		if err != nil || json.Unmarshal(data, &names) != nil || len(names) != len(keys) {
 			return nil, invalid
 		}
 	} else {
 		for i := range keys {
 			name := "备用钥匙"
+			if i > 1 {
+				name += " " + strconv.Itoa(i)
+			}
 			if i == 0 {
 				name = "主钥匙"
 			}
 			names = append(names, name)
 		}
 	}
+	for i, name := range names {
+		if !validLabel(name) {
+			return nil, invalid
+		}
+		names[i] = strings.TrimSpace(name)
+	}
 	return names, nil
 }
 func (s *service) keyStatus(out object) {
 	a := authInfo(s.db)
-	names, err := s.keyNames()
+	names, err := s.db.keyNames(s.key)
 	if err != nil {
 		return
 	}
@@ -452,15 +473,16 @@ func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 	if s.db != nil && s.key == nil {
 		return nil, locked
 	}
-	name := strings.TrimSpace(param(p, 1))
+	name := param(p, 1)
 	if ch == "security:confirm-key" {
-		name = strings.TrimSpace(param(p, 0))
+		name = param(p, 0)
 	}
 	if ch == "security:confirm-key" || ch == "security:rename-key" || ch == "security:pair" {
-		if name == "" || len(utf16.Encode([]rune(name))) > 40 || strings.IndexFunc(name, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		if !validLabel(name) {
 			return nil, invalid
 		}
 	}
+	name = strings.TrimSpace(name)
 	if ch == "security:pair" {
 		if len(h.keys) >= 9 || len(keys) > 0 || (len(h.keys) == 0 && param(p, 0) != "primary") || (len(h.keys) > 0 && param(p, 0) != "backup") {
 			return nil, invalid
@@ -496,7 +518,7 @@ func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 	if len(keys) == 0 {
 		return nil, invalid
 	}
-	names, err := s.keyNames()
+	names, err := s.db.keyNames(s.key)
 	if err != nil {
 		return nil, err
 	}
@@ -603,49 +625,18 @@ func (s *service) fido(w int, ch string, p params) (any, error) {
 		if entry(entries, "id", id) == nil {
 			return false, nil
 		}
-		origin := s.db
 		item := entry(entries, "id", id)
-		if !s.confirm(w, "从 TermDesk 移除这条凭据？", str(item["name"])+"\n仅移除当前工作区的记录。钥匙上的凭据会保留，再次读取钥匙可恢复。") {
+		label := str(item["name"])
+		if label == "" {
+			label = str(item["username"])
+		}
+		if label == "" {
+			label = str(item["application"])
+		}
+		if !s.confirmButton(w, "从 TermDesk 移除这条凭据？", label+"\n\n仅移除当前工作区的记录。钥匙上的凭据会保留，再次读取钥匙可恢复。", "从 TermDesk 移除") {
 			return false, nil
 		}
-		if s.db != origin {
-			return nil, invalid
-		}
-		v, err := s.vault()
-		if err != nil {
-			return nil, err
-		}
-		bindings := []any{}
-		ref := "fido:" + id
-		for _, row := range list(v["bindings"]) {
-			b := obj(row)
-			ids := []any{}
-			for _, key := range list(b["alternates"]) {
-				if key != ref {
-					ids = append(ids, key)
-				}
-			}
-			if b["credential"] == ref {
-				if len(ids) == 0 {
-					continue
-				}
-				b["credential"] = ids[0]
-				ids = ids[1:]
-			}
-			if len(ids) > 0 {
-				b["alternates"] = ids
-			} else {
-				delete(b, "alternates")
-			}
-			bindings = append(bindings, b)
-		}
-		v["bindings"] = bindings
-		doc["entries"] = without(entries, "id", id)
-		if err = s.writeDocuments(map[string]object{fidoDoc: doc, vaultDoc: v}); err != nil {
-			return nil, err
-		}
-		s.broadcast("vault:changed")
-		return true, nil
+		return s.runStore(w, "removeHardware", params{encode(item)})
 	case "fido:manage":
 		action := param(p, 0)
 		if action != "read" && action != "create" {
@@ -664,7 +655,7 @@ func (s *service) fido(w int, ch string, p params) (any, error) {
 		if err != nil || json.Unmarshal(raw, &next) != nil || s.write(fidoDoc, next) != nil {
 			return nil, errors.New("数据库保存失败，请重新读取钥匙")
 		}
-		s.broadcast("vault:changed")
+		s.notifyVaultChanged(w)
 		return nil, nil
 	}
 	return nil, unsupported

@@ -10,6 +10,10 @@ await build({
  outfile:'assets/rules.js',target:'es2020',minify:true,define:{__VMRACK_DEV__:'false','import.meta.url':'""'},
  plugins:[{name:'pure-rules',setup(b){
   sessionModules(b,cwd)
+  b.onResolve({filter:/^ssh2$/},a=>{
+   if(a.importer!==resolve(cwd,'../../src/main/vault.ts'))throw Error('Unexpected ssh2 dependency')
+   return {path:resolve(cwd,'key-adapter.ts')}
+  })
   // Keep only these original pure functions. TypeScript's parser makes a
   // missing or renamed function a build error rather than a silent fallback.
   b.onResolve({filter:/^(port-script)$/},a=>({path:a.path,namespace:'extract'}))

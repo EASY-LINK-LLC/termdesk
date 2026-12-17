@@ -21,7 +21,7 @@ export const createRequire=()=>()=>({parseStore})
 export const basename=s=>s.split('/').pop()
 // Unused imports of the shared modules must be removed by tree shaking.
 function unreachable(){throw Error('Unexpected non-pure import')}
-export {unreachable as mkdir,unreachable as readFile,
+export {unreachable as stat,unreachable as mkdir,unreachable as readFile,
  unreachable as rename,unreachable as unlink,unreachable as writeFile,unreachable as dirname,
  unreachable as posix,unreachable as createCipheriv,unreachable as createDecipheriv,
  unreachable as scrypt,unreachable as lstat,unreachable as open,unreachable as timingSafeEqual}

@@ -20,6 +20,7 @@ type packet struct {
 	Args, Options        json.RawMessage
 }
 type workspaceWindow struct {
+	transferIDs         []string
 	drop                *droppedFiles
 	temp                []string
 	pending             json.RawMessage
@@ -30,6 +31,13 @@ type workspaceWindow struct {
 	backup              *snapshot
 }
 type service struct {
+	monitoring      bool
+	unlockWait      chan struct{}
+	paths           map[*fileReservation]bool
+	dbFailure       bool
+	failures        int
+	securityBusy    bool
+	systemRevision  int
 	portalBusy      bool
 	mu              sync.Mutex
 	ctx             context.Context
@@ -91,10 +99,7 @@ func launch(root, profile string, event func(packet, []byte), native func(packet
 	}
 	if _, err := os.Lstat(s.databaseFile()); !os.IsNotExist(err) {
 		s.db, err = s.readBackup(s.databaseFile())
-		if err != nil {
-			cancel()
-			return nil, err
-		}
+		s.dbFailure = err != nil
 	}
 	return s, nil
 }
@@ -121,7 +126,10 @@ func (s *service) ask(w int, action string, o object) (object, error) {
 	return result, err
 }
 func (s *service) confirm(w int, title, detail string) bool {
-	r, err := s.ask(w, "confirm", object{"title": "TermDesk", "message": title, "detail": detail, "buttons": []string{"取消", "确认"}, "cancelId": 0, "defaultId": 0})
+	return s.confirmButton(w, title, detail, "确认")
+}
+func (s *service) confirmButton(w int, title, detail, accept string) bool {
+	r, err := s.ask(w, "confirm", object{"title": "TermDesk", "message": title, "detail": detail, "buttons": []string{"取消", accept}, "cancelId": 0, "defaultId": 0})
 	return err == nil && number(r["response"]) == 1
 }
 func (s *service) choose(w int, title string, dir bool) (string, error) {
@@ -129,7 +137,11 @@ func (s *service) choose(w int, title string, dir bool) (string, error) {
 	if dir {
 		mode = "openDirectory"
 	}
-	r, err := s.ask(w, "open", object{"title": title, "properties": []string{mode}})
+	options := object{"title": title, "properties": []string{mode}}
+	if title == "选择 TermDesk 数据库备份" {
+		options["filters"] = backupFilters()
+	}
+	r, err := s.ask(w, "open", options)
 	if err != nil || flag(r["canceled"]) {
 		return "", err
 	}
@@ -156,11 +168,18 @@ func (s *service) send(value any) error {
 		return nil
 	}
 	if m["lifecycle"] == "closed" {
-		if s.owner == id {
+		owned := s.owner == id
+		if owned {
 			s.endTask()
+		}
+		if d := s.hardware.active; d != nil && d.w == id {
+			d.cancel()
 		}
 		s.cleanup(id)
 		delete(s.windows, id)
+		if owned {
+			s.notifyState()
+		}
 	} else if geo := obj(m["geometry"]); geo != nil {
 		win.geometry = geo
 		for _, d := range s.desktops {
@@ -188,6 +207,12 @@ func geometry(w *workspaceWindow) object {
 func (s *service) cleanup(w int) {
 	for _, cancel := range s.windows[w].calls {
 		cancel()
+	}
+	for _, id := range s.windows[w].transferIDs {
+		if job := s.transfers[id]; job != nil {
+			s.cancelTransfer(job)
+			delete(s.transfers, id)
+		}
 	}
 	s.windows[w].abortDrop()
 	s.windows[w].pending = nil
@@ -248,6 +273,25 @@ func (s *service) request(ctx context.Context, w int, ch, payload string, missin
 		}
 	}
 	epoch := s.epoch
+	// Keep the original exclusive security operation active across native
+	// dialogs and touches, even while the main mutex has been released.
+	switch ch {
+	case "security:begin":
+		if s.securityBusy {
+			return result{Error: "已有安全操作正在进行"}
+		}
+	case "security:setup", "security:unlock", "security:minutes", "vault:export-credential", "vault:reveal-root", "ssh:confirm-elevation", "fido:manage":
+		if s.owner != 0 {
+			return result{Error: "请先完成当前安全操作"}
+		}
+		fallthrough
+	case "security:pair", "security:hardware", "security:password", "security:prepare-key", "security:register-key", "security:confirm-key", "security:rename-key", "security:remove-key", "security:verify-switch", "database:export", "database:import":
+		if s.securityBusy {
+			return result{Error: "已有安全操作正在进行，请稍后重试"}
+		}
+		s.securityBusy = true
+		defer func() { s.securityBusy = false }()
+	}
 	val, err := s.handle(w, ch, p)
 	if (s.epoch != epoch && ch != "security:lock") || s.windows[w] == nil {
 		return result{Error: "工作区已锁定或窗口已关闭"}
@@ -293,11 +337,15 @@ func (s *service) handle(w int, ch string, p params) (any, error) {
 		if len(s.windows) >= 8 {
 			return nil, errors.New("最多打开 8 个工作区窗口")
 		}
-		s.next++
 		next := newWindow()
-		if host := arg[object](p, 0); host != nil {
+		if ch == "window:duplicate" {
+			host, err := validHost(arg[object](p, 0))
+			if err != nil {
+				return nil, err
+			}
 			next.bootstrap = object{"host": host}
 		}
+		s.next++
 		s.windows[s.next] = next
 		s.event(packet{Window: s.next, Event: "ready", Title: "TermDesk"}, nil)
 		return nil, nil

@@ -19,7 +19,7 @@ import (
 var reservedWindowsName = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])([.]|$)|[<>:"/\\|?*\x00-\x1f\x7f]|[. ]$`)
 
 func windowsName(n string) bool {
-	return validName(n) && len(n) <= 255 && !reservedWindowsName.MatchString(n)
+	return validName(n) && !reservedWindowsName.MatchString(n)
 }
 func validDirectory(dir string) bool {
 	if dir == "/" {
@@ -37,6 +37,8 @@ func validDirectory(dir string) bool {
 }
 
 type remoteFiles struct {
+	copyJob             *rdpCopy
+	browseRevision      int
 	jobs                map[string]chan object
 	share               string
 	edits, busy         bool
@@ -45,6 +47,10 @@ type remoteFiles struct {
 }
 
 func (d *remoteDesktop) cancelFiles() {
+	d.browseRevision++
+	if d.copyJob != nil {
+		d.copyJob.cancel()
+	}
 	for id, ch := range d.jobs {
 		close(ch)
 		delete(d.jobs, id)
@@ -76,24 +82,48 @@ func (d *remoteDesktop) reply(e object) {
 			id = strconv.Itoa(number(e["generation"]))
 		}
 	case "clipboard-files":
-		if d.s.key == nil || !d.active || !d.visible || d.blocked || number(e["generation"]) <= 0 {
+		if d.s.key == nil || !d.active || !d.visible || d.blocked || number(e["generation"]) <= d.clipboardGeneration {
 			return
 		}
 		items := list(e["files"])
-		if len(items) > 64 {
+		if items == nil || len(items) > 64 {
 			return
 		}
 		seen := map[string]bool{}
+		indices := map[int]bool{}
+		var total float64
 		for _, v := range items {
 			name := str(obj(v)["name"])
-			if !windowsName(name) || seen[strings.ToLower(name)] {
+			index, iok := obj(v)["index"].(float64)
+			size, sok := obj(v)["size"].(float64)
+			_, dok := obj(v)["directory"].(bool)
+			total += size
+			if !iok || !sok || !dok || index < 0 || index >= 512 || index != float64(int(index)) || indices[int(index)] || size < 0 || size != float64(int64(size)) || total > 8<<30 || !windowsName(name) || seen[strings.ToLower(name)] {
 				return
 			}
+			indices[int(index)] = true
 			seen[strings.ToLower(name)] = true
 		}
+		d.remoteText, d.hasText = "", false
 		d.clipboardItems = items
 		d.clipboardGeneration = number(e["generation"])
 		d.s.emit(d.w, "rdp:event", object{"type": "clipboard-files", "id": d.id, "generation": e["generation"], "files": e["files"]})
+		if runtime.GOOS == "darwin" && len(items) > 0 && time.Now().Before(d.intent) && d.clipboard && d.canClipboard() {
+			revision, owner, generation := d.intentRevision, d.activation, d.clipboardGeneration
+			d.intent = time.Time{}
+			// The response is read by this same goroutine. Release it before
+			// waiting for a clipboard file download.
+			go func() {
+				d.s.mu.Lock()
+				defer d.s.mu.Unlock()
+				if owner != d.activation || generation != d.clipboardGeneration || !d.canClipboard() {
+					return
+				}
+				if d.receiveBoard(revision) != nil && owner == d.activation {
+					d.s.emit(d.w, "rdp:event", object{"type": "clipboard-error", "id": d.id, "code": "clipboard-transfer-failed"})
+				}
+			}()
+		}
 		return
 	}
 	if ch := d.jobs[id]; ch != nil {
@@ -121,6 +151,8 @@ func (d *remoteDesktop) exchange(ctx context.Context, id string, req object, pro
 	sequence := req["previewSequence"]
 	delete(req, "previewSequence")
 	dir := req["path"]
+	requestedShare := str(req["share"])
+	revision := d.browseRevision
 	op := str(req["op"])
 	if op != "" {
 		req["id"] = id
@@ -169,7 +201,7 @@ func (d *remoteDesktop) exchange(ctx context.Context, id string, req object, pro
 			return true, nil
 		}
 		val := msg["value"]
-		if obj(val)["error"] != nil {
+		if obj(val)["error"] != nil || requestedShare != "" && msg["share"] != requestedShare || op != "list" && flag(msg["more"]) {
 			return nil, fileError
 		}
 		if op != "list" {
@@ -179,12 +211,14 @@ func (d *remoteDesktop) exchange(ctx context.Context, id string, req object, pro
 			share = str(msg["share"])
 		}
 		items := list(val)
-		if items == nil || len(items) > 16 || len(items)+len(rows) > 50000 || len(share) != 36 || msg["share"] != share {
+		if items == nil || len(items) > 16 || len(items)+len(rows) > 50000 || !recordID.MatchString(strings.ToLower(share)) || msg["share"] != share {
 			return nil, fileError
 		}
 		for _, it := range items {
 			row := obj(it)
-			if !windowsName(str(row["name"])) || number(row["size"]) < 0 {
+			size, ok := row["size"].(float64)
+			modified, known := row["modified"].(float64)
+			if !windowsName(str(row["name"])) || !ok || size < 0 || size > 9007199254740991 || size != float64(int64(size)) || !known || modified != float64(int64(modified)) {
 				return nil, fileError
 			}
 			switch row["kind"] {
@@ -194,7 +228,7 @@ func (d *remoteDesktop) exchange(ctx context.Context, id string, req object, pro
 			}
 			rows = append(rows, row)
 		}
-		if sequence != nil && flag(msg["more"]) && d.s.key != nil {
+		if revision == d.browseRevision && sequence != nil && flag(msg["more"]) && d.s.key != nil {
 			d.s.emit(d.w, "rdp:file-list-preview", sequence, object{"shareId": share, "items": rows, "rootLabel": str(msg["rootLabel"]), "path": dir})
 		}
 		if !flag(msg["more"]) {
@@ -209,14 +243,18 @@ func (d *remoteDesktop) rdpFiles(ch string, v object) (any, error) {
 		if !validDirectory(dir) {
 			return nil, fileError
 		}
+		d.browseRevision++
+		revision := d.browseRevision
 		result, err := d.exchange(ctx, uniqueID(), object{"op": "list", "path": dir, "previewSequence": v["sequence"]}, flag(v["probe"]))
 		if err != nil || result == nil {
 			return nil, err
 		}
 		data := obj(result)
 		data["path"] = dir
-		d.share = str(data["shareId"])
-		d.edits = flag(data["fileEdits"])
+		if revision == d.browseRevision {
+			d.share = str(data["shareId"])
+			d.edits = flag(data["fileEdits"])
+		}
 		return data, nil
 	}
 	if d.busy {
@@ -234,7 +272,7 @@ func (d *remoteDesktop) rdpFiles(ch string, v object) (any, error) {
 		req := object{"op": action, "share": share, "path": dest}
 		switch action {
 		case "delete":
-			if !d.s.confirm(d.w, "删除远程项目？", dest+"\n此操作不可撤销，目录仅允许删除空目录。") {
+			if !d.s.confirmButton(d.w, "删除远程项目？", dest+"\n此操作不可撤销；目录仅允许删除空目录。", "删除") {
 				return false, nil
 			}
 		case "rename":
@@ -249,7 +287,11 @@ func (d *remoteDesktop) rdpFiles(ch string, v object) (any, error) {
 		if share != d.share {
 			return nil, fileError
 		}
-		return d.exchange(ctx, uniqueID(), req, false)
+		ok, err := d.exchange(ctx, uniqueID(), req, false)
+		if err == nil && ok != true {
+			return nil, fileError
+		}
+		return ok, err
 	}
 	if ch == "rdp:send-file-plugin" {
 		return d.sendPaths([]string{filepath.Join(d.s.root, "rdp", "TermDeskFiles.exe")}, true)
@@ -259,7 +301,7 @@ func (d *remoteDesktop) rdpFiles(ch string, v object) (any, error) {
 	if dir == "" {
 		dir = "."
 	}
-	if root == "" || !filepath.IsLocal(dir) {
+	if root == "" || !localRelative(dir) {
 		return nil, fileError
 	}
 	base := filepath.Join(root, dir)
@@ -304,115 +346,17 @@ func (d *remoteDesktop) rdpFiles(ch string, v object) (any, error) {
 		return nil, fileError
 	}
 	defer local.Close()
-	for _, x := range names {
-		if err = d.copyFile(local, str(x), path.Join(remote, str(x)), direction == "upload"); err != nil {
-			return nil, err
-		}
-	}
-	return true, nil
-}
-func (d *remoteDesktop) copyFile(root *os.Root, name, remote string, up bool) error {
-	share := d.share
-	token := uniqueID()
-	ask := func(op, id string, fields object) (any, error) {
-		if share != d.share {
-			return nil, fileError
-		}
-		fields["share"] = share
-		fields["op"] = op
-		return d.exchange(d.ctx, id, fields, false)
-	}
-	op := "read"
-	var file *os.File
-	var err error
-	tmp := ".td-" + uniqueID() + ".part"
-	if up {
-		op = "write"
-		st, err := root.Lstat(name)
-		if err != nil || !st.Mode().IsRegular() {
-			return fileError
-		}
-		file, err = root.Open(name)
-		if err != nil {
-			return fileError
-		}
-	} else {
-		if _, err = root.Lstat(name); !os.IsNotExist(err) {
-			return fileError
-		}
-		file, err = root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return fileError
-		}
-		defer root.Remove(tmp)
-	}
-	defer file.Close()
-	size, err := ask(op, token, object{"path": remote})
-	if err != nil {
-		return err
-	}
-	complete := false
-	defer func() {
-		if !complete && d.share == share {
-			d.send(object{"type": "file-channel", "packet": base64.StdEncoding.EncodeToString(encode(object{"op": "cancel", "id": uniqueID(), "share": share, "token": token}))})
-		}
-	}()
-	if up {
-		buf := make([]byte, 8192)
-		for {
-			n, err := file.Read(buf)
-			if n > 0 {
-				ok, e := ask("append", uniqueID(), object{"token": token, "data": buf[:n]})
-				if e != nil || ok != true {
-					return fileError
-				}
-			}
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return fileError
-			}
-		}
-	} else {
-		if _, ok := size.(float64); !ok || number(size) < 0 {
-			return fileError
-		}
-		for left := number(size); left > 0; {
-			v, err := ask("next", uniqueID(), object{"token": token})
-			if err != nil {
-				return err
-			}
-			b, err := base64.StdEncoding.DecodeString(str(v))
-			if err != nil || len(b) == 0 || len(b) > min(left, 8192) {
-				return fileError
-			}
-			if _, err = file.Write(b); err != nil {
-				return fileError
-			}
-			left -= len(b)
-		}
-	}
-	if _, err = ask("finish", uniqueID(), object{"token": token}); err != nil {
-		return err
-	}
-	complete = true
-	if err = file.Close(); err != nil {
-		return fileError
-	}
-	if !up && root.Link(tmp, name) != nil {
-		return fileError
-	}
-	return nil
+	return d.copySelection(local, remote, names, direction == "upload")
 }
 func (d *remoteDesktop) sendPaths(paths []string, plugin bool) (any, error) {
-	files := []object{}
-	for _, p := range paths {
-		st, err := os.Lstat(p)
-		if err != nil || st.Mode()&os.ModeSymlink != 0 {
-			return nil, fileError
+	files, err := clipboardFiles(paths, nil)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "darwin" {
+		if revision, e := d.boardRevision(); e == nil {
+			d.localKnown, d.localRevision = true, revision
 		}
-		files = append(files, object{"path": p, "name": filepath.Base(p)})
 	}
 	if runtime.GOOS == "windows" {
 		id := uniqueID()
@@ -469,6 +413,13 @@ func (d *remoteDesktop) materialize() (string, []string, error) {
 			return "", nil, fileError
 		}
 		paths = append(paths, p)
+	}
+	if _, err := clipboardFiles(paths, d.clipboardItems); err != nil {
+		return "", nil, err
+	}
+	entries, e := os.ReadDir(dir)
+	if e != nil || len(entries) != len(paths) {
+		return "", nil, fileError
 	}
 	ok = true
 	return dir, paths, nil

@@ -67,7 +67,7 @@ func (s *service) closeSSH(id string) {
 	c.flow.Broadcast()
 	for _, t := range s.transfers {
 		if t.session == id || t.target == id {
-			t.cancel()
+			s.cancelTransfer(t)
 		}
 	}
 	c.status("closed", "连接已关闭")
@@ -75,7 +75,13 @@ func (s *service) closeSSH(id string) {
 func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 	id := param(p, 0)
 	if ch == "ssh:create" {
-		h := arg[object](p, 0)
+		h, err := validHost(arg[object](p, 0))
+		if err != nil || h["protocol"] == "serial" || h["protocol"] == "rdp" {
+			return nil, errors.New("请选择 SSH 主机")
+		}
+		if len(s.sessions) >= 128 {
+			return nil, errors.New("最多同时保留 128 个 SSH 会话，请先关闭不需要的标签")
+		}
 		mode := param(p, 1)
 		if mode == "" {
 			mode = "terminal"
@@ -198,7 +204,12 @@ func (c *connection) trust(address string, key ssh.PublicKey) error {
 			msg = "服务器指纹发生变化：" + address
 			detail = "原指纹：\n" + old + "\n新指纹：\n" + fp
 		}
-		if !s.confirm(c.w, msg, detail) || c.ctx.Err() != nil {
+		accept := "信任并连接"
+		if old != "" {
+			accept = "更新信任并连接"
+			detail = "原指纹：\n" + old + "\n\n新指纹：\n" + fp
+		}
+		if !s.confirmButton(c.w, msg, detail+"\n\n请通过可信渠道核对指纹。确认后将保存在此设备。", accept) || c.ctx.Err() != nil {
 			return invalid
 		}
 		hosts, err = s.read(file, object{})
@@ -336,7 +347,7 @@ func (c *connection) connect(auth object) {
 		s.mu.Unlock()
 		go c.writeInput(stdin)
 		go c.output(stderr, false)
-		go c.probe(client, endpoint)
+		go c.probe(client)
 		c.output(out, true)
 		session.Wait()
 	} else {
@@ -345,7 +356,7 @@ func (c *connection) connect(auth object) {
 			c.status("connected", "SSH 已认证，等待打开 SFTP")
 		}
 		s.mu.Unlock()
-		go c.probe(client, endpoint)
+		go c.probe(client)
 		client.Wait()
 	}
 	s.mu.Lock()
@@ -433,43 +444,18 @@ func (c *connection) writeInput(in io.Writer) {
 		}
 	}
 }
-func (c *connection) probe(client *ssh.Client, endpoint string) {
+func (c *connection) probe(client *ssh.Client) {
 	out, err := runSSH(c.ctx, client, "if [ -r /etc/os-release ]; then cat /etc/os-release; elif [ -r /usr/lib/os-release ]; then cat /usr/lib/os-release; fi 2>/dev/null; printf '\\n__TERMDESK_UNAME__\\n'; uname -s 2>/dev/null", nil, 16384, 5*time.Second)
 	if err != nil {
-		return
-	}
-	system := ""
-	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(line, "ID=") {
-			switch id := strings.Trim(strings.TrimPrefix(line, "ID="), "\"'"); id {
-			case "debian", "ubuntu", "centos", "rocky", "alma":
-				system = id
-			case "almalinux":
-				system = "alma"
-			}
-		}
-	}
-	if system == "" && bytes.Contains(out, []byte("__TERMDESK_UNAME__\nLinux")) {
-		system = "linux"
-	}
-	if system == "" {
 		return
 	}
 	s := c.s
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if c.ctx.Err() != nil {
+	if c.ctx.Err() != nil || s.key == nil {
 		return
 	}
-	doc, err := s.read(systemDoc, object{"version": 1, "systems": object{}})
-	systems := obj(doc["systems"])
-	if err != nil || systems == nil || systems[endpoint] == system {
-		return
-	}
-	systems[endpoint] = system
-	if s.write(systemDoc, doc) == nil {
-		s.broadcast("host-systems:changed", object{"revision": time.Now().UnixMilli(), "systems": systems})
-	}
+	s.runStore(c.w, "detectHost", params{encode(c.host), encode(string(out))})
 }
 func (c *connection) sftp() (*sftp.Client, error) {
 	c.filesMu.Lock()
