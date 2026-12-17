@@ -39,10 +39,19 @@ func (s *service) chooseKey(w int) (any, error) {
 	return object{"token": token, "name": filepath.Base(path)}, nil
 }
 func signer(key, phrase string) (ssh.Signer, error) {
+	if len(key) > 1<<20 || len(phrase) > 32768 {
+		return nil, invalid
+	}
+	key = strings.TrimSpace(key)
+	if strings.HasPrefix(key, "PuTTY-User-Key-File-") {
+		return readPPK(key, phrase)
+	}
 	raw := []byte(key)
 	defer clear(raw)
-	if phrase == "" {
-		return ssh.ParsePrivateKey(raw)
+	parsed, err := ssh.ParsePrivateKey(raw)
+	var missing *ssh.PassphraseMissingError
+	if phrase == "" || !errors.As(err, &missing) {
+		return parsed, err
 	}
 	pass := []byte(phrase)
 	defer clear(pass)

@@ -22,24 +22,27 @@ import (
 )
 
 type prompt struct {
-	fido   bool
-	w      int
-	id     string
-	ctx    context.Context
-	cancel context.CancelFunc
-	reply  chan object
+	candidates map[int]object
+	selected   int
+	fido       bool
+	w          int
+	id         string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	reply      chan object
 }
 type hardwareState struct {
-	role     string
-	removal  int
-	cooldown time.Time
-	active   *prompt
-	keys     []any
-	names    []string
-	target   string
-	pending  object
-	approved bool
-	until    time.Time
+	authorized [32]byte
+	role       string
+	removal    int
+	cooldown   time.Time
+	active     *prompt
+	keys       []any
+	names      []string
+	target     string
+	pending    object
+	approved   bool
+	until      time.Time
 }
 
 func (h *hardwareState) reset() {
@@ -72,7 +75,14 @@ func (s *service) deviceReply(w int, ch string, p params) (any, error) {
 	}
 	v := arg[object](p, 1)
 	if ch == "security:select-device" {
-		v = object{"serial": arg[int](p, 1)}
+		serial := arg[int](p, 1)
+		if d.candidates[serial] == nil {
+			return nil, invalid
+		}
+		if serial == d.selected {
+			return nil, nil
+		}
+		v = object{"serial": serial}
 	}
 	select {
 	case d.reply <- v:
@@ -99,7 +109,7 @@ func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) 
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 180*time.Second)
 	defer cancel()
-	d := &prompt{role == "fido", w, uniqueID(), ctx, cancel, make(chan object, 1)}
+	d := &prompt{fido: role == "fido", w: w, id: uniqueID(), ctx: ctx, cancel: cancel, reply: make(chan object, 1)}
 	s.hardware.active = d
 	epoch := s.epoch
 	fields := object{"role": role}
@@ -256,6 +266,63 @@ func (s *service) runDevice(ctx context.Context, request object, fido bool, d *p
 		}
 	}
 }
+
+// PC/SC enumeration order is not enrollment order. Known keys are
+// offered primary-first, while a new registration must exclude both
+// already-enrolled serials and public keys.
+func pivCandidates(devices, keys []any, pair, vacant bool) ([]object, map[int]object) {
+	choices := []object{}
+	allowed := map[int]object{}
+	for _, v := range devices {
+		device := obj(v)
+		serial := number(device["serial"])
+		if serial <= 0 || str(device["public"]) == "" || allowed[serial] != nil {
+			continue
+		}
+		if pair {
+			if entry(keys, "public", str(device["public"])) != nil {
+				continue
+			}
+			known := false
+			for _, k := range keys {
+				if number(obj(k)["serial"]) == serial {
+					known = true
+					break
+				}
+			}
+			if known {
+				continue
+			}
+			choices = append(choices, object{"serial": serial})
+		}
+		allowed[serial] = device
+	}
+	if pair {
+		return choices, allowed
+	}
+	matched := map[int]object{}
+	for i, x := range keys {
+		key := obj(x)
+		serial := number(key["serial"])
+		device := allowed[serial]
+		if device == nil || device["public"] != key["public"] {
+			continue
+		}
+		matched[serial] = device
+		index := i
+		if vacant {
+			index++
+		}
+		row := object{"serial": serial, "role": "primary"}
+		if index > 0 {
+			row["role"] = "backup"
+			row["backupNumber"] = index
+		}
+		choices = append(choices, row)
+	}
+	return choices, matched
+}
+
 func (s *service) piv(w int, role string, req object) (any, error) {
 	return s.withDevice(w, role, func(d *prompt) (any, error) {
 		ctx, cancel := context.WithTimeout(d.ctx, 45*time.Second)
@@ -264,37 +331,16 @@ func (s *service) piv(w int, role string, req object) (any, error) {
 		pair := req["action"] == "pair"
 		choices := []object{}
 		allowed := map[int]object{}
+		waiting := false
 		for len(choices) == 0 {
 			value, err := s.helper(ctx, object{"action": "list"}, false, nil)
 			if err != nil {
 				return nil, err
 			}
-			for _, device := range list(value) {
-				dev := obj(device)
-				serial := number(dev["serial"])
-				index := -1
-				for i, x := range keys {
-					if obj(x)["serial"] == dev["serial"] && obj(x)["public"] == dev["public"] {
-						index = i
-					}
-				}
-				if pair != (index < 0) {
-					continue
-				}
-				item := object{"serial": serial}
-				if !pair {
-					if index == 0 && !flag(req["vacant"]) {
-						item["role"] = "primary"
-					} else {
-						item["role"] = "backup"
-						item["backupNumber"] = index
-						if flag(req["vacant"]) {
-							item["backupNumber"] = index + 1
-						}
-					}
-				}
-				allowed[serial] = dev
-				choices = append(choices, item)
+			choices, allowed = pivCandidates(list(value), keys, pair, flag(req["vacant"]))
+			if len(choices) == 0 && len(list(value)) > 0 && !waiting {
+				waiting = true
+				s.prompt(d, "devices", object{"choices": []object{}})
 			}
 			if len(choices) == 0 {
 				select {
@@ -311,20 +357,16 @@ func (s *service) piv(w int, role string, req object) (any, error) {
 		var selected int
 		if len(choices) == 1 || !pair {
 			selected = number(choices[0]["serial"])
-			if !pair {
-				for _, k := range keys {
-					if n := number(obj(k)["serial"]); allowed[n] != nil {
-						selected = n
-						break
-					}
-				}
-			}
 		}
 		for {
 			fields := object{"choices": choices}
 			if selected != 0 {
 				fields["selected"] = selected
 			}
+			s.mu.Lock()
+			d.candidates = allowed
+			d.selected = selected
+			s.mu.Unlock()
 			s.prompt(d, "devices", fields)
 			type answer struct {
 				data any
@@ -351,6 +393,12 @@ func (s *service) piv(w int, role string, req object) (any, error) {
 				}
 			case a := <-result:
 				stop()
+				if pair && a.err == nil {
+					key := obj(a.data)
+					if number(key["serial"]) != selected || key["public"] != allowed[selected]["public"] {
+						return nil, keyError
+					}
+				}
 				return a.data, a.err
 			}
 		}
@@ -465,6 +513,49 @@ func (s *service) saveHardware(keys []any, names []string, vacant bool, minutes 
 	s.notifyState()
 	return nil
 }
+
+var approvalExpired = errors.New("本次验证已过期，请重新验证")
+
+func (h *hardwareState) clearApproval() {
+	h.authorized = [32]byte{}
+	h.approved = false
+	h.until = time.Time{}
+	h.target = ""
+	h.pending = nil
+}
+func (h *hardwareState) checkApproval(db *snapshot) error {
+	if h.until.IsZero() || db == nil {
+		return invalid
+	}
+	if sha256.Sum256(db.Auth) != h.authorized {
+		return errors.New("配对已更改，请重新操作")
+	}
+	if !time.Now().Before(h.until) {
+		return approvalExpired
+	}
+	return nil
+}
+func retainedLabels(names []string, removed int, vacant bool) []string {
+	labels := make([]string, 0, len(names)-1)
+	for i, label := range names {
+		if i == removed {
+			continue
+		}
+		from, to := i, len(labels)
+		if vacant {
+			from++
+		}
+		if vacant || removed == 0 {
+			to++
+		}
+		if from != to && (label == "备用钥匙 "+strconv.Itoa(from) || from == 1 && label == "备用钥匙") {
+			label = "备用钥匙 " + strconv.Itoa(to)
+		}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
 func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 	h := &s.hardware
 	auth := authInfo(s.db)
@@ -530,6 +621,7 @@ func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 	}
 	switch ch {
 	case "security:verify-switch", "security:prepare-key", "security:remove-key":
+		h.clearApproval()
 		if ch == "security:remove-key" {
 			if idx < 0 || len(keys) < 2 {
 				return nil, errors.New("至少保留一把钥匙")
@@ -548,22 +640,27 @@ func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		if s.db != db {
+		if s.db == nil || !bytes.Equal(s.db.Auth, db.Auth) {
 			return nil, keyError
 		}
 		if ch == "security:remove-key" {
 			if idx < 0 || len(keys) < 2 {
 				return nil, invalid
 			}
-			return nil, s.saveHardware(append(keys[:idx], keys[idx+1:]...), append(names[:idx], names[idx+1:]...), vacant || idx == 0, db.Minutes)
+			return nil, s.saveHardware(append(keys[:idx], keys[idx+1:]...), retainedLabels(names, idx, vacant), vacant || idx == 0, s.db.Minutes)
 		}
 		h.approved = ch == "security:verify-switch"
 		h.target = param(p, 0)
+		h.authorized = sha256.Sum256(db.Auth)
 		h.until = time.Now().Add(time.Minute)
 		h.pending = nil
 		return nil, nil
 	case "security:register-key":
-		if h.target != "add" && h.target != "addPrimary" || len(keys) >= 9 || time.Now().After(h.until) {
+		if err := h.checkApproval(s.db); err != nil {
+			return nil, err
+		}
+		h.pending = nil
+		if h.target != "add" && h.target != "addPrimary" || len(keys) >= 9 {
 			return nil, invalid
 		}
 		role := "new-backup"
@@ -574,10 +671,16 @@ func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := h.checkApproval(s.db); err != nil {
+			return nil, err
+		}
 		h.pending = obj(k)
 		return h.pending["serial"], nil
 	case "security:confirm-key":
-		if h.pending == nil || time.Now().After(h.until) {
+		if err := h.checkApproval(s.db); err != nil {
+			return nil, err
+		}
+		if h.pending == nil {
 			return nil, invalid
 		}
 		if h.target == "addPrimary" && vacant {
@@ -588,17 +691,31 @@ func (s *service) manageKeys(w int, ch string, p params) (any, error) {
 			keys = append(keys, h.pending)
 			names = append(names, name)
 		}
-		h.pending = nil
-		h.target = ""
+		if err := s.saveHardware(keys, names, vacant, s.db.Minutes); err != nil {
+			return nil, err
+		}
+		h.clearApproval()
+		return nil, nil
 	case "security:rename-key":
 		if idx < 0 {
 			return nil, invalid
 		}
 		names[idx] = name
+		labels, err := s.db.seal(s.key, encode(names), "key-names")
+		if err != nil {
+			return nil, err
+		}
+		auth["names"] = labels
+		db := *s.db
+		db.Auth = encode(auth)
+		if err = s.commit(db, s.key); err != nil {
+			return nil, err
+		}
+		s.notifyState()
+		return nil, nil
 	default:
 		return nil, unsupported
 	}
-	return nil, s.saveHardware(keys, names, vacant, s.db.Minutes)
 }
 func (s *service) fido(w int, ch string, p params) (any, error) {
 	if ch == "fido:pin" {

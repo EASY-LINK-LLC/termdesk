@@ -52,11 +52,21 @@ func (d *Desktop) window(id int) *application.WebviewWindow {
 	return d.windows[id]
 }
 func (d *Desktop) open(id int, title string) *application.WebviewWindow {
+	width, height := 1440, 920
+	if d.check && os.Getenv("TERMDESK_CHECK_COMPACT") == "1" {
+		width, height = 900, 640
+	}
+	minWidth, minHeight := 900, 640
+	// AppKit accounts for a standard title bar until the full-size content
+	// view has been installed. Apply the minimum after that on macOS.
+	if runtime.GOOS == "darwin" {
+		minWidth, minHeight = 0, 0
+	}
 	w := d.app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: fmt.Sprintf("workspace-%d", id), URL: "/", Title: title,
-		Frameless: runtime.GOOS == "windows", Width: 1440, Height: 920, MinWidth: 900, MinHeight: 640,
+		Frameless: runtime.GOOS == "windows", Width: width, Height: height, MinWidth: minWidth, MinHeight: minHeight,
 		BackgroundColour: application.NewRGB(19, 20, 29),
-		Mac:              application.MacWindow{TitleBar: application.MacTitleBarHiddenInset, InvisibleTitleBarHeight: 48},
+		Mac:              application.MacWindow{TitleBar: application.MacTitleBarHiddenInset},
 	})
 	d.mu.Lock()
 	d.windows[id] = w
@@ -71,6 +81,13 @@ func (d *Desktop) open(id int, title string) *application.WebviewWindow {
 		events.Common.WindowMinimise: "minimize", events.Common.WindowRestore: "restore", events.Common.WindowDPIChanged: "resize",
 	} {
 		w.OnWindowEvent(e, func(*application.WindowEvent) { d.geometry(id, name) })
+	}
+	if runtime.GOOS == "darwin" {
+		for e, name := range map[events.WindowEventType]string{
+			events.Mac.WindowWillResize: "begin-resize", events.Mac.WindowWillEnterFullScreen: "begin-full-screen", events.Mac.WindowWillExitFullScreen: "begin-full-screen",
+		} {
+			w.OnWindowEvent(e, func(*application.WindowEvent) { d.geometry(id, name) })
+		}
 	}
 	w.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) {
 		d.mu.Lock()
@@ -178,15 +195,32 @@ func (d *Desktop) Invoke(ctx context.Context, channel, payload string, missing [
 		return result{Error: unavailable}
 	}
 	if channel == "lab:mode" {
+		if w := d.window(id); w != nil {
+			applyWindowFrame(w, d.check && os.Getenv("TERMDESK_CHECK_COMPACT") == "1")
+		}
 		d.geometry(id, "geometry")
 		if d.check && id == 1 {
 			return result{Value: "desktop"}
 		}
+		if d.check && id == 2 {
+			return result{Value: "peer"}
+		}
 		return result{Value: false}
+	}
+	// In isolated checks only, the second UI can acknowledge a fixed
+	// sequence of milestones. Never accept arbitrary channels or payloads.
+	if d.check && id == 2 && channel == "lab:peer" {
+		var p []int
+		if json.Unmarshal([]byte(payload), &p) != nil || len(p) != 1 || p[0] < 1 || p[0] > 3 {
+			return result{Error: "invalid stage"}
+		}
+		d.worker.emit(1, "lab:peer", p[0])
+		return result{}
 	}
 	if d.check && id == 1 && channel == "lab:finish" {
 		var p []int
-		if json.Unmarshal([]byte(payload), &p) == nil && len(p) > 0 {
+		if json.Unmarshal([]byte(payload), &p) == nil && len(p) > 0 && len(p) <= 512 {
+			fmt.Printf("TermDesk UI %s\n", encode(p))
 			fmt.Printf("Desktop check stage=%d\n", p[0])
 			d.finish(p[0] == 100)
 		}

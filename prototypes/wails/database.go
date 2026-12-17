@@ -536,8 +536,13 @@ func (s *service) security(w int, ch string, p params) (any, error) {
 			if s.key == nil {
 				return nil, locked
 			}
-			if s.db.mode() == "yubikey" && (!s.hardware.approved || time.Now().After(s.hardware.until)) {
-				return nil, invalid
+			if s.db.mode() == "yubikey" {
+				if !s.hardware.approved {
+					return nil, invalid
+				}
+				if err := s.hardware.checkApproval(s.db); err != nil {
+					return nil, err
+				}
 			}
 			if s.db.mode() == "password" {
 				key, err := s.authorize(w, s.db, a)
@@ -560,10 +565,10 @@ func (s *service) security(w int, ch string, p params) (any, error) {
 				return nil, err
 			}
 			db.Auth = encode(auth)
-			s.hardware.approved = false
 			if err = s.rotate(db, next); err != nil {
 				return nil, err
 			}
+			s.hardware.clearApproval()
 		default:
 			return s.manageKeys(w, ch, p)
 		}

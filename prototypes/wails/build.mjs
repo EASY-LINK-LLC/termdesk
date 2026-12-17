@@ -24,7 +24,8 @@ await build({
     name:'termdesk-wails', enforce:'pre',
     transform(source,id){
       if(id === resolve(root,'src/renderer/src/main.ts')) {
-        return "import '../../preload/index';import '../../../prototypes/wails/smoke.js';\n"+source
+        return "import '../../preload/index';import '../../../prototypes/wails/smoke.js';\n"+source+
+          (mac?"\nimport '../../../prototypes/wails/webkit.css'":"")
       }
       if (/\.css$|[?&]type=style/.test(id)) return source.replaceAll('-webkit-app-region:', '--wails-draggable:')
     }

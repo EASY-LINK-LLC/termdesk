@@ -19,6 +19,7 @@ import (
 )
 
 type connection struct {
+	hardwareLogin bool
 	sessionState
 	forward         *elevationAgent
 	approval        *approval
@@ -113,6 +114,7 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		c.hardwareLogin = auth["device"] != nil
 		c.status("connecting", "正在连接服务器")
 		go c.connect(auth)
 	case "ssh:close":

@@ -1,0 +1,10 @@
+/* Keep the Electron control heights on WKWebView. Inline SVG baseline
+   rounding and WebKit's native button minimum otherwise resize dialogs. */
+.dialog-content:not(.credential-dialog, .recharge-dialog) > .dialog-header .dialog-close {
+  min-height: 2.25em;
+}
+#vmrack-connection .vm-help {
+  appearance: none;
+  min-height: 0;
+  height: 20px;
+}

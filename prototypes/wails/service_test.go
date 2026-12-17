@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"os/exec"
@@ -244,7 +246,20 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 	if err = os.WriteFile(h.backup, pem.EncodeToMemory(encrypted), 0600); err != nil {
 		t.Fatal(err)
 	}
-	var passwordUsed, keyUsed atomic.Bool
+	ppkKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal("fixture")
+	}
+	ppkPublic, err := ssh.NewPublicKey(&ppkKey.PublicKey)
+	if err != nil {
+		t.Fatal("fixture public")
+	}
+	ppkText := ppkFixture(t, ppkPublic, []*big.Int{ppkKey.D, ppkKey.Primes[0], ppkKey.Primes[1], ppkKey.Precomputed.Qinv}, passphrase)
+	savedPPK := decode[object](t, h.must("vault:save", object{"name": "fixture PPK", "username": "fixture", "kind": "key", "privateKey": ppkText, "passphrase": passphrase}))
+	if str(savedPPK["fingerprint"]) != ssh.FingerprintSHA256(ppkPublic) {
+		t.Fatal("PuTTY fingerprint")
+	}
+	var passwordUsed, keyUsed, puttyUsed atomic.Bool
 	cfg := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, b []byte) (*ssh.Permissions, error) {
 		passwordUsed.Store(true)
 		if c.User() == "fixture" && string(b) == password {
@@ -252,6 +267,10 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		}
 		return nil, errors.New("test authentication failed")
 	}, PublicKeyCallback: func(c ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
+		if c.User() == "fixture" && bytes.Equal(ppkPublic.Marshal(), k.Marshal()) {
+			puttyUsed.Store(true)
+			return nil, nil
+		}
 		if c.User() == "fixture" && bytes.Equal(allowed.Marshal(), k.Marshal()) {
 			keyUsed.Store(true)
 			return nil, nil
@@ -353,11 +372,14 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 	// Future connections must recognize the previously confirmed database key.
 	h.expected.Store("")
 	passwordUsed.Store(false)
-	for _, test := range []struct{ mode, auth string }{{"terminal", "password"}, {"sftp", "password"}, {"terminal", "key"}} {
+	for _, test := range []struct{ mode, auth string }{{"terminal", "password"}, {"sftp", "password"}, {"terminal", "key"}, {"terminal", "ppk"}} {
 		mode := test.mode
 		host["auth"] = test.auth
 		auth := map[string]string{"password": password}
-		if test.auth == "key" {
+		if test.auth == "ppk" {
+			host["auth"] = "key"
+			auth = map[string]string{"credentialId": str(savedPPK["id"])}
+		} else if test.auth == "key" {
 			token := decode[struct{ Token string }](t, h.must("ssh:key"))
 			auth = map[string]string{"keyToken": token.Token, "passphrase": passphrase}
 		}
@@ -465,7 +487,7 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		h.must("ssh:close", id)
 		h.waitPeers(0)
 	}
-	if !keyUsed.Load() || !passwordUsed.Load() {
+	if !keyUsed.Load() || !passwordUsed.Load() || !puttyUsed.Load() {
 		t.Fatal("missing authentication mode")
 	}
 }
@@ -730,7 +752,7 @@ func TestServiceMergeCredentials(t *testing.T) {
 
 // Run the real PIV wire protocol and envelope crypto against the native
 // module's test-only reader. The shipped binary has no fixture mode.
-func TestServicePIV(t *testing.T) {
+func newPIVTest(t *testing.T) *serviceTest {
 	h := newServiceTest(t)
 	binary := filepath.Join(t.TempDir(), "yubikey")
 	if runtime.GOOS == "windows" {
@@ -743,6 +765,11 @@ func TestServicePIV(t *testing.T) {
 	}
 	h.s.pivCommand = func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, binary) }
 	t.Setenv("TERMDESK_TEST_PIV_DEVICE", "1")
+	t.Setenv("TERMDESK_TEST_PIV_WAIT", "")
+	return h
+}
+func TestServicePIV(t *testing.T) {
+	h := newPIVTest(t)
 	old, next, token := uniqueID(), uniqueID(), uniqueID()
 	h.must("security:setup", old, 5)
 	h.must("snippets:save", object{"name": "before", "command": "pwd"})

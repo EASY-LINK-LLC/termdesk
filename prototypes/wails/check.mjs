@@ -18,4 +18,4 @@ const desktop=spawnSync(file,['--check-desktop'],options)
 if(desktop.error)throw desktop.error
 const stage=desktop.stdout.match(/^Desktop check stage=(\d+)\s*$/m)?.[1]
 if(desktop.status!==0||stage!=='100')throw Error('Packaged service GUI check failed at stage '+(stage??'startup'))
-console.log('PASS Wails GUI with packaged desktop service · SQLCipher, host library, credential form, binding, export, snippets, SSH session, RDP backend and lock')
+console.log('PASS Wails GUI with packaged desktop service · 26 UI checkpoints, SQLCipher, credentials, password rotation, two-window synchronization and lock')

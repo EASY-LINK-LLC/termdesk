@@ -20,6 +20,7 @@ type packet struct {
 	Args, Options        json.RawMessage
 }
 type workspaceWindow struct {
+	resizeTimer         *time.Timer
 	transferIDs         []string
 	drop                *droppedFiles
 	temp                []string
@@ -84,7 +85,7 @@ func number(v any) int {
 func list(v any) []any             { x, _ := v.([]any); return x }
 func param(p params, i int) string { return arg[string](p, i) }
 func newWindow() *workspaceWindow {
-	return &workspaceWindow{roots: map[string]string{}, keyFiles: map[string][]byte{}}
+	return &workspaceWindow{bootstrap: object{}, roots: map[string]string{}, keyFiles: map[string][]byte{}}
 }
 func launch(root, profile string, event func(packet, []byte), native func(packet) (any, error)) (*service, error) {
 	if err := os.MkdirAll(profile, 0700); err != nil {
@@ -160,7 +161,28 @@ func (s *service) send(value any) error {
 	defer s.mu.Unlock()
 	id := number(m["window"])
 	if m["lifecycle"] == "lock" {
-		s.lock()
+		// "Never" only suppresses automatic locking. Always invalidate pending
+		// approvals and cancel hardware logins on sleep and screen lock.
+		if s.key != nil && s.db != nil && s.db.Minutes == 0 {
+			s.epoch++
+			s.endTask()
+			for _, win := range s.windows {
+				for _, cancel := range win.calls {
+					cancel()
+				}
+			}
+			for id, c := range s.sessions {
+				if c.approval != nil {
+					c.approval.cancel()
+				}
+				if c.hardwareLogin && c.state != "connected" {
+					s.closeSSH(id)
+				}
+			}
+			s.notifyState()
+		} else {
+			s.lock()
+		}
 		return nil
 	}
 	win := s.windows[id]
@@ -182,6 +204,33 @@ func (s *service) send(value any) error {
 		}
 	} else if geo := obj(m["geometry"]); geo != nil {
 		win.geometry = geo
+		switch m["lifecycle"] {
+		case "resize", "begin-resize", "begin-full-screen":
+			if win.resizeTimer != nil {
+				win.resizeTimer.Stop()
+			}
+			delay := 180 * time.Millisecond
+			if m["lifecycle"] == "begin-full-screen" {
+				delay = time.Second
+			}
+			// Hold terminal reflow until the frame has settled, just like the
+			// Electron geometry events. Never end a newer transition on a stale timer.
+			var pending *time.Timer
+			pending = time.AfterFunc(delay, func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.windows[id] == win && win.resizeTimer == pending && s.ctx.Err() == nil {
+					win.resizeTimer = nil
+					s.emit(id, "window:geometry", geometry(win))
+				}
+			})
+			win.resizeTimer = pending
+		case "enter-full-screen", "leave-full-screen", "restore":
+			if win.resizeTimer != nil {
+				win.resizeTimer.Stop()
+				win.resizeTimer = nil
+			}
+		}
 		for _, d := range s.desktops {
 			if d.w == id {
 				if runtime.GOOS == "windows" {
@@ -202,9 +251,13 @@ func (s *service) send(value any) error {
 	return nil
 }
 func geometry(w *workspaceWindow) object {
-	return object{"transitioning": false, "minimized": flag(w.geometry["minimized"]), "fullscreen": flag(w.geometry["fullscreen"])}
+	return object{"transitioning": w.resizeTimer != nil, "minimized": flag(w.geometry["minimized"]), "fullscreen": flag(w.geometry["fullscreen"])}
 }
 func (s *service) cleanup(w int) {
+	if timer := s.windows[w].resizeTimer; timer != nil {
+		timer.Stop()
+		s.windows[w].resizeTimer = nil
+	}
 	for _, cancel := range s.windows[w].calls {
 		cancel()
 	}
@@ -338,16 +391,18 @@ func (s *service) handle(w int, ch string, p params) (any, error) {
 			return nil, errors.New("最多打开 8 个工作区窗口")
 		}
 		next := newWindow()
+		title := "TermDesk"
 		if ch == "window:duplicate" {
 			host, err := validHost(arg[object](p, 0))
 			if err != nil {
 				return nil, err
 			}
 			next.bootstrap = object{"host": host}
+			title += " · " + str(host["name"])
 		}
 		s.next++
 		s.windows[s.next] = next
-		s.event(packet{Window: s.next, Event: "ready", Title: "TermDesk"}, nil)
+		s.event(packet{Window: s.next, Event: "ready", Title: title}, nil)
 		return nil, nil
 	case "workspace:load", "workspace:save", "host-systems:list":
 		return s.workspace(ch, p)

@@ -1,3 +1,4 @@
+import {exerciseUI} from './ui-flows.js'
 // Loaded only in an isolated GUI self-test. Drive the actual Vue forms, not a second test UI.
 import { ipcRenderer } from './transport.js'
 import { DirtyRectPresenter } from '../rdp/renderer/frames.ts'
@@ -98,63 +99,43 @@ export async function verify(){
 
 // A fresh temporary profile and the packaged service, including real SQLCipher.
 export async function verifyDesktop(){
-  let stage=20
-  try {
-    const api=window.termdesk
-    const setup=await wait(()=>Array.from(document.querySelectorAll('button')).find(b=>b.textContent.includes('使用主密码创建')))
-    setup.click()
-    stage=21
-    await find('.security-secret-field input')
-    const password=crypto.randomUUID()
-    for(const field of document.querySelectorAll('.security-secret-field input'))input(field,password)
-    await submit('form.security-form')
-    await find('.host-library-actions')
-    stage=22
-    const base={version:1,theme:'dark',demo:false,groups:[],hosts:[]}
-    const host={id:crypto.randomUUID(),address:'127.0.0.1',name:'Desktop check',username:'fixture',port:22,group:'',tags:[],favorite:false,note:'',auth:'password'}
-    await api.save({...base,hosts:[host]},base)
-    const card=await find('.host-library-card')
-    if(!card.textContent.includes(host.name))throw Error()
-    stage=23
-    if(!(await api.rdp.info()).available||!(await api.vault.available()))throw Error()
-    const sid=await api.ssh.create(host)
-    await api.ssh.close(sid)
-    stage=25
-    const nav=label=>wait(()=>Array.from(document.querySelectorAll('nav[aria-label="主导航"] button')).find(b=>b.textContent.includes(label)))
-    ;(await nav('密钥管理')).click()
-    const add=await wait(()=>Array.from(document.querySelectorAll('.keychain-direct-action:not(:disabled)')).find(b=>b.textContent.includes('新增密码')))
-    add.click()
-    const form=await find('#vault-form')
-    const secret=crypto.randomUUID(), name='Desktop credential'
-    const fields=form.querySelectorAll('input')
-    input(fields[0],name)
-    input(fields[1],host.username)
-    input(fields[2],secret)
-    ;(await find('button[type="submit"][form="vault-form"]:not(:disabled)')).click()
-    await wait(()=>!document.querySelector('#vault-form')&&document.querySelector('.keychain-content')?.textContent.includes(name))
-    stage=26
-    const [item]=await api.vault.list()
-    if(item.name!==name||item.password!==undefined)throw Error()
-    await api.vault.bind(host,item.id,null)
-    if((await api.vault.forHost(host))?.id!==item.id)throw Error()
-    if(await api.vault.exportCredential(item.id,item.revision??0,password)!==secret)throw Error()
-    const snippet=await api.snippets.save({name:'Desktop snippet',command:'pwd'})
-    if(!(await api.snippets.list()).some(row=>row.id===snippet.id))throw Error()
-    ;(await nav('主机')).click()
-    await find('.host-library-card')
-    stage=24
-    const lock=await find('button[aria-label="锁定工作区"]')
-    lock.click()
-    input(await find('.workspace-lock input[type="password"]'),password)
-    await submit('.workspace-lock form.security-form')
-    await wait(()=>!document.querySelector('.workspace-lock'))
-    if((await api.load()).hosts[0].id!==host.id||(await api.vault.forHost(host))?.id!==item.id)throw Error()
-    await api.snippets.remove(snippet.id,snippet.updatedAt)
-    if((await api.snippets.list()).length)throw Error()
-    stage=100
+ const report=await exerciseUI()
+ if(report[0]===100){
+  const api=window.termdesk
+  let received=0
+  const listener=(_,value)=>{if(value===received+1)received=value}
+  ipcRenderer.on('lab:peer',listener)
+  try{
+   report[0]=60
+   ;(await find('button[aria-label="新建工作区窗口"]')).click()
+   await wait(()=>received===1)
+   report[0]=61
+   const data=await api.load()
+   await api.save({...data,hosts:data.hosts.map((h,i)=>i===0?{...h,name:'Peer fixture'}:h)},data)
+   await wait(()=>received===2)
+   report[0]=62
+   await api.security.lock()
+   await find('.workspace-lock')
+   await wait(()=>received===3)
+   report[0]=100
   }catch{
-    // The phase is sufficient to locate a failure.
-  }finally{
-    void ipcRenderer.invoke('lab:finish',stage)
-  }
+   // Only expose which point failed.
+  }finally{ipcRenderer.removeListener('lab:peer',listener)}
+ }
+ void ipcRenderer.invoke('lab:finish',...report)
+}
+
+export async function verifyPeer(){
+ const api=window.termdesk
+ try{
+  await wait(()=>document.querySelectorAll('.host-library-card').length===3)
+  if((await api.vault.list()).length!==1)return
+  await ipcRenderer.invoke('lab:peer',1)
+  await wait(()=>Array.from(document.querySelectorAll('.host-library-card')).some(el=>el.textContent.includes('Peer fixture')))
+  await ipcRenderer.invoke('lab:peer',2)
+  await find('.workspace-lock')
+  if((await api.security.status()).locked&&!(await api.vault.available()))await ipcRenderer.invoke('lab:peer',3)
+ }catch{
+  // Parent times out if a milestone was not reached.
+ }
 }
