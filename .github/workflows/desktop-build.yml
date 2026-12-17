@@ -81,11 +81,14 @@ jobs:
           python3 prototypes/rdp/native/macos/build-openssl.py
           bash prototypes/rdp/native/macos/build.sh
 
-      - name: Build and verify TermDesk for Apple Silicon
+      - name: Compile the Go desktop and verify packaged resources
+        run: node prototypes/wails/ci-build.mjs
+        if: runner.os == 'macOS'
+
+      - name: Verify and archive TermDesk for Apple Silicon
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          node prototypes/wails/build.mjs darwin
           version=$(node -p 'require("./package.json").version')
           source="release/wails/.packages.noindex/$version/mac-arm64/TermDesk.app"
           zip="release/mac/TermDesk-$version-mac-arm64.zip"
@@ -124,14 +127,18 @@ jobs:
           Invoke-WebRequest -MaximumRetryCount 3 -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg' -OutFile "$tools/webview2.nupkg"
           "TERMDESK_RDP_TOOLCHAIN=$tools" >> $env:GITHUB_ENV
 
-      - name: Build and verify Windows x64 installer ZIP
+      - name: Compile the Windows desktop and verify packaged resources
+        if: runner.os == 'Windows'
+        run: node prototypes/wails/ci-build.mjs
+
+      - name: Build Windows x64 installer
+        if: runner.os == 'Windows'
+        run: node prototypes/wails/ci-build.mjs package-windows
+
+      - name: Verify and archive Windows x64 installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          node prototypes/wails/build.mjs win32
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node prototypes/wails/package-windows.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           $stage = "release/wails/.packages.noindex/$version"
           $base = "TermDesk-$version-windows-x64"
