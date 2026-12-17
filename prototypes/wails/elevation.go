@@ -68,7 +68,7 @@ func (a *elevationAgent) SignWithFlags(k ssh.PublicKey, data []byte, flags agent
 	}
 	c, s := a.c, a.c.s
 	s.mu.Lock()
-	if c.state != "connected" || s.key == nil || a.ctx.Err() != nil || c.approval != nil || c.forward != a || time.Now().Before(s.hardware.cooldown) {
+	if c.state != "connected" || s.key == nil || a.ctx.Err() != nil || c.approval != nil || c.forward != a {
 		s.mu.Unlock()
 		return nil, locked
 	}

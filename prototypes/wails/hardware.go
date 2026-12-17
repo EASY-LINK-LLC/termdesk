@@ -22,14 +22,16 @@ import (
 )
 
 type prompt struct {
-	candidates map[int]object
-	selected   int
-	fido       bool
-	w          int
-	id         string
-	ctx        context.Context
-	cancel     context.CancelFunc
-	reply      chan object
+	candidates  map[int]object
+	selected    int
+	fido        bool
+	fidoChoices map[int]bool
+	action      string
+	w           int
+	id          string
+	ctx         context.Context
+	cancel      context.CancelFunc
+	reply       chan object
 }
 type hardwareState struct {
 	authorized [32]byte
@@ -43,6 +45,19 @@ type hardwareState struct {
 	pending    object
 	approved   bool
 	until      time.Time
+}
+
+func (h *hardwareState) startCooldown() {
+	if now := time.Now(); !now.Before(h.cooldown) {
+		h.cooldown = now.Add(15 * time.Second)
+	}
+}
+func (s *service) coolingDown(w int) bool {
+	if !time.Now().Before(s.hardware.cooldown) {
+		return false
+	}
+	s.emit(w, "security:yubikey-prompt", object{"stage": "cooldown", "until": s.hardware.cooldown.UnixMilli()})
+	return true
 }
 
 func (h *hardwareState) reset() {
@@ -64,9 +79,7 @@ func (s *service) deviceReply(w int, ch string, p params) (any, error) {
 		if d.ctx.Err() != nil {
 			return nil, nil
 		}
-		if time.Now().After(s.hardware.cooldown) {
-			s.hardware.cooldown = time.Now().Add(15 * time.Second)
-		}
+		s.hardware.startCooldown()
 		d.cancel()
 		return nil, nil
 	}
@@ -74,6 +87,22 @@ func (s *service) deviceReply(w int, ch string, p params) (any, error) {
 		return nil, invalid
 	}
 	v := arg[object](p, 1)
+	if d.fido {
+		action := str(v["action"])
+		serial := number(v["serial"])
+		pin := str(v["pin"])
+		if !d.fidoChoices[serial] || float64(serial) != v["serial"] || action != d.action || pin == "" || len(pin) > 63 {
+			return nil, invalid
+		}
+		if action == "create" {
+			username, ok := v["username"].(string)
+			name, valid := v["name"].(string)
+			if !ok || !valid || strings.TrimSpace(username) == "" || len(username) > 64 || len(name) > 64 {
+				return nil, invalid
+			}
+		}
+		d.fidoChoices = nil
+	}
 	if ch == "security:select-device" {
 		serial := arg[int](p, 1)
 		if d.candidates[serial] == nil {
@@ -100,8 +129,7 @@ func (s *service) prompt(d *prompt, stage string, fields object) {
 // Wait outside the workspace mutex so cancellation, system lock and device
 // choice remain live. Never accept a late touch for a new workspace epoch.
 func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) (any, error) {
-	if time.Now().Before(s.hardware.cooldown) {
-		s.emit(w, "security:yubikey-prompt", object{"stage": "cooldown", "until": s.hardware.cooldown.UnixMilli()})
+	if s.coolingDown(w) {
 		return nil, presented
 	}
 	if s.hardware.active != nil {
@@ -128,7 +156,11 @@ func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) 
 		return nil, presented
 	}
 	if err != nil || ctx.Err() != nil {
-		s.prompt(d, "failed", object{"message": keyError.Error()})
+		message := keyError.Error()
+		if d.fido && err != nil {
+			message = err.Error()
+		}
+		s.prompt(d, "failed", object{"message": message})
 		return nil, presented
 	}
 	s.prompt(d, "closed", object{})
@@ -137,21 +169,48 @@ func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) 
 func (s *service) helper(ctx context.Context, request object, fido bool, d *prompt) (any, error) {
 	return s.runDevice(ctx, request, fido, d, nil)
 }
-func (s *service) runDevice(ctx context.Context, request object, fido bool, d *prompt, touch func()) (any, error) {
-	cmd := s.pivCommand(ctx)
-	if fido {
-		root := filepath.Join(s.root, "fido2")
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, filepath.Join(root, "termdesk-yubikey.exe"), "--client")
-		} else {
-			python := "/opt/homebrew/opt/ykman/libexec/bin/python"
-			if _, err := os.Stat(python); err != nil {
-				python = "/usr/local/opt/ykman/libexec/bin/python"
-			}
-			cmd = exec.CommandContext(ctx, python, "-I", "-B", filepath.Join(root, "credentials.py"))
+func (s *service) fidoHelper(ctx context.Context) *exec.Cmd {
+	var cmd *exec.Cmd
+	root := filepath.Join(s.root, "fido2")
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, filepath.Join(root, "termdesk-yubikey.exe"), "--client")
+	} else {
+		python := "/opt/homebrew/opt/ykman/libexec/bin/python"
+		if _, err := os.Stat(python); err != nil {
+			python = "/usr/local/opt/ykman/libexec/bin/python"
 		}
-		cmd.Dir = root
-		hideService(cmd)
+		cmd = exec.CommandContext(ctx, python, "-I", "-B", filepath.Join(root, "credentials.py"))
+	}
+	cmd.Dir = root
+	hideService(cmd)
+	return cmd
+}
+
+// Only relay fixed diagnostic strings from the reader. Never forward raw
+// subprocess output (which can contain input or environment details).
+func fidoFailure(message string) error {
+	switch message {
+	case "FIDO2 PIN 错误", "FIDO2 PIN 已锁定", "请重新插拔 YubiKey 后再试", "当前 YubiKey 上没有所选 SSH 凭据",
+		"当前 YubiKey 未匹配这台主机的登录钥匙", "YubiKey 操作已取消", "YubiKey 存储已满", "等待触摸超时",
+		"未检测到可用的 YubiKey，请检查连接和 FIDO2 接口", "请只插入本次要操作的一把 YubiKey",
+		"请先在 Yubico Authenticator 中设置 FIDO2 PIN", "此钥匙不支持列出驻留凭据",
+		"凭据已创建，请重新读取 YubiKey 查看", "YubiKey 已断开，请重新插入后再试",
+		"所选 YubiKey 已不可用，请重新读取钥匙", "YubiKey 已更换，请重新读取钥匙",
+		"此钥匙不支持受保护的 SSH 驻留凭据", "钥匙签名与已保存的公钥不匹配":
+		return errors.New(message)
+	}
+	return keyError
+}
+func (s *service) runDevice(ctx context.Context, request object, fido bool, d *prompt, touch func()) (any, error) {
+	var cmd *exec.Cmd
+	if fido {
+		if !s.fidoBusy.CompareAndSwap(false, true) {
+			return nil, errors.New("另一项 YubiKey 操作正在进行，请在完成后重试")
+		}
+		defer s.fidoBusy.Store(false)
+		cmd = s.fidoCommand(ctx)
+	} else {
+		cmd = s.pivCommand(ctx)
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -209,7 +268,6 @@ func (s *service) runDevice(ctx context.Context, request object, fido bool, d *p
 			}
 		}
 	}()
-	var choices []any
 	var replies <-chan object
 	var tick <-chan time.Time
 	ticker := time.NewTicker(1500 * time.Millisecond)
@@ -223,20 +281,8 @@ func (s *service) runDevice(ctx context.Context, request object, fido bool, d *p
 				return nil, keyError
 			}
 		case v := <-replies:
-			ok := false
-			for _, n := range choices {
-				if n == v["serial"] {
-					ok = true
-				}
-			}
-			if !ok || v["action"] != request["action"] || str(v["pin"]) == "" || len(str(v["pin"])) > 63 {
-				return nil, keyError
-			}
 			fields := object{"action": v["action"], "serial": v["serial"], "pin": v["pin"]}
 			if v["action"] == "create" {
-				if strings.TrimSpace(str(v["username"])) == "" || len(str(v["username"])) > 64 || len(str(v["name"])) > 64 {
-					return nil, keyError
-				}
 				fields["username"] = v["username"]
 				fields["name"] = v["name"]
 			}
@@ -250,14 +296,32 @@ func (s *service) runDevice(ctx context.Context, request object, fido bool, d *p
 				return nil, keyError
 			}
 			if serials := list(msg["serials"]); serials != nil && d != nil && fido {
+				seen := map[int]bool{}
+				for _, v := range serials {
+					n := number(v)
+					if n <= 0 || n > 0xffffffff || float64(n) != v || seen[n] {
+						return nil, keyError
+					}
+					seen[n] = true
+				}
 				if len(serials) == 0 {
 					return nil, keyError
 				}
-				choices = serials
+				s.mu.Lock()
+				if d.ctx.Err() != nil || s.hardware.active != d {
+					s.mu.Unlock()
+					return nil, keyError
+				}
+				d.fidoChoices = seen
+				d.action = str(request["action"])
+				s.mu.Unlock()
 				replies = d.reply
 				tick = ticker.C
 				s.prompt(d, "fido-devices", object{"serials": serials, "action": request["action"]})
 				continue
+			}
+			if fido && msg["error"] != nil {
+				return nil, fidoFailure(str(msg["error"]))
 			}
 			if msg["error"] != nil || msg["result"] == nil {
 				return nil, keyError
@@ -770,7 +834,10 @@ func (s *service) fido(w int, ch string, p params) (any, error) {
 		raw, err := rule("rememberFido", object{"previous": latest, "entries": obj(result)["entries"]})
 		var next object
 		if err != nil || json.Unmarshal(raw, &next) != nil || s.write(fidoDoc, next) != nil {
-			return nil, errors.New("数据库保存失败，请重新读取钥匙")
+			if action == "create" {
+				return nil, errors.New("凭据已在钥匙上创建，数据库保存失败。请重新读取钥匙。")
+			}
+			return nil, errors.New("凭据已读取，数据库保存失败。请重新读取钥匙。")
 		}
 		s.notifyVaultChanged(w)
 		return nil, nil
@@ -778,21 +845,79 @@ func (s *service) fido(w int, ch string, p params) (any, error) {
 	return nil, unsupported
 }
 
+// PublicKeysCallback runs after host-key verification. A fresh probe must
+// succeed before asking for a PIN on a server that requires verification.
+type deviceLogin struct {
+	signer  *securitySigner
+	failure error
+}
+
+func (d *deviceLogin) clearPIN() {
+	if d.signer != nil {
+		d.signer.clearPIN()
+	}
+}
+
+func (d *deviceLogin) auth(c *connection, ctx context.Context, candidates []any, forward **elevationAgent) ssh.AuthMethod {
+	method := ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		if d.signer != nil {
+			if !d.signer.touchOnly {
+				return nil, nil
+			}
+			d.signer.forcePin = true
+			return []ssh.Signer{d.signer}, nil
+		}
+		sk, err := c.selectDeviceContext(ctx, candidates)
+		if err != nil {
+			d.failure = err
+			return nil, err
+		}
+		sk.login = d
+		sk.parent = ctx
+		d.signer = sk
+		*forward = &elevationAgent{c: c, ctx: ctx, pub: sk.pub, device: sk.credential}
+		return []ssh.Signer{sk}, nil
+	})
+	return ssh.RetryableAuthMethod(method, 2)
+}
+
+func (c *connection) beginKey(ctx context.Context) error {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if ctx.Err() != nil || c.ctx.Err() != nil || c.s.key == nil || c.waitingForKey() {
+		return keyError
+	}
+	if c.s.coolingDown(c.w) {
+		return errors.New("YubiKey 正在准备，请稍后重试")
+	}
+	c.keyWait = ctx
+	return nil
+}
+func (c *connection) waitingForKey() bool {
+	return c.keyWait != nil && c.keyWait.Err() == nil && c.ctx.Err() == nil
+}
+
 type securitySigner struct {
-	c          *connection
-	pub        ssh.PublicKey
-	credential object
-	matchedPIN []byte
-	parent     context.Context
+	login               *deviceLogin
+	touchOnly, forcePin bool
+	c                   *connection
+	pub                 ssh.PublicKey
+	credential          object
+	matchedPIN          []byte
+	parent              context.Context
 }
 
 func (k *securitySigner) PublicKey() ssh.PublicKey { return k.pub }
 func (k *securitySigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
-	if k.parent != nil {
-		return k.sign(k.parent, data)
+	sig, err := k.sign(k.parent, data)
+	if err != nil {
+		k.login.failure = err
+	} else {
+		k.touchOnly = sig.Rest[0]&4 == 0
 	}
-	return k.sign(k.c.ctx, data)
+	return sig, err
 }
+func (k *securitySigner) clearPIN() { clear(k.matchedPIN); k.matchedPIN = nil }
 func (k *securitySigner) sign(parent context.Context, data []byte) (*ssh.Signature, error) {
 	c := k.c
 	hash := sha256.Sum256(data)
@@ -800,13 +925,19 @@ func (k *securitySigner) sign(parent context.Context, data []byte) (*ssh.Signatu
 	req := object{"action": "sign", "id": e["id"], "application": e["application"], "handle": e["handle"], "publicKey": e["publicKey"], "challenge": hash[:]}
 	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
+	defer k.clearPIN()
+	if err := c.beginKey(ctx); err != nil {
+		return nil, err
+	}
 	c.authStage("等待插入 YubiKey")
-	defer func() { clear(k.matchedPIN); k.matchedPIN = nil }()
 	if len(k.matchedPIN) > 0 {
 		req["pin"] = string(k.matchedPIN)
-	} else if flag(e["requiresPin"]) {
+	} else if k.forcePin || flag(e["requiresPin"]) {
 		ready, err := c.s.helper(ctx, object{"action": "detect"}, true, nil)
-		if err != nil || !flag(obj(ready)["deviceReady"]) {
+		if err != nil {
+			return nil, err
+		}
+		if !flag(obj(ready)["deviceReady"]) {
 			return nil, keyError
 		}
 		pin, err := c.requestPin(ctx)
@@ -823,14 +954,20 @@ func (k *securitySigner) sign(parent context.Context, data []byte) (*ssh.Signatu
 	if err != nil || len(raw) > 90 {
 		return nil, keyError
 	}
+	if ctx.Err() != nil {
+		return nil, keyError
+	}
 	return checkedSignature(k.pub, raw, data, req["pin"] != nil)
 }
 func (c *connection) authStage(msg string) {
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
-	if c.ctx.Err() == nil && c.state != "connected" {
+	if !c.waitingForKey() {
+		return
+	}
+	if c.state != "connected" {
 		c.status("authenticating", msg)
-	} else if c.ctx.Err() == nil {
+	} else {
 		stage := "insert"
 		if msg == "等待触摸 YubiKey" {
 			stage = "touch"
@@ -840,7 +977,7 @@ func (c *connection) authStage(msg string) {
 }
 func (c *connection) requestPin(ctx context.Context) (string, error) {
 	c.s.mu.Lock()
-	if c.ctx.Err() != nil || c.waitingPin {
+	if !c.waitingForKey() || ctx.Err() != nil || c.waitingPin {
 		c.s.mu.Unlock()
 		return "", keyError
 	}
@@ -854,9 +991,13 @@ func (c *connection) requestPin(ctx context.Context) (string, error) {
 		c.event(object{"type": "fido-pin"})
 	}
 	c.s.mu.Unlock()
-	defer func() { c.s.mu.Lock(); c.waitingPin = false; c.s.mu.Unlock() }()
+	defer func() { c.s.mu.Lock(); c.waitingPin = false; c.pin = nil; c.s.mu.Unlock() }()
 	select {
 	case pin := <-pinChannel:
+		if ctx.Err() != nil {
+			return "", keyError
+		}
+		c.authStage("等待插入 YubiKey")
 		return pin, nil
 	case <-ctx.Done():
 		return "", keyError
@@ -882,13 +1023,18 @@ func (c *connection) deviceRequest(ctx context.Context, req object) (object, err
 	}
 	return nil, keyError
 }
-func (c *connection) selectDevice(entries []any) ([]ssh.Signer, error) {
-	return c.selectDeviceContext(c.ctx, entries)
-}
-func (c *connection) selectDeviceContext(ctx context.Context, entries []any) ([]ssh.Signer, error) {
+func (c *connection) selectDeviceContext(parent context.Context, entries []any) (*securitySigner, error) {
+	if len(entries) == 0 {
+		return nil, keyError
+	}
 	e := obj(entries[0])
 	var pin []byte
 	if len(entries) > 1 {
+		ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+		defer cancel()
+		if err := c.beginKey(ctx); err != nil {
+			return nil, err
+		}
 		c.authStage("等待插入 YubiKey")
 		candidates := []object{}
 		for _, v := range entries {
@@ -913,7 +1059,7 @@ func (c *connection) selectDeviceContext(ctx context.Context, entries []any) ([]
 		clear(pin)
 		return nil, keyError
 	}
-	return []ssh.Signer{&securitySigner{c: c, pub: pub, credential: e, matchedPIN: pin}}, nil
+	return &securitySigner{c: c, pub: pub, credential: e, matchedPIN: pin}, nil
 }
 func checkedSignature(pub ssh.PublicKey, raw, data []byte, requireUV bool) (*ssh.Signature, error) {
 	if len(raw) <= 5 || raw[len(raw)-5]&1 == 0 || requireUV && raw[len(raw)-5]&4 == 0 {

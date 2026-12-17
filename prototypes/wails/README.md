@@ -17,10 +17,10 @@
 
 | 平台和口径 | Electron 0.2.13 | 上一版 Wails 含 Node | 当前 Wails | 相对 Electron 降幅 |
 |---|---:|---:|---:|---:|
-| Mac ARM64 ZIP | 117.06 | 54.72 | 17.66 | 84.91% |
-| Mac ARM64 应用文件 | 267.34 | 159.35 | 42.99 | 83.92% |
-| Windows x64 NSIS | 103.01 | 44.73 | 22.81 | 77.86% |
-| Windows x64 应用文件 | 388.26 | 164.29 | 81.30 | 79.06% |
+| Mac ARM64 ZIP | 117.06 | 54.72 | 17.67 | 84.91% |
+| Mac ARM64 应用文件 | 267.34 | 159.35 | 43.01 | 83.91% |
+| Windows x64 NSIS | 103.01 | 44.73 | 22.82 | 77.85% |
+| Windows x64 应用文件 | 388.26 | 164.29 | 81.31 | 79.06% |
 
 当前 Mac ULMO DMG 为 14.84 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取 Electron NSIS 内的 app-64.7z 或 Wails NSIS 应用载荷。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
 
@@ -35,7 +35,7 @@
 
 ## 验证边界
 
-以下结果基于 2026-12-17 的本地构建。Go 竞态检查、模块校验、静态检查、15 组服务集成测试和 2 项 Electron 互通测试通过。在源码中对照了 preload 的 157 个直接调用通道及对应分发名称。该检查只核对名称，不能推断所有参数、错误分支或页面行为一致。
+以下结果基于 2026-12-17 的本地构建。Go 竞态检查、模块校验、静态检查、16 组服务集成测试和 2 项 Electron 互通测试通过。在源码中对照了 preload 的 157 个直接调用通道及对应分发名称。该检查只核对名称，不能推断所有参数、错误分支或页面行为一致。
 
 | 范围 | 本机已验证 | 仍需验收 |
 |---|---|---|
@@ -65,6 +65,12 @@
 ### 私钥格式
 
 Go 读取已有的 PuTTY v2 RSA、DSA 文件，校验完整性并支持原来的 AES-256-CBC 加密格式。PPK v2 的旧算法仅限兼容读取，应用继续生成 Ed25519 密钥。用临时生成的密钥对照原版 ssh2 公钥解析，并以 Go 签名验签，覆盖这两种 PPK、传统 PEM RSA、P-256、P-384、P-521 和加密 OpenSSH Ed25519。错口令和损坏的 PPK 被拒绝。仅部分格式做了回环 SSH 登录。没有使用个人私钥或真实服务器。
+
+### FIDO2 登录验证
+
+`TestServiceFIDO` 在 Mac 上运行应用包内的 `credentials.py`，仅替换设备枚举和 CTAP 通信。测试在临时目录中模拟两把钥匙，读取 Ed25519 驻留凭据，创建 P-256 凭据，拒绝无效序列号和重复 PIN 提交，检查列表隐藏内部引用，再绑定主备凭据。Go 客户端与本机 SSH 服务完成签名和验签，覆盖仅触摸、选择备用钥匙、设备强制 PIN、服务器拒绝仅触摸签名后重新确认公钥并追加一次 PIN 验证。
+
+另测了错 PIN、系统锁屏后拒绝旧 PIN、等待触摸时关闭标签、跨登录与凭据管理共享 15 秒冷却且重复尝试不延期，以及仅移除本地记录。原版 Python 的 14 项凭据测试和 22 项模拟 Windows 读卡测试通过。这些结果不覆盖 USB、实体触摸、设备固件或运行中的 Windows 服务。
 
 ## 真机对照顺序
 
@@ -96,14 +102,16 @@ makensis -V2 prototypes/wails/installer.nsi
 )
 ```
 
-先构建以生成嵌入资源。Mac 回环测试需要系统 SFTP 子系统、Homebrew OpenSSL 3 和 FreeRDP fixture。缺少 fixture 时执行 `python3 prototypes/rdp/native/macos/tests/smoke.py`。
+先构建以生成嵌入资源。Mac 回环测试需要系统 SFTP 子系统、Homebrew OpenSSL 3、ykman 的 Python 环境和 FreeRDP fixture。缺少 fixture 时执行 `python3 prototypes/rdp/native/macos/tests/smoke.py`。
 
 ```sh
 npm run typecheck
 (cd prototypes/wails && go vet ./... && go mod verify && go test -race -count=1 ./...)
-(cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestService(Database|SSHAndSFTP|SSHCancelHandshake|MergeCredentials|PIV|RDP|Approval|CredentialFlows|KeySources|Remember|SnippetFlows|Recovery|MultiWindow|PIVChoices|NeverLock)$' -timeout 240s -v .)
+(cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestService(Database|SSHAndSFTP|SSHCancelHandshake|MergeCredentials|PIV|RDP|Approval|CredentialFlows|KeySources|Remember|SnippetFlows|Recovery|MultiWindow|PIVChoices|NeverLock|FIDO)$' -timeout 240s -v .)
 (cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestKeyCompatibility$' -v .)
 TERMDESK_WAILS_INTEROP=1 TERMDESK_WAILS_SERVICE_TEST=1 ./node_modules/.bin/vitest run prototypes/wails/interop.test.ts
+/opt/homebrew/opt/ykman/libexec/bin/python -I -B tests/fido_credentials_test.py
+/opt/homebrew/opt/ykman/libexec/bin/python -I -B tests/windows_fido_reader_test.py
 (cd native/fido2/service && go test -race ./...)
 (cd native/security && go test -mod=vendor -run 'Test(PairTouchAndDualEnvelope|SingleRecipient|MultiDeviceSelection|EnrollmentLimitAndLegacyRecipients)$' .)
 stage=$(mktemp -d /private/tmp/termdesk-board.XXXXXXXX)

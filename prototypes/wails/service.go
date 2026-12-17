@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,6 +58,8 @@ type service struct {
 	token           string
 	owner           int
 	hardware        hardwareState
+	fidoBusy        atomic.Bool
+	fidoCommand     func(context.Context) *exec.Cmd
 	pivCommand      func(context.Context) *exec.Cmd
 	sessions        map[string]*connection
 	transfers       map[string]*transfer
@@ -93,6 +96,7 @@ func launch(root, profile string, event func(packet, []byte), native func(packet
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &service{ctx: ctx, cancel: cancel, root: root, profile: profile, event: event, native: native, windows: map[int]*workspaceWindow{1: newWindow()}, next: 1, sessions: map[string]*connection{}, transfers: map[string]*transfer{}, desktops: map[string]*remoteDesktop{}, serials: map[string]*serialPort{}}
+	s.fidoCommand = s.fidoHelper
 	s.pivCommand = func(ctx context.Context) *exec.Cmd { return s.secureCommand(ctx) }
 	if err := s.verifyResources(); err != nil {
 		cancel()
@@ -174,6 +178,9 @@ func (s *service) send(value any) error {
 			for id, c := range s.sessions {
 				if c.approval != nil {
 					c.approval.cancel()
+				}
+				if c.verifying != nil {
+					c.verifying()
 				}
 				if c.hardwareLogin && c.state != "connected" {
 					s.closeSSH(id)

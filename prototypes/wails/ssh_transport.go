@@ -32,6 +32,7 @@ type connection struct {
 	cancel          context.CancelFunc
 	pin             chan string
 	waitingPin      bool
+	keyWait         context.Context
 	client          *ssh.Client
 	shell           *ssh.Session
 	stdin           io.WriteCloser
@@ -98,7 +99,7 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 		}
 		id = uniqueID()
 		ctx, cancel := context.WithCancel(s.ctx)
-		s.sessions[id] = &connection{s: s, w: w, id: id, host: h, mode: mode, ctx: ctx, cancel: cancel, pin: make(chan string, 1), flow: sync.NewCond(&s.mu), cols: 100, rows: 30, input: make(chan []byte, 64)}
+		s.sessions[id] = &connection{s: s, w: w, id: id, host: h, mode: mode, ctx: ctx, cancel: cancel, flow: sync.NewCond(&s.mu), cols: 100, rows: 30, input: make(chan []byte, 64)}
 		return id, nil
 	}
 	c := s.sessions[id]
@@ -118,6 +119,9 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 		c.status("connecting", "正在连接服务器")
 		go c.connect(auth)
 	case "ssh:close":
+		if c.waitingForKey() {
+			s.hardware.startCooldown()
+		}
 		s.closeSSH(id)
 	case "ssh:resize":
 		cols, rows := arg[int](p, 1), arg[int](p, 2)
@@ -149,11 +153,12 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 	case "ssh:confirm-elevation", "ssh:cancel-elevation":
 		return c.answerElevation(param(p, 1), param(p, 2), ch == "ssh:cancel-elevation")
 	case "ssh:fido-pin":
-		pin := param(p, 1)
-		if pin == "" && (c.verifying != nil || c.waitingPin || c.approval != nil && c.approval.owner.device != nil || c.state == "authenticating") {
-			if time.Now().After(s.hardware.cooldown) {
-				s.hardware.cooldown = time.Now().Add(15 * time.Second)
-			}
+		pin, valid := arg[any](p, 1).(string)
+		if !valid || !c.waitingForKey() {
+			return nil, invalid
+		}
+		if pin == "" {
+			s.hardware.startCooldown()
 			if c.approval != nil {
 				c.approval.cancel()
 			} else if c.verifying != nil {
@@ -164,7 +169,7 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 			}
 			return nil, nil
 		}
-		if !c.waitingPin || pin == "" || len(pin) > 63 {
+		if !c.waitingPin || len(pin) > 63 {
 			return nil, invalid
 		}
 		select {
@@ -246,19 +251,11 @@ func (c *connection) connect(auth object) {
 		pinned = k.Marshal()
 		return nil
 	}}
+	var login deviceLogin
 	var elevated *elevationAgent
 	if device := obj(auth["device"]); device != nil {
 		candidates := append([]any{device}, list(auth["backups"])...)
-		// PublicKeysCallback runs after the server identity check. Never prompt
-		// for a device or a PIN before the host has been accepted.
-		cfg.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-			keys, err := c.selectDevice(candidates)
-			if err == nil {
-				sk := keys[0].(*securitySigner)
-				elevated = &elevationAgent{c: c, ctx: c.ctx, pub: sk.pub, device: sk.credential}
-			}
-			return keys, err
-		})}
+		cfg.Auth = []ssh.AuthMethod{login.auth(c, c.ctx, candidates, &elevated)}
 	} else if c.host["auth"] == "key" {
 		key, err := signer(str(auth["privateKey"]), str(auth["passphrase"]))
 		if err != nil {
@@ -289,9 +286,14 @@ func (c *connection) connect(auth object) {
 	defer stop()
 	conn, channels, reqs, err := ssh.NewClientConn(raw, address, cfg)
 	cfg.Auth = nil
+	login.clearPIN()
 	if err != nil {
 		if pinned == nil {
 			c.fail("服务器身份未确认或 SSH 协商失败")
+		} else if login.failure != nil {
+			c.fail(login.failure.Error())
+		} else if c.hardwareLogin {
+			c.fail("服务器未接受 YubiKey 公钥，请检查登录账号和 authorized_keys")
 		} else {
 			c.fail("认证失败，请检查用户名、密码或私钥")
 		}

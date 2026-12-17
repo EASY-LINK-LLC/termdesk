@@ -138,8 +138,8 @@ func decode[T any](t *testing.T, data []byte) (v T) {
 }
 
 type serviceEvent struct {
-	ID, Type, State, Code, Data string
-	Frame                       struct {
+	ID, Type, State, Code, Data, Message string
+	Frame                                struct {
 		Width, Height, Seq int
 		Data               []byte
 	}

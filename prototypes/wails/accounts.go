@@ -239,15 +239,9 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 			for _, e := range entries {
 				candidates = append(candidates, obj(e)["device"])
 			}
-			cfg.Auth = []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
-				keys, err := c.selectDeviceContext(ctx, candidates)
-				if err == nil {
-					sk := keys[0].(*securitySigner)
-					sk.parent = ctx
-					elevated = &elevationAgent{c: c, ctx: ctx, pub: sk.pub, device: sk.credential}
-				}
-				return keys, err
-			})}
+			var login deviceLogin
+			defer login.clearPIN()
+			cfg.Auth = []ssh.AuthMethod{login.auth(c, ctx, candidates, &elevated)}
 		case entry["kind"] == "key":
 			k, err := signer(str(entry["privateKey"]), str(entry["passphrase"]))
 			if err != nil {
