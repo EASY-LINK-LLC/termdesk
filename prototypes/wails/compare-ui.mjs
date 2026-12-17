@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 const require=createRequire(import.meta.url)
 const local=path=>fileURLToPath(new URL(path,import.meta.url))
 const target=process.argv[2]||local('../../release/wails/native/mac-arm64/TermDesk Wails.app/Contents/MacOS/TermDeskWails')
-const stages=[30,31,32,33,34,35,36,37,38,40,41,42,43,44,45,46,47,48,49,56,50,51,52,53,54,55]
+const stages=[30,31,32,33,34,35,36,37,38,40,41,42,70,71,72,73,74,90,75,85,86,87,76,77,78,79,80,81,43,44,45,46,47,48,82,83,84,91,92,88,89,49,56,50,51,52,53,54,55]
 function measure(electron,compact){
  const name=electron?'Electron':'Wails'
  const env={...process.env,TERMDESK_CHECK_COMPACT:compact?'1':'0'}
@@ -16,7 +16,7 @@ function measure(electron,compact){
  if(!electron)env.PATH='/usr/bin:/bin:/usr/sbin:/sbin'
  const proc=spawnSync(electron?require('electron'):target,
   electron?[local('./service/electron-check.cjs')]:['--check-desktop'],
-  {env,encoding:'utf8',timeout:70000})
+  {env,encoding:'utf8',timeout:95000})
  if(proc.error)throw proc.error
  const marker=proc.stdout.match(/^TermDesk UI (\[[-0-9,]+\])\s*$/m)
  if(!marker)throw Error(name+' did not return a UI report')

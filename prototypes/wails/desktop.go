@@ -146,6 +146,13 @@ func (d *Desktop) startWorker() {
 	if err != nil {
 		return
 	}
+	if d.check {
+		worker.home = filepath.Join(d.profile, "Local")
+		if os.Mkdir(worker.home, 0700) != nil {
+			worker.stop()
+			return
+		}
+	}
 	d.mu.Lock()
 	d.worker = worker
 	d.mu.Unlock()

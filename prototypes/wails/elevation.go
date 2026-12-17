@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -147,6 +148,14 @@ func (a *elevationAgent) Extension(string, []byte) ([]byte, error) {
 
 var _ agent.ExtendedAgent = (*elevationAgent)(nil)
 
+func (a *elevationAgent) elevationTarget() string {
+	host := a.c.host
+	identity := host
+	if a.target != nil {
+		identity = a.target
+	}
+	return str(identity["username"]) + "@" + str(host["address"]) + ":" + strconv.Itoa(number(identity["port"]))
+}
 func (c *connection) answerElevation(id, password string, cancel bool) (any, error) {
 	req := c.approval
 	if req == nil || req.id != id || req.ctx.Err() != nil || req.owner.device != nil {
@@ -161,6 +170,14 @@ func (c *connection) answerElevation(id, password string, cancel bool) (any, err
 	}
 	req.busy = true
 	db := c.s.db
+	if db.mode() == "yubikey" {
+		c.s.hardware.elevation = req
+		defer func() {
+			if c.s.hardware.elevation == req {
+				c.s.hardware.elevation = nil
+			}
+		}()
+	}
 	key, err := c.s.authorize(c.w, db, password)
 	clear(key)
 	if req.ctx.Err() != nil || c.approval != req || c.s.db != db {

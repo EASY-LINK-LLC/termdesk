@@ -27,7 +27,13 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 			return nil, errors.New("读取串口列表失败")
 		}
 		if ch == "serial:list" {
-			return append([]string{}, paths...), nil
+			out := []string{}
+			for _, path := range paths {
+				if serialPath.MatchString(path) && len(path) <= 256 {
+					out = append(out, path)
+				}
+			}
+			return out, nil
 		}
 		device := param(p, 1)
 		if len(device) >= 3 && strings.EqualFold(device[:3], "COM") {
@@ -39,11 +45,17 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 				count++
 			}
 		}
-		if count >= 32 || !recordID.MatchString(id) {
+		if !recordID.MatchString(id) {
 			return nil, invalid
 		}
-		if !slices.Contains(paths, device) || !serialPath.MatchString(device) || s.serials[id] != nil {
-			return nil, invalid
+		if count >= 32 || s.serials[id] != nil {
+			return nil, errors.New("串口会话已存在或数量已达上限")
+		}
+		if !serialPath.MatchString(device) || len(device) > 256 {
+			return nil, errors.New("串口设备路径无效")
+		}
+		if !slices.Contains(paths, device) {
+			return nil, errors.New("未找到串口设备，请检查连接并确认主机配置中的设备名称")
 		}
 		v := arg[object](p, 2)
 		if _, err := rule("serial", v); err != nil {
@@ -107,16 +119,16 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 		return nil, nil
 	}
 	if item == nil || item.w != w {
-		return nil, invalid
+		return nil, errors.New("串口未连接")
 	}
 	if ch == "serial:close" {
 		delete(s.serials, id)
 		return nil, item.port.Close()
 	}
 	if ch == "serial:write" {
-		data := param(p, 1)
-		if len(data) > 1<<20 {
-			return nil, invalid
+		data, ok := arg[any](p, 1).(string)
+		if !ok || len(data) > 1<<20 {
+			return nil, errors.New("单次串口输入不能超过 1 MB")
 		}
 		s.mu.Unlock()
 		n, err := item.port.Write([]byte(data))

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-
+	"errors"
 	"io"
+	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -65,27 +67,45 @@ func (s *service) operation(c *connection, ch string, p params) (any, error) {
 	defer s.mu.Lock()
 	switch ch {
 	case "ssh:history":
+		failure := errors.New("无法读取命令历史，请检查连接与权限")
 		fs, err := c.sftp()
 		if err != nil {
-			return nil, err
+			return nil, failure
+		}
+		home, err := fs.RealPath(".")
+		if err != nil {
+			return nil, failure
 		}
 		result := []string{}
 		seen := map[string]bool{}
 		for _, name := range []string{".bash_history", ".zsh_history"} {
-			info, err := fs.Lstat(name)
-			if err != nil || !info.Mode().IsRegular() {
+			file := path.Join(home, name)
+			info, err := fs.Lstat(file)
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			f, err := fs.Open(name)
 			if err != nil {
+				return nil, failure
+			}
+			if !info.Mode().IsRegular() {
 				continue
 			}
-			start := max(0, info.Size()-(256<<10))
-			buf := make([]byte, min(info.Size(), 256<<10))
+			f, err := fs.Open(file)
+			if err != nil {
+				return nil, failure
+			}
+			current, err := f.Stat()
+			if err != nil || !current.Mode().IsRegular() || current.Size() < 0 {
+				f.Close()
+				return nil, failure
+			}
+			start := max(0, current.Size()-(256<<10))
+			buf := make([]byte, min(current.Size(), 256<<10))
 			n, err := f.ReadAt(buf, start)
 			f.Close()
 			if err != nil && err != io.EOF {
-				continue
+				clear(buf)
+				return nil, failure
 			}
 			raw, err := rule("history", object{"text": string(buf[:n]), "truncated": start > 0})
 			clear(buf)

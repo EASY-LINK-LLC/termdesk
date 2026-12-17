@@ -17,12 +17,12 @@
 
 | 平台和口径 | Electron 0.2.13 | 上一版 Wails 含 Node | 当前 Wails | 相对 Electron 降幅 |
 |---|---:|---:|---:|---:|
-| Mac ARM64 ZIP | 117.06 | 54.72 | 17.67 | 84.91% |
-| Mac ARM64 应用文件 | 267.34 | 159.35 | 43.01 | 83.91% |
-| Windows x64 NSIS | 103.01 | 44.73 | 22.82 | 77.85% |
-| Windows x64 应用文件 | 388.26 | 164.29 | 81.31 | 79.06% |
+| Mac ARM64 ZIP | 117.06 | 54.72 | 17.69 | 84.89% |
+| Mac ARM64 应用文件 | 267.34 | 159.35 | 43.08 | 83.89% |
+| Windows x64 NSIS | 103.01 | 44.73 | 22.83 | 77.84% |
+| Windows x64 应用文件 | 388.26 | 164.29 | 81.37 | 79.04% |
 
-当前 Mac ULMO DMG 为 14.84 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取 Electron NSIS 内的 app-64.7z 或 Wails NSIS 应用载荷。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
+当前 Mac ULMO DMG 为 14.85 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取 Electron NSIS 内的 app-64.7z 或 Wails NSIS 应用载荷。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
 
 ## 运行架构
 
@@ -35,21 +35,34 @@
 
 ## 验证边界
 
-以下结果基于 2026-12-17 的本地构建。Go 竞态检查、模块校验、静态检查、16 组服务集成测试和 2 项 Electron 互通测试通过。在源码中对照了 preload 的 157 个直接调用通道及对应分发名称。该检查只核对名称，不能推断所有参数、错误分支或页面行为一致。
+以下结果基于 2026-12-17 的本地构建。Go 竞态检查、模块校验、静态检查、17 组服务集成测试和 2 项 Electron 互通测试通过。parity.mjs 从 preload 提取出 172 个不同的调用和事件通道，均能在 Wails 实现中找到对应名称。该检查只核对名称，不能推断所有参数、错误分支或页面行为一致。
 
 | 范围 | 本机已验证 | 仍需验收 |
 |---|---|---|
 | 界面 | 解压后的 Mac 应用在仅系统目录的 PATH 下通过下方双尺寸对照和双窗口联动。另用内存测试端验证 xterm 320 KiB 回显 | 其他页面及异常分支、原生窗口装饰、鼠标拖动、快捷键、高 DPI 和辅助功能。没有逐像素或全流程一致性结论 |
-| SSH、SFTP | Mac 临时回环 SSH 服务器验证指纹拒绝、错密、密码、加密 Ed25519 和从凭据库读取的加密 PuTTY v2 RSA、握手取消、终端流控和锁屏恢复。系统 OpenSSH SFTP 子系统完成 2,097,289 字节随机文件和中文目录往返、预览、改名、拖入后端和链接拒绝。单元测试覆盖队列并发、排队取消、路径冲突和跨会话保护 | 系统拖放手势、跨服务器复制、大文件、断线恢复、其他服务器及私钥格式、长时间运行 |
+| SSH、SFTP | Mac 临时回环 SSH 服务器验证指纹拒绝、错密、密码、加密 Ed25519 和从凭据库读取的加密 PuTTY v2 RSA、握手取消、终端流控和锁屏恢复。系统 OpenSSH SFTP 子系统完成 2,097,289 字节随机文件和中文目录往返、预览、改名、拖入后端和链接拒绝。另测 SFTP 子通道关闭后重新列目录、缺失路径、二进制及超大文本提示、空目录删除确认与取消、历史去重、同一回环服务器两条独立 SSH 会话之间的文件复制。单元测试覆盖队列并发、排队取消、路径冲突和跨会话保护 | 系统拖放手势、跨服务器复制、大文件、断线恢复、其他服务器及私钥格式、长时间运行 |
 | 数据库 | 临时 SQLCipher 文件双向互通，Electron 重新打开 Wails 导出数据。主机、凭据去重及编辑冲突、取消删除或解除引用、私钥文件授权、片段排序、错密、损坏库保护、主机变更清除失效的 root 密码、多窗口安全任务隔离及备份合并 | 个人原库未访问。历史系统密钥与真实硬件加密库待验证 |
 | YubiKey、提权 | 原生测试读卡器模拟 PIV，双设备显式选择、优先主钥匙、等待期间切换备用、改名及授权过期、主钥匙授权移除、禁止移除最后一把、密码切换、取消与冷却。软件 SK 签名、软件提权确认、错误口令、重放及锁屏拒绝 | 实体设备、PIN、触摸、热插拔、FIDO2 驻留凭据、实际 sudo、服务安装和设备权限 |
-| 远程桌面 | Mac FreeRDP 连接本机 TLS fixture，收到 800×600 帧并应答。独立 NSPasteboard 实测文本、文件 URL 和过期写入保护。模拟文件插件验证目录收发、分页、取消、共享变更和大小变化。焦点与剪贴板联动、Windows 布局为模拟测试 | 真 Windows 服务器、ActiveX、NLA、网关、文件插件、剪贴板联动、全屏和焦点切换。Windows 使用原 Vue 工具栏，在 ActiveX 窗口上排除控件占用的矩形，保持远程视口尺寸。与 Electron 独立浮窗的显示和交互差异待真机对照 |
-| 其他 | 模拟平台签名读取、登录域名限制、运维规则及分段终端回执。原项目类型检查、20 个相关测试文件共 233 项以及原 RDP 140 项通过 | 未连接真实云账号，未下单，未执行服务器账户变更、端口迁移、软件安装或防火墙变更。串口硬件待测。原版测试不能代替 Wails 端到端测试 |
+| 远程桌面 | Mac FreeRDP 连接本机 TLS fixture，收到 800×600 帧并应答。独立 NSPasteboard 实测文本、文件 URL 和过期写入保护。模拟文件插件验证目录收发、分页、取消、共享变更和大小变化。焦点与剪贴板联动、Windows 布局、全屏事件、输入边界、错误及诊断事件为模拟测试。临时数据库下切换标签后，旧证书确认结果未能写入信任记录 | 真 Windows 服务器、ActiveX、NLA、网关、文件插件、剪贴板联动、全屏和焦点切换。Windows 使用原 Vue 工具栏，在 ActiveX 窗口上排除控件占用的矩形，保持远程视口尺寸。与 Electron 独立浮窗的显示和交互差异待真机对照 |
+| 其他 | 模拟平台签名读取、登录域名限制、运维规则及分段终端回执。原项目类型检查通过。43 个测试文件中 587 项通过，依赖专用账户测试镜像的 4 项跳过。原 RDP 140 项通过 | 未连接真实云账号，未下单，未执行服务器账户变更、端口迁移、软件安装或防火墙变更。串口硬件待测。原版测试不能代替 Wails 端到端测试 |
 | 交付 | ZIP 完整性和解包差异检查、DMG 只读挂载与签名校验、Windows 交叉编译、NSIS 解包和应用目录逐文件比对 | Windows 真机安装、运行、升级、卸载保留数据以及签名公证 |
+
+### 页面和入口核对
+
+对照的是本地 Electron 主分支 e25c3f7。开启 `TERMDESK_VIEW_AUDIT=1` 后，打包脚本按原版配置在内存编译 renderer，再和 Wails 的 Vue 模块清单比较。Mac ARM64 和 Windows x64 两次均得到相同的 97 个模块。99 个受跟踪的 Vue 文件中，`components/operations/Logs.vue` 及 `Network.vue` 在两版中都没有进入构建。静态检查同时对照 renderer、preload、共享类型和原版 RDP 组件的源码。模块清单相同不能证明原生控件、真实 API 返回或每项交互相同。
+
+| 页面与流程 | 本轮核对方式 | 仍需实际操作 |
+|---|---|---|
+| 主机库、分组、窗口、凭据、设置、安全入口 | 双端 Vue 表单、数据回读、Mac 双窗口与锁屏、临时数据库导入导出 | 原生文件选择、跨应用复制、快捷键组合与高 DPI |
+| SSH 连接、身份与密钥、SFTP 双栏、RDP 登录 | 双端表单和取消，另用独立回环服务测试协议 | 带真实会话的整套前端操作、拖放和重连 |
+| YubiKey 注册、管理、登录与提权 | 两端登记入口，模拟 PIV 和 CTAP、错误与切换竞态测试 | 实体设备、拔插、Windows 服务 |
+| 串口、终端、片段 | 串口设置表单、终端回显、服务端片段读写、原版回归 | 串口硬件、终端长时间负载、片段面板全部交互 |
+| Linux 账号、软件、服务、网络、性能、日志、防火墙 | Vue 模块、原版规则测试和本地模板流程 | 变更服务器配置、账户初始化和安装软件均未执行 |
+| VMRack 账号、服务器、资源、订单、支付、控制台 | Vue 模块、空账号和添加表单、原版模拟请求与规则测试 | 登录真实云账号及提交业务操作均未执行 |
 
 ### Mac 桌面交互对照
 
-在 1440×920 和 900×640 两种窗口尺寸下，`compare-ui.mjs` 各启动一次原版 Electron 主进程和解包后的 Wails 程序。双方均使用新建的临时工作区，通过同一个 `ui-flows.js` 操作 Vue。每种尺寸比较 26 个状态，控件数量、顺序和结构指纹均相符，所选容器取整后的宽高差为 0 CSS 像素。检查内容如下。
+在 1440×920 和 900×640 两种窗口尺寸下，`compare-ui.mjs` 各启动一次原版 Electron 主进程和解包后的 Wails 程序。双方均使用新建的临时工作区，通过同一个 `ui-flows.js` 操作 Vue。每种尺寸比较 49 个检查点，控件数量、顺序和结构指纹均相符，所选容器取整后的宽高差为 0 CSS 像素。检查点编号对应下表。
 
 | 检查点编号 | 覆盖行为 |
 |---|---|
@@ -57,10 +70,20 @@
 | 33–38 | 新增和编辑 SSH、RDP、串口主机。检查默认用户名、端口、RDP 域、波特率和保存后回读。取消 RDP 草稿后重开，确认无残留 |
 | 40–42 | 创建分组，返回未分组主机，切换列表和卡片 |
 | 43–46 | 密钥管理、私钥导入和生成弹窗、密码凭据新增。通过 preload 检查绑定、验证后导出及命令片段存取 |
-| 47–49、56 | 防火墙模板列表及编辑页、VMRack 空账号列表和添加账号弹窗。取消表单，未提交远程请求 |
+| 47–49、56、82–84、88–89、91–92 | 本地防火墙模板创建、回读、编辑取消与删除，核对弹窗头尾和表格。VMRack 空账号列表和添加账号弹窗，取消后不发起远程请求 |
+| 70–74、90 | SSH 协议切换、身份选择、编辑侧栏、密码显隐、私钥口令以及未选私钥时的提交状态 |
+| 75–76、85–87 | RDP 登录表单、标题、输入区、按钮区、密码显隐及关闭重开后的清空 |
+| 77–81 | SFTP 双栏、主机选择、无结果筛选与重置、独立 SSH 连接入口、身份选择和关闭。左侧仅访问临时测试目录 |
 | 50–55 | 设置、导入数据库及 YubiKey 登记弹窗，修改主密码，锁定后用新密码解锁，回读主机和凭据 |
 
 指纹由控件类别、角色、可访问标签、类型、占位文案和普通按钮文本按显示顺序计算。检查不保存输入值或页面正文。仅比较选定页面区域，未对每个子控件的坐标、字体渲染和图标逐像素比对。另在 Wails 中通过“新建工作区窗口”打开第二个真实窗口，验证主机、凭据、改名同步和两窗口联动锁屏。
+
+### 本轮修复
+
+- SSH 主机指纹弹窗排队显示。区分认证被拒绝、用户取消、名称解析失败、连接被拒绝和超时。历史文件读取失败会反馈错误。
+- SFTP 通道关闭时清除对应缓存，下一次请求重新打开。配置预览和本地副本限制并发，检查文件类型、大小和锁定状态。打开副本沿用原版的随机名称和受限扩展名。
+- RDP 复用原版错误码、诊断字段及剪贴板阶段文案。证书确认限定在前台选中会话，切换后旧结果失效。补全全屏状态、帧应答超时、输入边界检查和失焦保护。Mac 专用样式对齐 RDP 复选框和模板删除框。
+- PIV 切换设备时同步取消旧请求，回收旧读卡进程后再请求新设备。提权验证弹窗显示本次目标。串口输入按会话排队，设备不存在时恢复原版提示。
 
 ### 私钥格式
 
@@ -84,6 +107,7 @@ Go 读取已有的 PuTTY v2 RSA、DSA 文件，校验完整性并支持原来的
 以下命令从项目根目录运行。先准备项目 npm 依赖、go.mod 指定的 Go 工具链、原版 SQLCipher 和 RDP 资源。Mac 需要 Xcode 命令行工具，FreeRDP 参见 [原生构建说明](../rdp/native/macos/README.md)。两个平台共用前端输出，顺序构建。Windows 交叉编译沿用 [RDP 构建脚本](../../scripts/build-rdp-windows.mjs) 约定的 Roslyn 和 .NET Framework 4.8 参考程序集目录。官网登录助手依赖 [Microsoft.Web.WebView2 1.0.2903.40 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.2903.40)，构建脚本校验固定 SHA-256。
 
 ```sh
+export TERMDESK_VIEW_AUDIT=1
 node prototypes/wails/build.mjs darwin
 node prototypes/wails/check.mjs
 # 对照需要本仓库的原版 Electron 编译输出 out/。缺失时先运行 npm run build。
@@ -107,7 +131,7 @@ makensis -V2 prototypes/wails/installer.nsi
 ```sh
 npm run typecheck
 (cd prototypes/wails && go vet ./... && go mod verify && go test -race -count=1 ./...)
-(cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestService(Database|SSHAndSFTP|SSHCancelHandshake|MergeCredentials|PIV|RDP|Approval|CredentialFlows|KeySources|Remember|SnippetFlows|Recovery|MultiWindow|PIVChoices|NeverLock|FIDO)$' -timeout 240s -v .)
+(cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestService(Database|SSHAndSFTP|SSHCancelHandshake|MergeCredentials|PIV|RDP|Approval|CredentialFlows|KeySources|Remember|SnippetFlows|Recovery|MultiWindow|PIVChoices|NeverLock|FIDO|RDPCertificate)$' -timeout 240s -v .)
 (cd prototypes/wails && TERMDESK_WAILS_SERVICE_TEST=1 go test -race -count=1 -run '^TestKeyCompatibility$' -v .)
 TERMDESK_WAILS_INTEROP=1 TERMDESK_WAILS_SERVICE_TEST=1 ./node_modules/.bin/vitest run prototypes/wails/interop.test.ts
 /opt/homebrew/opt/ykman/libexec/bin/python -I -B tests/fido_credentials_test.py

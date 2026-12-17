@@ -24,6 +24,7 @@ import (
 type prompt struct {
 	candidates  map[int]object
 	selected    int
+	stopAttempt context.CancelFunc
 	fido        bool
 	fidoChoices map[int]bool
 	action      string
@@ -36,6 +37,7 @@ type prompt struct {
 type hardwareState struct {
 	authorized [32]byte
 	role       string
+	elevation  *approval
 	removal    int
 	cooldown   time.Time
 	active     *prompt
@@ -105,12 +107,15 @@ func (s *service) deviceReply(w int, ch string, p params) (any, error) {
 	}
 	if ch == "security:select-device" {
 		serial := arg[int](p, 1)
-		if d.candidates[serial] == nil {
+		if len(d.candidates) < 2 || d.candidates[serial] == nil || d.stopAttempt == nil {
 			return nil, invalid
 		}
 		if serial == d.selected {
 			return nil, nil
 		}
+		// Invalidate the old touch synchronously, before acknowledging the choice.
+		d.stopAttempt()
+		d.stopAttempt = nil
 		v = object{"serial": serial}
 	}
 	select {
@@ -135,12 +140,19 @@ func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) 
 	if s.hardware.active != nil {
 		return nil, errors.New("另一项 YubiKey 操作正在进行")
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 180*time.Second)
+	parent := s.ctx
+	if request := s.hardware.elevation; request != nil {
+		parent = request.ctx
+	}
+	ctx, cancel := context.WithTimeout(parent, 180*time.Second)
 	defer cancel()
 	d := &prompt{fido: role == "fido", w: w, id: uniqueID(), ctx: ctx, cancel: cancel, reply: make(chan object, 1)}
 	s.hardware.active = d
 	epoch := s.epoch
 	fields := object{"role": role}
+	if request := s.hardware.elevation; request != nil {
+		fields["elevationTarget"] = request.owner.elevationTarget()
+	}
 	if role == "removal" {
 		fields["removalSerial"] = s.hardware.removal
 	}
@@ -157,7 +169,7 @@ func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) 
 	}
 	if err != nil || ctx.Err() != nil {
 		message := keyError.Error()
-		if d.fido && err != nil {
+		if err != nil && (d.fido || errors.Is(err, errNoPair) || errors.Is(err, errNoUnpaired) || errors.Is(err, errPivWait) || errors.Is(err, errPivChanged)) {
 			message = err.Error()
 		}
 		s.prompt(d, "failed", object{"message": message})
@@ -387,6 +399,13 @@ func pivCandidates(devices, keys []any, pair, vacant bool) ([]object, map[int]ob
 	return choices, matched
 }
 
+var (
+	errNoPair     = errors.New("未检测到匹配的已配对钥匙")
+	errNoUnpaired = errors.New("未检测到可登记的新钥匙")
+	errPivWait    = errors.New("选择或触摸 YubiKey 超时，请重试")
+	errPivChanged = errors.New("登记设备已更改，请重新选择")
+)
+
 func (s *service) piv(w int, role string, req object) (any, error) {
 	return s.withDevice(w, role, func(d *prompt) (any, error) {
 		ctx, cancel := context.WithTimeout(d.ctx, 45*time.Second)
@@ -398,6 +417,12 @@ func (s *service) piv(w int, role string, req object) (any, error) {
 		waiting := false
 		for len(choices) == 0 {
 			value, err := s.helper(ctx, object{"action": "list"}, false, nil)
+			if ctx.Err() == context.DeadlineExceeded {
+				if pair {
+					return nil, errNoUnpaired
+				}
+				return nil, errNoPair
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -409,7 +434,10 @@ func (s *service) piv(w int, role string, req object) (any, error) {
 			if len(choices) == 0 {
 				select {
 				case <-ctx.Done():
-					return nil, keyError
+					if pair {
+						return nil, errNoUnpaired
+					}
+					return nil, errNoPair
 				case <-time.After(650 * time.Millisecond):
 				}
 			}
@@ -427,44 +455,53 @@ func (s *service) piv(w int, role string, req object) (any, error) {
 			if selected != 0 {
 				fields["selected"] = selected
 			}
+			attempt, stop := context.WithCancel(ctx)
 			s.mu.Lock()
 			d.candidates = allowed
 			d.selected = selected
+			d.stopAttempt = stop
 			s.mu.Unlock()
 			s.prompt(d, "devices", fields)
-			type answer struct {
-				data any
-				err  error
-			}
-			result := make(chan answer, 1)
-			attempt, stop := context.WithCancel(ctx)
-			if selected != 0 {
+			var data any
+			var err error
+			if selected == 0 {
+				<-attempt.Done()
+			} else {
 				req["target"] = allowed[selected]
-				go func() { data, err := s.helper(attempt, req, false, d); result <- answer{data, err} }()
+				data, err = s.helper(attempt, req, false, d)
 			}
+			// The reader is now closed. Serialize the commit point with deviceReply
+			// so that a queued switch always wins over the previous reader's result.
+			s.mu.Lock()
+			d.stopAttempt = nil
+			var next int
 			select {
-			case <-ctx.Done():
-				stop()
-				return nil, keyError
 			case reply := <-d.reply:
-				stop()
-				if selected != 0 {
-					<-result
-				}
-				selected = number(reply["serial"])
-				if allowed[selected] == nil {
+				next = number(reply["serial"])
+			default:
+			}
+			s.mu.Unlock()
+			stop()
+			if ctx.Err() != nil {
+				return nil, errPivWait
+			}
+			if next != 0 {
+				if allowed[next] == nil {
 					return nil, invalid
 				}
-			case a := <-result:
-				stop()
-				if pair && a.err == nil {
-					key := obj(a.data)
-					if number(key["serial"]) != selected || key["public"] != allowed[selected]["public"] {
-						return nil, keyError
-					}
-				}
-				return a.data, a.err
+				selected = next
+				continue
 			}
+			if selected == 0 {
+				return nil, keyError
+			}
+			if pair && err == nil {
+				key := obj(data)
+				if number(key["serial"]) != selected || key["public"] != allowed[selected]["public"] {
+					return nil, errPivChanged
+				}
+			}
+			return data, err
 		}
 	})
 }

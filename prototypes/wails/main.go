@@ -74,7 +74,7 @@ func run(mode, profile string) int {
 		if b != nil {
 			b.finish = d.finish
 		}
-		timer := time.AfterFunc(40*time.Second, func() { fmt.Println("FAIL timeout"); d.finish(false) })
+		timer := time.AfterFunc(80*time.Second, func() { fmt.Println("FAIL timeout"); d.finish(false) })
 		defer timer.Stop()
 	}
 	if err = d.app.Run(); err != nil {

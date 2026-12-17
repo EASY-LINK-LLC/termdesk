@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -149,4 +150,31 @@ func TestServicePIVChoices(t *testing.T) {
 		t.Fatal("expired switch")
 	}
 	h.must("security:end", token)
+}
+
+func TestPIVSwitchInvalidatesPreviousTouch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	attempt, stop := context.WithCancel(ctx)
+	defer stop()
+	d := &prompt{w: 1, id: uniqueID(), ctx: ctx, cancel: cancel, reply: make(chan object, 1), candidates: map[int]object{1: {}, 2: {}}, selected: 1, stopAttempt: stop}
+	s := &service{hardware: hardwareState{active: d}}
+	selectKey := func(w, n int) error {
+		_, err := s.deviceReply(w, "security:select-device", params{encode(d.id), encode(n)})
+		return err
+	}
+	if selectKey(2, 2) == nil || attempt.Err() != nil {
+		t.Fatal("foreign prompt changed selection")
+	}
+	if selectKey(1, 2) != nil || attempt.Err() != context.Canceled || number((<-d.reply)["serial"]) != 2 {
+		t.Fatal("old touch remained valid after switch")
+	}
+	if selectKey(1, 1) == nil {
+		t.Fatal("switch accepted after previous attempt ended")
+	}
+	c := &connection{host: object{"username": "fixture", "address": "localhost", "port": 22}}
+	a := &elevationAgent{c: c, target: object{"username": "test", "port": 2200}}
+	if a.elevationTarget() != "test@localhost:2200" {
+		t.Fatal("wrong verification target")
+	}
 }

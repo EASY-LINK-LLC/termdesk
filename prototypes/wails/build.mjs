@@ -15,6 +15,7 @@ const target = process.argv[2] || process.platform
 if (!['darwin','win32'].includes(target)) throw Error('Only darwin and win32 are supported')
 if (target === 'darwin' && (process.platform !== 'darwin' || process.arch !== 'arm64')) throw Error('Build on Apple Silicon')
 const mac = target === 'darwin'
+const checks=process.env.TERMDESK_VIEW_AUDIT==="1"?[await (await import("./parity.mjs")).checkVueGraph()]:[]
 const version = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).version
 await build({
   configFile:false, root:resolve(root,'src/renderer'), envFile:false,
@@ -29,7 +30,7 @@ await build({
       }
       if (/\.css$|[?&]type=style/.test(id)) return source.replaceAll('-webkit-app-region:', '--wails-draggable:')
     }
-  },vue()],
+  },vue(),...checks],
   build:{outDir:resolve(cwd,'assets/dist'),emptyOutDir:true, target:'safari15',
     license:{fileName:'licenses/renderer.md'},rollupOptions:{external:['/wails/runtime.js']}}
 })

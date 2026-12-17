@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -185,6 +186,9 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 }
 func (c *connection) trust(address string, key ssh.PublicKey) error {
 	s := c.s
+	// Serialize native confirmations across windows without blocking lock or cancel.
+	s.trustMu.Lock()
+	defer s.trustMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.ctx.Err() != nil || s.key == nil {
@@ -203,21 +207,19 @@ func (c *connection) trust(address string, key ssh.PublicKey) error {
 		return err
 	}
 	old := str(hosts[address])
+	c.status("verifying", "正在校验服务器指纹")
 	if old != fp {
-		c.status("verifying", "正在校验服务器指纹")
 		msg := "首次连接 " + address
 		detail := "服务器指纹：\n" + fp
-		if old != "" {
-			msg = "服务器指纹发生变化：" + address
-			detail = "原指纹：\n" + old + "\n新指纹：\n" + fp
-		}
 		accept := "信任并连接"
 		if old != "" {
+			msg = "服务器指纹发生变化：" + address
 			accept = "更新信任并连接"
 			detail = "原指纹：\n" + old + "\n\n新指纹：\n" + fp
 		}
-		if !s.confirmButton(c.w, msg, detail+"\n\n请通过可信渠道核对指纹。确认后将保存在此设备。", accept) || c.ctx.Err() != nil {
-			return invalid
+		reply, err := s.ask(c.w, "confirm", object{"title": "确认服务器身份", "message": msg, "detail": detail + "\n\n请通过可信渠道核对指纹。确认后将保存在此设备。", "buttons": []string{"取消", accept}, "defaultId": 0, "cancelId": 0})
+		if err != nil || number(reply["response"]) != 1 || c.ctx.Err() != nil {
+			return errTrustCancelled
 		}
 		hosts, err = s.read(file, object{})
 		if err != nil || str(hosts[address]) != old && hosts[address] != fp {
@@ -231,12 +233,28 @@ func (c *connection) trust(address string, key ssh.PublicKey) error {
 	c.status("authenticating", "正在进行身份验证")
 	return nil
 }
+
+var errTrustCancelled = errors.New("已取消服务器身份确认")
+
+func sshDialMessage(err error) string {
+	var dns *net.DNSError
+	var network net.Error
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "连接被拒绝，请检查地址、端口和 SSH 服务"
+	case errors.As(err, &network) && network.Timeout():
+		return "连接超时，请检查网络和防火墙"
+	case errors.As(err, &dns):
+		return "无法解析主机地址"
+	}
+	return "SSH 连接失败，请检查网络、认证信息或私钥格式"
+}
 func (c *connection) connect(auth object) {
 	s := c.s
 	host := strings.Trim(str(c.host["address"]), "[]")
 	port := number(c.host["port"])
 	address := net.JoinHostPort(host, strconv.Itoa(port))
-	endpoint := fmt.Sprintf("[%s]:%d", strings.ToLower(host), port)
+	endpoint := fmt.Sprintf("[%s]:%d", strings.ToLower(str(c.host["address"])), port)
 	var pinned []byte
 	cfg := &ssh.ClientConfig{User: str(c.host["username"]), HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
 		if pinned != nil {
@@ -274,11 +292,11 @@ func (c *connection) connect(auth object) {
 		defer clear(pass)
 	}
 	auth = nil
-	timer := time.AfterFunc(120*time.Second, func() { c.fail("连接超时") })
+	timer := time.AfterFunc(120*time.Second, func() { c.fail("连接超时，请检查网络和防火墙") })
 	defer timer.Stop()
 	raw, err := (&net.Dialer{KeepAlive: 15 * time.Second}).DialContext(c.ctx, "tcp", address)
 	if err != nil {
-		c.fail("SSH 连接失败，请检查网络和地址")
+		c.fail(sshDialMessage(err))
 		return
 	}
 	defer raw.Close()
@@ -288,7 +306,9 @@ func (c *connection) connect(auth object) {
 	cfg.Auth = nil
 	login.clearPIN()
 	if err != nil {
-		if pinned == nil {
+		if errors.Is(err, errTrustCancelled) {
+			c.fail(errTrustCancelled.Error())
+		} else if pinned == nil {
 			c.fail("服务器身份未确认或 SSH 协商失败")
 		} else if login.failure != nil {
 			c.fail(login.failure.Error())
@@ -366,7 +386,11 @@ func (c *connection) connect(auth object) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if c.ctx.Err() == nil {
-		c.status("closed", "连接已断开")
+		if c.mode == "terminal" {
+			c.status("closed", "远程终端已退出")
+		} else {
+			c.status("closed", "服务器已结束连接，请重新连接")
+		}
 		c.cancel()
 		c.flow.Broadcast()
 	}
@@ -470,9 +494,23 @@ func (c *connection) sftp() (*sftp.Client, error) {
 	if c.files == nil {
 		f, err := sftp.NewClient(c.client)
 		if err != nil {
-			return nil, errors.New("无法打开 SFTP")
+			return nil, errors.New("服务器未提供 SFTP 服务")
+		}
+		if c.ctx.Err() != nil {
+			f.Close()
+			return nil, errors.New("SSH 会话已断开")
 		}
 		c.files = f
+		// SFTP can end independently of the shell. Only evict this channel,
+		// never retry an ambiguous write or invalidate a later replacement.
+		go func() {
+			f.Wait()
+			c.filesMu.Lock()
+			if c.files == f {
+				c.files = nil
+			}
+			c.filesMu.Unlock()
+		}()
 	}
 	return c.files, nil
 }

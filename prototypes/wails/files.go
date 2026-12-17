@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -31,8 +33,55 @@ type transfer struct {
 
 var fileError = errors.New("文件操作失败，请检查路径、权限和目标是否已存在")
 
-func validName(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00") && filepath.IsLocal(name) && len(utf16.Encode([]rune(name))) <= 255 && strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0
+func sftpStatus(err error) int {
+	var status *sftp.StatusError
+	switch {
+	case errors.As(err, &status):
+		return int(status.Code)
+	case errors.Is(err, os.ErrNotExist):
+		return 2
+	case errors.Is(err, os.ErrPermission):
+		return 3
+	case errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, sftp.ErrSSHFxConnectionLost):
+		return 7
+	}
+	return -1
+}
+func directoryError(dir string, err error) error {
+	reason := "服务器未能读取目录"
+	switch code := sftpStatus(err); code {
+	case 2:
+		reason = "目录不存在"
+	case 3:
+		reason = "没有列出此目录的权限"
+	case 6, 7:
+		reason = "SFTP 连接已断开，请重新连接"
+	default:
+		if code >= 0 {
+			reason = fmt.Sprintf("服务器返回 SFTP 状态码 %d", code)
+		} else if errors.Is(err, syscall.ENOTDIR) {
+			reason = "目标不是目录"
+		}
+	}
+	return fmt.Errorf("无法打开 %s：%s", dir, reason)
+}
+func fileFailure(err error) error {
+	switch sftpStatus(err) {
+	case 2:
+		return errors.New("文件或目录不存在")
+	case 3:
+		return errors.New("没有权限")
+	case 8:
+		return errors.New("服务器不支持此操作，原文件未被覆盖")
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return errors.New("本地磁盘空间不足")
+	}
+	return fileError
+}
+func validName(name string) bool { return filepath.IsLocal(name) && validRemoteName(name) }
+func validRemoteName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00") && len(utf16.Encode([]rune(name))) <= 255 && strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0
 }
 func localFolder(win *workspaceWindow, root string) (object, error) {
 	real, err := filepath.EvalSymlinks(root)
@@ -92,7 +141,7 @@ func listing(dir string, items []os.FileInfo) (object, error) {
 	}
 	out := []object{}
 	for _, info := range items {
-		if !validName(info.Name()) || !utf8.ValidString(info.Name()) {
+		if !validRemoteName(info.Name()) || !utf8.ValidString(info.Name()) {
 			continue
 		}
 		kind := "other"
@@ -144,7 +193,10 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 		if ch == "files:choose" {
 			root, err = s.choose(w, "选择本地目录", true)
 		} else {
-			root, err = os.UserHomeDir()
+			root = s.home
+			if root == "" {
+				root, err = os.UserHomeDir()
+			}
 		}
 		if root == "" || err != nil {
 			return nil, err
@@ -203,7 +255,7 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 	}
 	if ch == "files:mutate" {
 		base, name := param(p, 2), param(p, 3)
-		if !remotePath(base) || b != "delete" && !validName(name) {
+		if !remotePath(base) || b != "delete" && !validRemoteName(name) {
 			return nil, invalid
 		}
 		base = path.Clean(base)
@@ -230,19 +282,27 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 		}
 		b = path.Clean(b)
 	}
+	if ch == "files:open-remote" || ch == "files:preview-text" {
+		if win.openReads >= 4 {
+			return nil, errors.New("正在读取多个文件，请稍后重试")
+		}
+		win.openReads++
+		defer func() { win.openReads-- }()
+	}
 	if ch == "files:open-remote" {
 		return s.openCopy(c, b, arg[bool](p, 2))
 	}
-	if ch == "files:mutate" && b != "mkdir" && (path.Clean(param(p, 2)) == "/" || !validName(path.Base(param(p, 2)))) {
+	if ch == "files:mutate" && b != "mkdir" && (path.Clean(param(p, 2)) == "/" || !validRemoteName(path.Base(param(p, 2)))) {
 		return nil, fileError
 	}
-	if ch == "files:mutate" && b == "delete" && !s.confirm(w, "删除远程项目？", param(p, 2)+"\n此操作不可撤销；目录仅允许删除空目录。") {
-		return false, nil
+	if ch == "files:chmod" {
+		if path.Clean(b) == "/" || !validRemoteName(path.Base(b)) {
+			return nil, errors.New("不能修改根目录权限")
+		}
+		if len(p) != 3 || !bytes.Equal(encode(arg[int](p, 2)), p[2]) || arg[int](p, 2) < 0 || arg[int](p, 2) > 07777 {
+			return nil, errors.New("权限必须是 0000–7777 范围内的八进制模式")
+		}
 	}
-	if ch == "files:chmod" && (path.Clean(b) == "/" || !validName(path.Base(b)) || len(p) != 3 || !bytes.Equal(encode(arg[int](p, 2)), p[2])) {
-		return nil, fileError
-	}
-
 	s.mu.Unlock()
 	defer s.mu.Lock()
 	if c.ctx.Err() != nil {
@@ -256,35 +316,57 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 	case "files:remote":
 		real, err := fs.RealPath(b)
 		if err != nil {
-			if !path.IsAbs(b) {
-				return nil, fileError
+			code := sftpStatus(err)
+			if !path.IsAbs(b) || code != 4 && code != 8 {
+				return nil, directoryError(b, err)
 			}
 			real = b
 		}
 		files, err := fs.ReadDirContext(c.ctx, real)
 		if err != nil {
-			return nil, fileError
+			return nil, directoryError(real, err)
 		}
-		return listing(real, files)
+		return listing(path.Clean(real), files)
 	case "files:preview-text":
 		info, err := fs.Lstat(b)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-			return nil, fileError
+		if err != nil {
+			return nil, fileFailure(err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("仅可预览普通配置文件")
+		}
+		limit := errors.New("配置文件超过 1 MiB，无法预览")
+		if info.Size() < 0 || info.Size() > 1<<20 {
+			return nil, limit
 		}
 		file, err := fs.Open(b)
 		if err != nil {
-			return nil, fileError
+			return nil, fileFailure(err)
 		}
 		defer file.Close()
 		data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
-		if err != nil || len(data) > 1<<20 || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-			return nil, fileError
+		defer clear(data)
+		if c.ctx.Err() != nil {
+			return nil, errors.New("配置预览已取消")
+		}
+		if err != nil {
+			return nil, fileFailure(err)
+		}
+		if len(data) > 1<<20 {
+			return nil, limit
+		}
+		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+			return nil, errors.New("配置文件不是 UTF-8 文本")
 		}
 		return strings.TrimPrefix(string(data), "\ufeff"), nil
 	case "files:mutate":
 		base, name := param(p, 2), param(p, 3)
-		if b != "delete" && !validName(name) {
-			return nil, invalid
+		var info os.FileInfo
+		if b != "mkdir" {
+			info, err = fs.Lstat(base)
+			if err != nil {
+				return nil, fileFailure(err)
+			}
 		}
 		switch b {
 		case "mkdir":
@@ -301,21 +383,31 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 			}
 			err = fs.Rename(base, target)
 		case "delete":
-			if !validName(path.Base(base)) {
-				return nil, invalid
+			s.mu.Lock()
+			approved := s.key != nil && c.ctx.Err() == nil && s.confirm(w, "删除远程项目？", base+"\n此操作不可撤销；目录仅允许删除空目录。")
+			s.mu.Unlock()
+			if !approved {
+				return false, nil
 			}
-			err = fs.Remove(base)
+			if info.IsDir() {
+				err = fs.RemoveDirectory(base)
+			} else {
+				err = fs.Remove(base)
+			}
 		default:
 			return nil, invalid
 		}
 	case "files:chmod":
 		m := arg[int](p, 2)
-		if m < 0 || m > 07777 || len(p) != 3 {
-			return nil, invalid
-		}
 		st, e := fs.Lstat(b)
-		if e != nil || (!st.Mode().IsRegular() && !st.IsDir()) {
-			return nil, fileError
+		if e != nil {
+			return nil, fileFailure(e)
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("不能修改符号链接权限")
+		}
+		if !st.Mode().IsRegular() && !st.IsDir() {
+			return nil, errors.New("仅支持修改普通文件或目录权限")
 		}
 		s.mu.Lock()
 		approved := s.key != nil && c.ctx.Err() == nil && s.confirm(w, "更改远程权限？", fmt.Sprintf("%s · %s\n%s\n权限：%04o", str(c.host["name"]), str(c.host["address"]), b, m))
@@ -342,7 +434,7 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 		return nil, unsupported
 	}
 	if err != nil {
-		return nil, fileError
+		return nil, fileFailure(err)
 	}
 	return true, nil
 }
@@ -651,6 +743,8 @@ func (t *transfer) copyOne(ctx context.Context, c *connection, from, to transfer
 	return nil
 }
 
+var safeCopyExtension = regexp.MustCompile("^[.][a-zA-Z0-9]{1,16}$")
+
 func (s *service) openCopy(c *connection, remote string, chooseApp bool) (any, error) {
 	name := path.Base(remote)
 	if !validName(name) {
@@ -667,14 +761,32 @@ func (s *service) openCopy(c *connection, remote string, chooseApp bool) (any, e
 			return false, err
 		}
 		app = str(files[0])
-		if !filepath.IsAbs(app) || !strings.HasSuffix(strings.ToLower(app), ".app") {
-			return nil, invalid
+		app, err = filepath.EvalSymlinks(app)
+		st, statErr := os.Stat(app)
+		if err != nil || statErr != nil || !st.IsDir() || !filepath.IsAbs(app) || !strings.HasSuffix(strings.ToLower(app), ".app") {
+			return nil, errors.New("请选择本机应用程序")
 		}
 	}
-	path, err := s.scratch(c.w, name)
+	win, epoch := s.windows[c.w], s.epoch
+	if win.openedCopies >= 32 {
+		return nil, errors.New("本次打开的文件副本较多，请关闭应用后重试")
+	}
+	suffix := filepath.Ext(name)
+	if !safeCopyExtension.MatchString(suffix) || suffix == name {
+		suffix = ""
+	}
+	path, err := s.scratch(c.w, "remote-"+uniqueID()+suffix)
 	if err != nil {
 		return nil, err
 	}
+	win.openedCopies++
+	opened := false
+	defer func() {
+		if !opened {
+			win.openedCopies--
+			os.RemoveAll(filepath.Dir(path))
+		}
+	}()
 	s.mu.Unlock()
 	err = func() error {
 		fs, err := c.sftp()
@@ -682,8 +794,14 @@ func (s *service) openCopy(c *connection, remote string, chooseApp bool) (any, e
 			return err
 		}
 		st, err := fs.Lstat(remote)
-		if err != nil || !st.Mode().IsRegular() || st.Size() > 20<<20 {
-			return fileError
+		if err != nil {
+			return fileFailure(err)
+		}
+		if !st.Mode().IsRegular() {
+			return errors.New("仅支持打开远程普通文件，不跟随符号链接")
+		}
+		if st.Size() < 0 || st.Size() > 20<<20 {
+			return errors.New("打开文件最大支持 20 MiB，请使用下载")
 		}
 		file, err := fs.Open(remote)
 		if err != nil {
@@ -701,15 +819,29 @@ func (s *service) openCopy(c *connection, remote string, chooseApp bool) (any, e
 		return nil
 	}()
 	s.mu.Lock()
-	if err != nil || s.key == nil || c.ctx.Err() != nil {
-		return nil, fileError
+	if err != nil {
+		return nil, err
+	}
+	if s.epoch != epoch || s.key == nil || c.ctx.Err() != nil || s.windows[c.w] != win {
+		return nil, errors.New("已取消打开远程文件")
 	}
 	if app != "" {
-		err = exec.CommandContext(c.ctx, "/usr/bin/open", "-a", app, path).Run()
+		ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/bin/open", "-a", app, path)
+		if err = cmd.Start(); err == nil {
+			s.mu.Unlock()
+			err = cmd.Wait()
+			s.mu.Lock()
+		}
+		if err != nil {
+			return nil, errors.New("所选应用无法打开本地副本")
+		}
 	} else {
 		_, err = s.ask(c.w, "openPath", object{"path": path})
 	}
-	return err == nil, err
+	opened = err == nil
+	return opened, err
 }
 func (s *service) scratch(w int, name string) (string, error) {
 	dir, err := os.MkdirTemp("", "termdesk-copy-")

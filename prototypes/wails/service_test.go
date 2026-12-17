@@ -354,7 +354,7 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 	host := fixtureHost(server.Addr().(*net.TCPAddr).Port)
 	rejected := decode[string](t, h.must("ssh:create", host, "terminal"))
 	h.must("ssh:connect", rejected, map[string]string{"password": password})
-	h.until(rejected, func(e serviceEvent) bool { return e.State == "error" })
+	h.until(rejected, func(e serviceEvent) bool { return e.State == "error" && e.Message == errTrustCancelled.Error() })
 	if passwordUsed.Load() || keyUsed.Load() {
 		t.Fatal("authenticated before host approval")
 	}
@@ -416,6 +416,7 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		} else {
 			local := decode[struct{ Token string }](t, h.must("files:choose"))
 			listing := decode[struct{ Path string }](t, h.must("files:remote", id, remote))
+			h.exerciseSftpRecovery(id, listing.Path)
 			dropID := decode[string](t, h.must("drop:begin", "ssh", id))
 			if h.call("drop:create", dropID, "../outside", false).Error == "" {
 				t.Fatal("traversal accepted")
@@ -483,6 +484,19 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 			if err != nil || !bytes.Equal(got, data) {
 				t.Fatal("download mismatch")
 			}
+			// Two independently authenticated SSH connections, isolated directories.
+			other := decode[string](t, h.must("ssh:create", host, "sftp"))
+			h.must("ssh:connect", other, auth)
+			h.until(other, func(e serviceEvent) bool { return e.State == "connected" })
+			target := t.TempDir()
+			job := object{"direction": "remote-copy", "session": id, "targetSession": other, "name": name, "sourceDir": listing.Path, "targetDir": target}
+			copied := decode[string](t, h.must("files:transfer", job))
+			h.until(copied, func(e serviceEvent) bool { return e.State == "completed" })
+			if actual, err := os.ReadFile(filepath.Join(target, name)); err != nil || !bytes.Equal(actual, data) {
+				t.Fatal("cross-session copy mismatch")
+			}
+			h.must("ssh:close", other)
+			h.waitPeers(1)
 		}
 		h.must("ssh:close", id)
 		h.waitPeers(0)
@@ -587,6 +601,68 @@ func TestServiceElectronBackup(t *testing.T) {
 	h.must("security:begin", "export", token)
 	h.must("database:export", token)
 	h.must("security:end", token)
+}
+
+// Drop the subsystem without disconnecting SSH. The next explicit operation
+// must open a replacement and must not replay a previous mutation.
+func (h *serviceTest) exerciseSftpRecovery(id, dir string) {
+	t := h.t
+	h.s.mu.Lock()
+	c := h.s.sessions[id]
+	h.s.mu.Unlock()
+	f, err := c.sftp()
+	if err != nil {
+		t.Fatal("missing subsystem")
+	}
+	f.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		c.filesMu.Lock()
+		removed := c.files == nil
+		c.filesMu.Unlock()
+		if removed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("retained closed subsystem")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	h.must("files:remote", id, dir)
+	if err := h.call("files:remote", id, filepath.Join(dir, "missing")).Error; !strings.HasSuffix(err, "目录不存在") {
+		t.Fatal("missing directory reason")
+	}
+	for _, test := range []struct{ name, text, want string }{
+		{"binary", "input\x00", "配置文件不是 UTF-8 文本"},
+		{"bad-utf8", "\xFF", "配置文件不是 UTF-8 文本"},
+		{"large", strings.Repeat("x", 1<<20+1), "配置文件超过 1 MiB，无法预览"},
+		{".bash_history", "first\nsecond\nfirst\n", ""},
+		{".zsh_history", ": 1:0;third\n", ""},
+	} {
+		name := filepath.Join(dir, test.name)
+		if err := os.WriteFile(name, []byte(test.text), 0600); err != nil {
+			t.Fatal("test file")
+		}
+		if test.want != "" && h.call("files:preview-text", id, name).Error != test.want {
+			t.Fatal("incorrect preview error", test.name)
+		}
+	}
+	if strings.Join(decode[[]string](t, h.must("ssh:history", id)), ",") != "first,second,third" {
+		t.Fatal("history order or deduplication")
+	}
+	if h.call("files:mutate", id, "delete", filepath.Join(dir, "missing")).Error != "文件或目录不存在" {
+		t.Fatal("unexpected deletion confirmation")
+	}
+	h.must("files:mutate", id, "mkdir", dir, "empty")
+	empty := filepath.Join(dir, "empty")
+	if decode[bool](t, h.must("files:mutate", id, "delete", empty)) {
+		t.Fatal("delete was not cancelled")
+	}
+	h.expected.Store(empty)
+	if !decode[bool](t, h.must("files:mutate", id, "delete", empty)) {
+		t.Fatal("confirmed empty directory removal")
+	}
+	h.expected.Store("")
 }
 
 func (h *serviceTest) waitPeers(count int) {

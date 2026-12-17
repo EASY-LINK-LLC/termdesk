@@ -381,7 +381,7 @@ func (s *service) security(w int, ch string, p params) (any, error) {
 		}
 		return nil, nil
 	case "security:activity":
-		if flag(win.geometry["focused"]) {
+		if flag(win.geometry["focused"]) && !flag(win.geometry["minimized"]) {
 			s.resetTimer()
 		}
 		return nil, nil
@@ -452,6 +452,7 @@ func (s *service) security(w int, ch string, p params) (any, error) {
 		}
 		for _, d := range s.desktops {
 			d.send(object{"type": "suspend", "locked": false})
+			d.requestCertificate()
 		}
 	case "security:minutes":
 		if s.key == nil || !validMinutes(minutes) || len(p) != 1 || !bytes.Equal(p[0], encode(minutes)) {

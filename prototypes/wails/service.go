@@ -21,50 +21,53 @@ type packet struct {
 	Args, Options        json.RawMessage
 }
 type workspaceWindow struct {
-	resizeTimer         *time.Timer
-	transferIDs         []string
-	drop                *droppedFiles
-	temp                []string
-	pending             json.RawMessage
-	calls               map[string]context.CancelFunc
-	geometry, bootstrap object
-	keyFiles            map[string][]byte
-	roots               map[string]string
-	backup              *snapshot
+	certificateBusy         bool
+	resizeTimer             *time.Timer
+	transferIDs             []string
+	openReads, openedCopies int
+	drop                    *droppedFiles
+	temp                    []string
+	pending                 json.RawMessage
+	calls                   map[string]context.CancelFunc
+	geometry, bootstrap     object
+	keyFiles                map[string][]byte
+	roots                   map[string]string
+	backup                  *snapshot
 }
 type service struct {
-	monitoring      bool
-	unlockWait      chan struct{}
-	paths           map[*fileReservation]bool
-	dbFailure       bool
-	failures        int
-	securityBusy    bool
-	systemRevision  int
-	portalBusy      bool
-	mu              sync.Mutex
-	ctx             context.Context
-	cancel          context.CancelFunc
-	root, profile   string
-	event           func(packet, []byte)
-	native          func(packet) (any, error)
-	windows         map[int]*workspaceWindow
-	next            int
-	db              *snapshot
-	key             []byte
-	revision, epoch int
-	timer           *time.Timer
-	deadline        time.Time
-	task            string
-	token           string
-	owner           int
-	hardware        hardwareState
-	fidoBusy        atomic.Bool
-	fidoCommand     func(context.Context) *exec.Cmd
-	pivCommand      func(context.Context) *exec.Cmd
-	sessions        map[string]*connection
-	transfers       map[string]*transfer
-	desktops        map[string]*remoteDesktop
-	serials         map[string]*serialPort
+	trustMu             sync.Mutex
+	monitoring          bool
+	unlockWait          chan struct{}
+	paths               map[*fileReservation]bool
+	dbFailure           bool
+	failures            int
+	securityBusy        bool
+	systemRevision      int
+	portalBusy          bool
+	mu                  sync.Mutex
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	root, profile, home string
+	event               func(packet, []byte)
+	native              func(packet) (any, error)
+	windows             map[int]*workspaceWindow
+	next                int
+	db                  *snapshot
+	key                 []byte
+	revision, epoch     int
+	timer               *time.Timer
+	deadline            time.Time
+	task                string
+	token               string
+	owner               int
+	hardware            hardwareState
+	fidoBusy            atomic.Bool
+	fidoCommand         func(context.Context) *exec.Cmd
+	pivCommand          func(context.Context) *exec.Cmd
+	sessions            map[string]*connection
+	transfers           map[string]*transfer
+	desktops            map[string]*remoteDesktop
+	serials             map[string]*serialPort
 }
 
 const unavailable = "桌面服务不可用，请检查程序文件"
@@ -249,6 +252,13 @@ func (s *service) send(value any) error {
 					}
 				}
 				d.syncClipboard()
+				d.fullscreenState()
+				if m["lifecycle"] == "leave-full-screen" {
+					d.enteredFullscreen = false
+				}
+				if m["lifecycle"] == "focus" {
+					d.requestCertificate()
+				}
 			}
 		}
 		if m["lifecycle"] != "geometry" {

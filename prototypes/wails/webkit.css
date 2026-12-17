@@ -8,3 +8,14 @@
   min-height: 0;
   height: 20px;
 }
+
+/* Match the original checkbox box and title icon, including the margins
+   supplied by Chromium on the desktop password form. */
+.rdp-connection-form .rdp-choice input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 3px 3px 3px 4px;
+}
+.dialog-content:has(.ft-delete) > .dialog-header .dialog-close {
+  min-height: 28px;
+}
