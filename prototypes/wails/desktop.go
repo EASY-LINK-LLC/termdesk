@@ -53,7 +53,7 @@ func (d *Desktop) window(id int) *application.WebviewWindow {
 }
 func (d *Desktop) open(id int, title string) *application.WebviewWindow {
 	width, height := 1440, 920
-	if d.check && os.Getenv("TERMDESK_CHECK_COMPACT") == "1" {
+	if desktopChecks && d.check && os.Getenv("TERMDESK_CHECK_COMPACT") == "1" {
 		width, height = 900, 640
 	}
 	minWidth, minHeight := 900, 640
@@ -71,7 +71,7 @@ func (d *Desktop) open(id int, title string) *application.WebviewWindow {
 	d.mu.Lock()
 	d.windows[id] = w
 	d.mu.Unlock()
-	if d.lab != nil {
+	if desktopChecks && d.lab != nil {
 		return w
 	}
 	for e, name := range map[events.WindowEventType]string{
@@ -146,7 +146,7 @@ func (d *Desktop) startWorker() {
 	if err != nil {
 		return
 	}
-	if d.check {
+	if desktopChecks && d.check {
 		worker.home = filepath.Join(d.profile, "Local")
 		if os.Mkdir(worker.home, 0700) != nil {
 			worker.stop()
@@ -194,29 +194,29 @@ func (d *Desktop) Invoke(ctx context.Context, channel, payload string, missing [
 		}
 		return result{}
 	}
-	if d.lab != nil {
-		return d.lab.Invoke(channel, payload)
+	if desktopChecks && d.lab != nil {
+		return d.lab.dispatch(channel, payload)
 	}
 	d.start.Do(d.startWorker)
 	if d.worker == nil || d.worker.wait(ctx) != nil {
 		return result{Error: unavailable}
 	}
-	if channel == "lab:mode" {
+	if channel == "desktop:ready" {
 		if w := d.window(id); w != nil {
-			applyWindowFrame(w, d.check && os.Getenv("TERMDESK_CHECK_COMPACT") == "1")
+			applyWindowFrame(w, desktopChecks && d.check && os.Getenv("TERMDESK_CHECK_COMPACT") == "1")
 		}
 		d.geometry(id, "geometry")
-		if d.check && id == 1 {
+		if desktopChecks && d.check && id == 1 {
 			return result{Value: "desktop"}
 		}
-		if d.check && id == 2 {
+		if desktopChecks && d.check && id == 2 {
 			return result{Value: "peer"}
 		}
 		return result{Value: false}
 	}
 	// In isolated checks only, the second UI can acknowledge a fixed
 	// sequence of milestones. Never accept arbitrary channels or payloads.
-	if d.check && id == 2 && channel == "lab:peer" {
+	if desktopChecks && d.check && id == 2 && channel == "lab:peer" {
 		var p []int
 		if json.Unmarshal([]byte(payload), &p) != nil || len(p) != 1 || p[0] < 1 || p[0] > 3 {
 			return result{Error: "invalid stage"}
@@ -224,7 +224,7 @@ func (d *Desktop) Invoke(ctx context.Context, channel, payload string, missing [
 		d.worker.emit(1, "lab:peer", p[0])
 		return result{}
 	}
-	if d.check && id == 1 && channel == "lab:finish" {
+	if desktopChecks && d.check && id == 1 && channel == "lab:finish" {
 		var p []int
 		if json.Unmarshal([]byte(payload), &p) == nil && len(p) > 0 && len(p) <= 512 {
 			fmt.Printf("TermDesk UI %s\n", encode(p))
@@ -354,28 +354,24 @@ func (d *Desktop) stop() {
 	s := d.worker
 	d.mu.RUnlock()
 	s.stop()
-	if d.lab != nil {
+	if desktopChecks && d.lab != nil {
 		d.lab.stop()
 	}
 }
 
-const windowsAppID = "com.laya.termdesk"
+const desktopAppID = "com.laya.termdesk"
 
 func (d *Desktop) setupApp(ui fs.FS, webview string) {
-	name, id := "TermDesk Wails", "com.laya.termdesk.wailspreview"
-	if runtime.GOOS == "windows" {
-		name, id = "TermDesk", windowsAppID
-	}
 	opts := application.Options{
-		Name: name, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Name: "TermDesk", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Services:   []application.Service{application.NewService(d)},
 		Assets:     application.AssetOptions{Handler: application.BundledAssetFileServer(ui), DisableLogging: true},
 		Windows:    application.WindowsOptions{WebviewUserDataPath: webview, DisabledFeatures: []string{"RemoveRedirectionBitmap"}},
 		Mac:        application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
 		OnShutdown: d.stop,
 	}
-	if d.lab == nil && !d.check {
-		opts.SingleInstance = &application.SingleInstanceOptions{UniqueID: id, OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+	if !desktopChecks || (d.lab == nil && !d.check) {
+		opts.SingleInstance = &application.SingleInstanceOptions{UniqueID: desktopAppID, OnSecondInstanceLaunch: func(application.SecondInstanceData) {
 			if w := d.window(1); w != nil {
 				w.Show()
 				w.Focus()

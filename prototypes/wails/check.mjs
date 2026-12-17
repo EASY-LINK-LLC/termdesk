@@ -1,9 +1,12 @@
 // Some native application loops terminate the process before Go main returns.
 // Require an explicit completion marker even when the OS reports success.
 import {spawnSync} from 'node:child_process'
+import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
-const executable=process.platform==='win32'?'windows-x64/TermDesk.exe':'mac-arm64/TermDesk Wails.app/Contents/MacOS/TermDeskWails'
-const file=process.argv[2]||fileURLToPath(new URL('../../release/wails/native/'+executable,import.meta.url))
+const version=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url),'utf8')).version
+const executable=process.platform==='win32'?'windows-x64/TermDesk.exe':'mac-arm64/TermDesk.app/Contents/MacOS/TermDesk'
+const file=process.argv[2]||fileURLToPath(new URL('../../release/wails/.checks.noindex/'+version+'/'+executable,import.meta.url))
+if(!readFileSync(file).includes('Desktop check stage='))throw Error('Build with --checks before running isolated desktop tests')
 // The test driver needs Node. The application and helpers only see system tools.
 const options={encoding:'utf8',timeout:90000,env:{...process.env,PATH:process.platform==='win32'?process.env.SystemRoot+'\\System32':'/usr/bin:/bin:/usr/sbin:/sbin'}}
 const result=spawnSync(file,['--smoke'],options)

@@ -1,12 +1,15 @@
 // Execute the same Vue interactions against the actual Electron app and
 // packaged Wails app. Both runners force private, newly created profiles.
 import {spawnSync} from 'node:child_process'
+import {readFileSync} from 'node:fs'
 import {createRequire} from 'node:module'
 import {fileURLToPath} from 'node:url'
 import assert from 'node:assert/strict'
+const version=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url),'utf8')).version
 const require=createRequire(import.meta.url)
 const local=path=>fileURLToPath(new URL(path,import.meta.url))
-const target=process.argv[2]||local('../../release/wails/native/mac-arm64/TermDesk Wails.app/Contents/MacOS/TermDeskWails')
+const target=process.argv[2]||local('../../release/wails/.checks.noindex/'+version+'/mac-arm64/TermDesk.app/Contents/MacOS/TermDesk')
+if(!readFileSync(target).includes('Desktop check stage='))throw Error('Build with --checks before running isolated desktop tests')
 const stages=[30,31,32,33,34,35,36,37,38,40,41,42,70,71,72,73,74,90,75,85,86,87,76,77,78,79,80,81,43,44,45,46,47,48,82,83,84,91,92,88,89,49,56,50,51,52,53,54,55]
 function measure(electron,compact){
  const name=electron?'Electron':'Wails'

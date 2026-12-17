@@ -10,7 +10,7 @@ import (
 // Match the AppUserModelID set on the original installer shortcuts.
 func init() {
 	setID := windows.NewLazySystemDLL("shell32.dll").NewProc("SetCurrentProcessExplicitAppUserModelID")
-	setID.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(windowsAppID))))
+	setID.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(desktopAppID))))
 }
 
 // WebView2 is frameless. Wails has already applied the outer minimum.

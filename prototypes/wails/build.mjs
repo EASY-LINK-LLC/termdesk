@@ -17,7 +17,8 @@ if (target === 'darwin' && (process.platform !== 'darwin' || process.arch !== 'a
 const mac = target === 'darwin'
 const checks=process.env.TERMDESK_VIEW_AUDIT==="1"?[await (await import("./parity.mjs")).checkVueGraph()]:[]
 const packageVersion = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).version
-const buildVersion = process.argv[3] || packageVersion
+const testing = process.argv[3] === '--checks'
+const buildVersion = testing ? packageVersion : process.argv[3] || packageVersion
 if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(buildVersion) || buildVersion.split('.').some(n=>Number(n)>65535)) throw Error('Invalid build version')
 const version = buildVersion.split('.').slice(0,3).join('.')
 await build({
@@ -28,7 +29,9 @@ await build({
     name:'termdesk-wails', enforce:'pre',
     transform(source,id){
       if(id === resolve(root,'src/renderer/src/main.ts')) {
-        return "import '../../preload/index';import '../../../prototypes/wails/smoke.js';\n"+source+
+        const startup = testing ? "import '../../../prototypes/wails/smoke.js';" :
+          "import {ipcRenderer as desktop} from 'electron';void desktop.invoke('desktop:ready').catch(()=>{});"
+        return "import '../../preload/index';"+startup+"\n"+source+
           (mac?"\nimport '../../../prototypes/wails/webkit.css'":"")
       }
       if (/\.css$|[?&]type=style/.test(id)) return source.replaceAll('-webkit-app-region:', '--wails-draggable:')
@@ -38,14 +41,14 @@ await build({
     license:{fileName:'licenses/renderer.md'},rollupOptions:{external:['/wails/runtime.js']}}
 })
 copyFileSync(resolve(root,'src/main/security-resources.json'),resolve(cwd,'assets/security-resources.json'))
-const base=resolve(root,'release/wails',process.argv[3] ? buildVersion : 'native')
+const base=resolve(root,'release/wails',testing ? '.checks.noindex' : '.packages.noindex',buildVersion)
 mkdirSync(base,{recursive:true})
 const destination=resolve(base,mac?'mac-arm64':'windows-x64')
 const out=mkdtempSync(resolve(base,'.build-'))
-const contents=resolve(out,'TermDesk Wails.app/Contents')
-const exe=mac?resolve(contents,'MacOS/TermDeskWails'):resolve(out,'TermDesk.exe')
+const contents=resolve(out,'TermDesk.app/Contents')
+const exe=mac?resolve(contents,'MacOS/TermDesk'):resolve(out,'TermDesk.exe')
 mkdirSync(mac?resolve(contents,'MacOS'):out,{recursive:true})
-execFileSync('go',['build','-trimpath','-buildvcs=false','-tags','production','-ldflags',mac?'-s -w -extldflags=-mmacosx-version-min=12.0':'-s -w -H windowsgui','-o',exe,'.'],{
+execFileSync('go',['build','-trimpath','-buildvcs=false','-tags',testing?'production,termdesk_checks':'production','-ldflags',mac?'-s -w -extldflags=-mmacosx-version-min=12.0':'-s -w -H windowsgui','-o',exe,'.'],{
   cwd,stdio:'inherit',env:{...process.env,GOOS:mac?'darwin':'windows',GOARCH:mac?'arm64':'amd64',...(mac?{MACOSX_DEPLOYMENT_TARGET:'12.0'}:{CGO_ENABLED:'0'})}
 })
 if(mac){
@@ -55,9 +58,13 @@ if(mac){
   await buildService(target,res)
   writeFileSync(resolve(contents,'Info.plist'),`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>TermDeskWails</string>
-<key>CFBundleIdentifier</key><string>com.laya.termdesk.wailspreview</string>
-<key>CFBundleName</key><string>TermDesk Wails</string>
+<key>CFBundleExecutable</key><string>TermDesk</string>
+<key>CFBundleIdentifier</key><string>com.laya.termdesk</string>
+<key>CFBundleName</key><string>TermDesk</string>
+<key>CFBundleDisplayName</key><string>TermDesk</string>
+<key>CFBundleVersion</key><string>${buildVersion}</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${version}</string>
 <key>CFBundleIconFile</key><string>icon.icns</string>
@@ -70,7 +77,7 @@ if(mac){
   stampWindowsExe(exe,buildVersion)
   await buildService(target,resolve(out,'resources'))
 }
-audit(out)
+audit(out,{testing,version:buildVersion})
 // Publish only complete builds. Replacing in place can leave stale helpers
 // behind and fails for read-only third-party license files on macOS.
 const previous=out+'-previous'

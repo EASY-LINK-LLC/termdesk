@@ -44,12 +44,22 @@ func newServiceTest(t *testing.T) *serviceTest {
 	if os.Getenv("TERMDESK_WAILS_SERVICE_TEST") != "1" {
 		t.Skip("build the Wails preview and enable TERMDESK_WAILS_SERVICE_TEST")
 	}
-	base := "../../release/wails/native/mac-arm64/TermDesk Wails.app/Contents/Resources"
-	if runtime.GOOS == "windows" {
-		base = "../../release/wails/native/windows-x64/resources"
-	}
-	if override := os.Getenv("TERMDESK_WAILS_TEST_RESOURCES"); override != "" {
-		base = override
+	base := os.Getenv("TERMDESK_WAILS_TEST_RESOURCES")
+	if base == "" {
+		raw, err := os.ReadFile("../../package.json")
+		var pkg struct{ Version string }
+		if err != nil || json.Unmarshal(raw, &pkg) != nil || pkg.Version == "" {
+			t.Fatal("cannot determine package version")
+		}
+		stage := filepath.Join("../../release/wails/.packages.noindex", pkg.Version)
+		if runtime.GOOS == "windows" {
+			base = filepath.Join(stage, "windows-x64/resources")
+		} else {
+			base = filepath.Join(stage, "mac-arm64/TermDesk.app/Contents/Resources")
+			if _, err := os.Stat(base); os.IsNotExist(err) {
+				base = filepath.Join(stage, "mac-arm64/TermDesk.unpacked/Contents/Resources")
+			}
+		}
 	}
 	root, err := filepath.Abs(base)
 	if err != nil {

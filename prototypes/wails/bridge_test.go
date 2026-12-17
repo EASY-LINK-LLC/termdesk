@@ -15,7 +15,7 @@ func TestWorkspace(t *testing.T) {
 	defer b.stop()
 	check := func(ch, p string, ok bool) result {
 		t.Helper()
-		r := b.Invoke(ch, p)
+		r := b.dispatch(ch, p)
 		if (r.Error == "") != ok {
 			t.Fatalf("unexpected result on %s", ch)
 		}
@@ -134,10 +134,10 @@ func TestParallelSSH(t *testing.T) {
 	const create = `[{"address":"lab.invalid","port":22,"username":"lab","auth":"password"},"terminal"]`
 	queue := make(map[string]chan []byte)
 	for range maxSessions {
-		id := b.Invoke("ssh:create", create).Value.(string)
+		id := b.dispatch("ssh:create", create).Value.(string)
 		queue[id] = make(chan []byte, 128)
 	}
-	if b.Invoke("ssh:create", create).Error == "" {
+	if b.dispatch("ssh:create", create).Error == "" {
 		t.Fatal("session limit exceeded")
 	}
 	var wg sync.WaitGroup

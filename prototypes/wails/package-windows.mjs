@@ -4,18 +4,18 @@ import builder from 'electron-builder'
 import {readFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {join} from 'node:path'
-import {verifyWindowsExe} from './windows-resources.mjs'
 import {audit} from './audit.mjs'
 
 const projectDir=fileURLToPath(new URL('../../',import.meta.url))
 const config=JSON.parse(readFileSync(join(projectDir,'config/electron-builder.json'),'utf8'))
 const tag=process.argv[2]
 if(tag && !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(tag))throw Error('Invalid build version')
-const output=join(projectDir,'release/wails',tag||'native')
+const packageVersion=JSON.parse(readFileSync(join(projectDir,'package.json'),'utf8')).version
+const output=join(projectDir,'release/wails/.packages.noindex',tag||packageVersion)
 const prepackaged=join(output,'windows-x64')
-const buildVersion=verifyWindowsExe(join(prepackaged,'TermDesk.exe'),tag)
+const buildVersion=tag||packageVersion
 const version=buildVersion.split('.').slice(0,3).join('.')
-audit(prepackaged)
+audit(prepackaged,{version:buildVersion})
 await builder.build({
   projectDir,prepackaged,publish:'never',
   targets:builder.Platform.WINDOWS.createTarget('nsis',builder.Arch.x64),

@@ -13,7 +13,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-//go:embed assets/*
+//go:embed assets/dist assets/rules.js assets/rdp.json assets/security-resources.json
 var assets embed.FS
 
 // Same personal directory as Electron on macOS and Windows.
@@ -27,10 +27,10 @@ func workspaceProfile() (string, error) {
 
 func main() {
 	mode := ""
-	if len(os.Args) == 2 && (os.Args[1] == "--smoke" || os.Args[1] == "--check-desktop") {
+	if desktopChecks && len(os.Args) == 2 && (os.Args[1] == "--smoke" || os.Args[1] == "--check-desktop") {
 		mode = os.Args[1]
 	}
-	if mode != "" {
+	if desktopChecks && mode != "" {
 		temp, err := os.MkdirTemp("", "termdesk-wails-lab-")
 		if err != nil {
 			panic("cannot create test directory")
@@ -59,11 +59,11 @@ func run(mode, profile string) int {
 		return 1
 	}
 	d := &Desktop{root: root, profile: profile, windows: make(map[int]*application.WebviewWindow), stopping: make(chan struct{})}
-	if mode == "--smoke" {
+	if desktopChecks && mode == "--smoke" {
 		d.lab = newBridge()
 		d.lab.smoke = true
 	}
-	d.check = mode == "--check-desktop"
+	d.check = desktopChecks && mode == "--check-desktop"
 	cache := profile
 	if runtime.GOOS == "windows" && mode == "" {
 		local, err := os.UserCacheDir()
@@ -75,7 +75,7 @@ func run(mode, profile string) int {
 	d.setupApp(ui, filepath.Join(cache, "WebView2"))
 	w := d.open(1, "TermDesk")
 	done := make(chan bool, 1)
-	if mode != "" {
+	if desktopChecks && mode != "" {
 		b := d.lab
 		if b != nil {
 			b.emit = func(name string, data any) {
@@ -95,7 +95,7 @@ func run(mode, profile string) int {
 		fmt.Println("Wails startup failed")
 		return 1
 	}
-	if mode != "" {
+	if desktopChecks && mode != "" {
 		select {
 		case pass := <-done:
 			if pass {

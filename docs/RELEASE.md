@@ -1,6 +1,12 @@
 # 桌面打包与平台验收
 
-## 构建
+## 0.2.14 Go/Wails 本地构建
+
+迁移分支使用 [Go/Wails 构建和验收步骤](../prototypes/wails/README.md)。Mac ZIP、DMG 和 Windows 安装器、安装器 ZIP 分别输出到 `release/mac/0.2.14/`、`release/win/0.2.14/`。下载或分发前核对各目录的 `SHA256SUMS.txt`。当前仅完成本地构建，Mac 使用临时签名，Windows 未签名。Windows 真机安装升级、实体 YubiKey 和跨平台验收仍待完成。
+
+## Electron 构建
+
+现有 npm 打包命令和标签工作流仍构建 Electron。
 
 首次准备依赖时在项目目录执行 `npm ci`，已有依赖的重新打包不需要机械重复安装。`npm run package:mac` 在 macOS 上生成 Apple Silicon 分享 ZIP，校验成功后自动删除项目内本次打包的 TermDesk.app；`npm run package:win` 构建 Windows x64 NSIS 安装程序，可从 macOS 交叉打包；按用户要求不再生成 Windows 便携 zip；`npm run package:all` 在 Mac 上先完成一轮生产构建，再依次打包两平台。产物按 `release/${os}/` 分平台保存：macOS 为 `release/mac/`，Windows 为 `release/win/`；不发布、不自动覆盖系统中的已安装 App。
 

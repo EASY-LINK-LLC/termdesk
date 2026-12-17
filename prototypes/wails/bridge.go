@@ -78,7 +78,7 @@ func arg[T any](p params, i int) (v T) {
 
 // This is the only exported binding. No generic file access, shell or network
 // dispatch. Unknown Electron operations return a visible failure.
-func (b *Bridge) Invoke(channel, payload string) result {
+func (b *Bridge) dispatch(channel, payload string) result {
 	var args params
 	if len(payload) > 16_000_000 || json.Unmarshal([]byte(payload), &args) != nil {
 		return result{Error: "调用参数无效"}
@@ -90,7 +90,7 @@ func (b *Bridge) Invoke(channel, payload string) result {
 	return result{Value: value}
 }
 func (b *Bridge) invoke(channel string, p params) (any, error) {
-	if channel == "lab:mode" {
+	if channel == "desktop:ready" {
 		return b.smoke, nil
 	}
 	if b.smoke {
