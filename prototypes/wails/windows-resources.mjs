@@ -43,3 +43,12 @@ export function verifyWindowsExe(file,version) {
   }
   return info.FileVersion
 }
+
+export function verifyWindowsInstaller(file,version) {
+  const res=NtExecutableResource.from(NtExecutable.from(readFileSync(file)))
+  const info=Resource.VersionInfo.fromEntries(res.entries)[0].getStringValues(english)
+  assert.equal(info.ProductName,'TermDesk')
+  assert.equal(info.FileVersion,version)
+  const actual=res.entries.filter(e=>e.type===3).map(e=>Buffer.from(e.bin))
+  assert.deepEqual(actual.sort(Buffer.compare),icons().map(i=>Buffer.from(i.bin)).sort(Buffer.compare))
+}

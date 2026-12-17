@@ -1,6 +1,7 @@
 // Local Apple Silicon packaging. Publish only verified archives, never a live
 // .app in the release folder. Keep the unpacked build in the hidden stage.
 import {audit} from './audit.mjs'
+import {verifyWindowsInstaller} from './windows-resources.mjs'
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
 import {createHash} from 'node:crypto'
@@ -33,6 +34,7 @@ try {
       assert.equal(run('plutil','-extract',key,'raw',plist),value)
     }
     run('cmp',join(root,'build/icon.icns'),join(app,'Contents/Resources/icon.icns'))
+    run('lipo',join(app,'Contents/MacOS/TermDesk'),'-verify_arch','arm64')
     const zip='TermDesk-'+version+'-mac-arm64.zip'
     const dmg='TermDesk-'+version+'-mac-arm64.dmg'
     run('ditto','-c','-k','--keepParent','--norsrc',app,zip)
@@ -40,13 +42,17 @@ try {
     run('ditto','-xk',zip,tmp)
     run('codesign','--verify','--deep','--strict',join(tmp,'TermDesk.app'))
     run('diff','-qr',app,join(tmp,'TermDesk.app'))
-    run('hdiutil','create','-quiet','-format','ULMO','-fs','HFS+','-volname','TermDesk','-srcfolder',src,dmg)
-    run('hdiutil','verify','-quiet',dmg)
-    files.push(zip,dmg)
+    files.push(zip)
+    if(!process.argv.includes('--zip-only')){
+      run('hdiutil','create','-quiet','-format','ULMO','-fs','HFS+','-volname','TermDesk','-srcfolder',src,dmg)
+      run('hdiutil','verify','-quiet',dmg)
+      files.push(dmg)
+    }
   }else{
     audit(join(stage,'windows-x64'),{version})
     const name='TermDesk-'+version+'-windows-x64'
     const exe=name+'-setup.exe',zip=name+'.zip'
+    verifyWindowsInstaller(join(stage,exe),version)
     copyFileSync(join(stage,exe),join(dir,exe))
     run('zip','-q','-X',zip,exe)
     run('unzip','-tq',zip)
@@ -60,6 +66,12 @@ try {
   if(!existsSync(output))renameSync(dir,output)
   else for(const file of [...files,'SHA256SUMS.txt'])renameSync(join(dir,file),join(output,file))
   console.log(output,files)
+}catch(error){
+  if(process.env.GITHUB_ACTIONS){
+    const message=[error.message,error.stderr,error.stdout].filter(Boolean).join(' ').replace(/[\r\n]+/g,' ').slice(0,850)
+    console.log('::error title=Archive verification::'+message.replaceAll('%','%25'))
+  }
+  throw error
 }finally{
   rmSync(tmp,{recursive:true,force:true})
   if(existsSync(dir))rmSync(dir,{recursive:true,force:true})

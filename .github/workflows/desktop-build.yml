@@ -19,10 +19,10 @@ jobs:
         include:
           - platform: macOS ARM64
             runner: macos-15
-            archive: release/mac/TermDesk-*-mac-arm64.zip
+            archive: release/mac/*/TermDesk-*-mac-arm64.zip
           - platform: Windows x64
             runner: windows-2022
-            archive: release/win/TermDesk-*-windows-x64.zip
+            archive: windows-stage.tar
 
     steps:
       - uses: actions/checkout@v4
@@ -51,9 +51,9 @@ jobs:
             [[ "$GITHUB_REF_NAME" == "v$version" ]] || exit 1
           fi
 
-      - run: npm ci
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      # Only the renderer and build tools run under Node. No Electron download
+      # or native Node addons are needed for the Go binaries.
+      - run: npm ci --ignore-scripts --no-audit
 
       - uses: actions/setup-python@v5
         with:
@@ -87,20 +87,7 @@ jobs:
 
       - name: Verify and archive TermDesk for Apple Silicon
         if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          version=$(node -p 'require("./package.json").version')
-          source="release/wails/.packages.noindex/$version/mac-arm64/TermDesk.app"
-          zip="release/mac/TermDesk-$version-mac-arm64.zip"
-          mkdir -p release/mac
-          ditto -c -k --keepParent --norsrc "$source" "$zip"
-          ditto -xk "$zip" "$RUNNER_TEMP/verify"
-          app="$RUNNER_TEMP/verify/TermDesk.app"
-          diff -qr "$source" "$app"
-          codesign --verify --deep --strict "$app"
-          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.laya.termdesk
-          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$version"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/TermDesk"
+        run: node prototypes/wails/archive.mjs mac --zip-only
 
       - name: Compile Windows RDP components
         if: runner.os == 'Windows'
@@ -131,35 +118,58 @@ jobs:
         if: runner.os == 'Windows'
         run: node prototypes/wails/ci-build.mjs
 
-      - name: Build Windows x64 installer
-        if: runner.os == 'Windows'
-        run: node prototypes/wails/ci-build.mjs package-windows
-
-      - name: Verify and archive Windows x64 installer
+      - name: Stage the native Windows build for NSIS
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           $stage = "release/wails/.packages.noindex/$version"
-          $base = "TermDesk-$version-windows-x64"
-          $setup = "$stage/$base-setup.exe"
-          foreach ($file in @($setup, "$stage/windows-x64/TermDesk.exe")) {
-            $info = (Get-Item -LiteralPath $file).VersionInfo
-            if ($info.ProductName -ne 'TermDesk' -or $info.FileVersion -ne $version) { throw "Incorrect metadata on $file" }
-          }
-          New-Item -ItemType Directory -Path release/win -Force
-          Compress-Archive -LiteralPath $setup -DestinationPath "release/win/$base.zip"
+          tar -cf windows-stage.tar -C $stage windows-x64
 
-      - name: Upload downloadable ZIP
+      - name: Upload platform output
         uses: actions/upload-artifact@v7
         with:
           path: ${{ matrix.archive }}
           archive: false
           if-no-files-found: error
 
+  installer:
+    name: Package Windows x64 with NSIS
+    needs: package
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: windows-stage.tar
+          merge-multiple: true
+          skip-decompress: true
+          path: stage
+      - name: Package the verified Windows binaries
+        shell: bash
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          dir="release/wails/.packages.noindex/$version"
+          mkdir -p "$dir"
+          tar -xf stage/windows-stage.tar -C "$dir"
+          node prototypes/wails/ci-build.mjs package-windows
+          node prototypes/wails/archive.mjs win
+      - uses: actions/upload-artifact@v7
+        with:
+          path: release/win/*/TermDesk-*-windows-x64.zip
+          archive: false
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: package
+    needs: installer
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
