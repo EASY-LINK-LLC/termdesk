@@ -42,9 +42,9 @@ func newServiceTest(t *testing.T) *serviceTest {
 	if os.Getenv("TERMDESK_WAILS_SERVICE_TEST") != "1" {
 		t.Skip("build the Wails preview and enable TERMDESK_WAILS_SERVICE_TEST")
 	}
-	base := "../../release/wails/preview/mac-arm64/TermDesk Wails.app/Contents/Resources"
+	base := "../../release/wails/native/mac-arm64/TermDesk Wails.app/Contents/Resources"
 	if runtime.GOOS == "windows" {
-		base = "../../release/wails/preview/windows-x64/resources"
+		base = "../../release/wails/native/windows-x64/resources"
 	}
 	root, err := filepath.Abs(base)
 	if err != nil {
@@ -218,7 +218,8 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 	}
 	h := newServiceTest(t)
 	password := uniqueID()
-	h.must("security:setup", uniqueID(), 5)
+	workspaceSecret := uniqueID()
+	h.must("security:setup", workspaceSecret, 5)
 	_, raw, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -363,12 +364,13 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		id := decode[string](t, h.must("ssh:create", host, mode))
 		h.must("ssh:connect", id, auth)
 		h.until(id, func(e serviceEvent) bool { return e.State == "connected" })
-		if test.auth == "password" {
-			h.waitPeers(1)
-		} else {
-			h.waitPeers(0)
-		}
+		h.waitPeers(1)
 		if mode == "terminal" {
+			h.must("security:lock")
+			if h.call("ssh:write", id, "locked").Error == "" {
+				t.Fatal("accepted input while locked")
+			}
+			h.must("security:unlock", workspaceSecret)
 			h.must("ssh:resize", id, 99, 32)
 			h.must("ssh:write", id, "终端回显")
 			h.until(id, func(e serviceEvent) bool {
@@ -392,6 +394,56 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		} else {
 			local := decode[struct{ Token string }](t, h.must("files:choose"))
 			listing := decode[struct{ Path string }](t, h.must("files:remote", id, remote))
+			dropID := decode[string](t, h.must("drop:begin", "ssh", id))
+			if h.call("drop:create", dropID, "../outside", false).Error == "" {
+				t.Fatal("traversal accepted")
+			}
+			h.must("drop:create", dropID, "拖入.txt", false)
+			h.must("drop:chunk", dropID, base64.StdEncoding.EncodeToString([]byte("从文件管理器拖入")))
+			jobs := decode[struct{ Jobs []struct{ ID string } }](t, h.must("drop:finish", dropID, listing.Path))
+			if len(jobs.Jobs) != 1 {
+				t.Fatal("missing drop job")
+			}
+			h.until(jobs.Jobs[0].ID, func(e serviceEvent) bool { return e.State == "completed" })
+			if decode[string](t, h.must("files:preview-text", id, filepath.Join(listing.Path, "拖入.txt"))) != "从文件管理器拖入" {
+				t.Fatal("drop mismatch")
+			}
+			dir := "目录"
+			sub := filepath.Join(h.local, dir, "嵌套")
+			if err := os.MkdirAll(sub, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sub, "中文.txt"), []byte("回环内容"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, direction := range []string{"upload", "download"} {
+				job := object{"direction": direction, "session": id, "root": local.Token, "localDir": "", "remoteDir": listing.Path, "name": dir}
+				if direction == "download" {
+					job["localName"] = "副本"
+				}
+				transfer := decode[string](t, h.must("files:transfer", job))
+				h.until(transfer, func(e serviceEvent) bool {
+					if e.State == "failed" {
+						t.Fatal("recursive transfer", direction)
+					}
+					return e.State == "completed"
+				})
+			}
+			file := filepath.Join(listing.Path, dir, "嵌套", "中文.txt")
+			if got, err := os.ReadFile(filepath.Join(h.local, "副本", "嵌套", "中文.txt")); err != nil || string(got) != "回环内容" {
+				t.Fatal("tree mismatch")
+			}
+			if decode[string](t, h.must("files:preview-text", id, file)) != "回环内容" {
+				t.Fatal("preview mismatch")
+			}
+			h.must("files:mutate", id, "rename", file, "改名.txt")
+			h.must("files:mutate", id, "mkdir", listing.Path, "空目录")
+			if err := os.Symlink(filepath.Join(sub, "中文.txt"), file); err != nil {
+				t.Fatal(err)
+			}
+			if h.call("files:preview-text", id, file).Error == "" {
+				t.Fatal("preview followed link")
+			}
 			data := randomBytes(2<<20 + 137)
 			name := "回环测试.bin"
 			if err := os.WriteFile(filepath.Join(h.local, name), data, 0600); err != nil {
@@ -519,9 +571,9 @@ func (h *serviceTest) waitPeers(count int) {
 	h.t.Helper()
 	until := time.Now().Add(3 * time.Second)
 	for {
-		pool := &h.s.ssh
+		pool := h.s
 		pool.mu.Lock()
-		n := len(pool.peers)
+		n := len(pool.sessions)
 		pool.mu.Unlock()
 		if n == count {
 			return
@@ -613,5 +665,154 @@ func TestServiceSSHCancelHandshake(t *testing.T) {
 	conn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err = io.Copy(io.Discard, conn); err != nil {
 		t.Fatal("SSH socket remained open after close")
+	}
+}
+
+func TestServiceMergeCredentials(t *testing.T) {
+	h := newServiceTest(t)
+	if h.call("security:setup", uniqueID(), nil).Error == "" {
+		t.Fatal("invalid lock timeout")
+	}
+	original := uniqueID()
+	local := uniqueID()
+	h.must("security:setup", original, 5)
+	cred := decode[object](t, h.must("vault:generate", "fixture", uniqueID(), "fixture"))
+	id := str(cred["id"])
+	if id == "" || !bytes.Contains(h.must("vault:public", id), []byte("ssh-ed25519")) {
+		t.Fatal("key generation")
+	}
+	if h.call("vault:export-credential", id, 0, local).Error == "" {
+		t.Fatal("bad export auth accepted")
+	}
+	if !bytes.Contains(h.must("vault:export-credential", id, 0, original), []byte("OPENSSH PRIVATE KEY")) {
+		t.Fatal("credential export")
+	}
+	if bytes.Contains(h.must("vault:list"), []byte("PRIVATE KEY")) {
+		t.Fatal("credential disclosure")
+	}
+	h.must("snippets:save", object{"name": "original", "command": "pwd"})
+	token := uniqueID()
+	h.must("security:begin", "export", token)
+	h.must("database:export", token)
+	h.must("security:end", token)
+	h.s.stop()
+	h.profile = t.TempDir()
+	h.start()
+	h.must("security:setup", local, 5)
+	h.must("snippets:save", object{"name": "local", "command": "ls"})
+	token = uniqueID()
+	h.must("security:begin", "import", token)
+	h.must("database:select", token)
+	h.must("database:import", original, token)
+	h.must("security:end", token)
+	h.must("security:lock")
+	if h.call("security:unlock", original).Error == "" {
+		t.Fatal("source replaced local authentication")
+	}
+	h.must("security:unlock", local)
+	if len(decode[[]object](t, h.must("snippets:list"))) != 2 || !bytes.Contains(h.must("vault:list"), []byte(id)) {
+		t.Fatal("merge lost entries")
+	}
+	h.must("vmrack:connection")
+	if err := os.WriteFile(h.backup, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	token = uniqueID()
+	h.must("security:begin", "import", token)
+	if h.call("database:select", token).Error == "" {
+		t.Fatal("corrupt database accepted")
+	}
+	h.must("security:end", token)
+	if !bytes.Contains(h.must("vault:list"), []byte(id)) {
+		t.Fatal("corrupt backup damaged vault")
+	}
+}
+
+// Run the real PIV wire protocol and envelope crypto against the native
+// module's test-only reader. The shipped binary has no fixture mode.
+func TestServicePIV(t *testing.T) {
+	h := newServiceTest(t)
+	binary := filepath.Join(t.TempDir(), "yubikey")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	build := exec.Command("go", "test", "-mod=vendor", "-c", "-o", binary, ".")
+	build.Dir = "../../native/security"
+	if err := build.Run(); err != nil {
+		t.Fatal("build test reader", err)
+	}
+	h.s.pivCommand = func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, binary) }
+	t.Setenv("TERMDESK_TEST_PIV_DEVICE", "1")
+	old, next, token := uniqueID(), uniqueID(), uniqueID()
+	h.must("security:setup", old, 5)
+	h.must("snippets:save", object{"name": "before", "command": "pwd"})
+	original := bytes.Clone(h.s.db.Documents)
+	h.must("security:begin", "pair", token)
+	if h.call("security:pair", "backup", "备用", token).Error == "" {
+		t.Fatal("backup before primary")
+	}
+	h.must("security:pair", "primary", "主钥匙", token)
+	h.must("security:hardware", 10, old, token)
+	h.must("security:end", token)
+	if bytes.Equal(original, h.s.db.Documents) || h.s.db.Minutes != 5 {
+		t.Fatal("rotation or lock interval")
+	}
+	h.must("security:lock")
+	h.must("security:unlock", "")
+	h.must("security:begin", "manage", token)
+	h.must("security:rename-key", 1, "主钥匙改名", token)
+	h.must("security:prepare-key", "add", token)
+	t.Setenv("TERMDESK_TEST_PIV_DEVICE", "2")
+	h.must("security:register-key", token)
+	h.must("security:confirm-key", "备用", token)
+	t.Setenv("TERMDESK_TEST_PIV_DEVICE", "1")
+	h.must("security:remove-key", 1, token)
+	if h.call("security:remove-key", 2, token).Error == "" {
+		t.Fatal("last key removal")
+	}
+	h.must("security:end", token)
+	t.Setenv("TERMDESK_TEST_PIV_DEVICE", "2")
+	h.must("security:lock")
+	status := decode[object](t, h.must("security:unlock", ""))
+	if !flag(status["primaryVacant"]) || len(list(status["pairedKeys"])) != 1 {
+		t.Fatal("missing retained key")
+	}
+	h.must("security:begin", "password", token)
+	if h.call("security:password", "", next, token).Error == "" {
+		t.Fatal("missing hardware check")
+	}
+	h.must("security:verify-switch", token)
+	h.must("security:password", "", next, token)
+	h.must("security:end", token)
+	h.must("security:lock")
+	if h.call("security:unlock", old).Error == "" {
+		t.Fatal("obsolete password accepted")
+	}
+	h.must("security:unlock", next)
+	if !bytes.Contains(h.must("snippets:list"), []byte("before")) {
+		t.Fatal("lost encrypted data")
+	}
+}
+
+func TestLateTouchAndCooldown(t *testing.T) {
+	s := &service{ctx: context.Background(), windows: map[int]*workspaceWindow{1: newWindow()}, event: func(packet, []byte) {}}
+	s.mu.Lock()
+	_, err := s.withDevice(1, "paired", func(d *prompt) (any, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, err := s.deviceReply(1, "security:cancel", params{encode(d.id)}); err != nil {
+			t.Fatal(err)
+		}
+		return true, nil
+	})
+	defer s.mu.Unlock()
+	if err != presented {
+		t.Fatal("late touch accepted")
+	}
+	deadline := s.hardware.cooldown
+	s.endTask()
+	_, err = s.withDevice(1, "fido", func(*prompt) (any, error) { t.Fatal("cooldown bypassed"); return nil, nil })
+	if err != presented || deadline != s.hardware.cooldown || time.Until(deadline) > 15*time.Second || time.Until(deadline) < 14*time.Second {
+		t.Fatal("shared cooldown")
 	}
 }

@@ -67,7 +67,7 @@ func (b *Bridge) stop() { b.mu.Lock(); defer b.mu.Unlock(); b.lock() }
 type params []json.RawMessage
 
 func arg[T any](p params, i int) (v T) {
-	if i < len(p) {
+	if i >= 0 && i < len(p) {
 		if json.Unmarshal(p[i], &v) != nil {
 			var zero T
 			return zero

@@ -1,0 +1,819 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+	"unicode/utf16"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type prompt struct {
+	w      int
+	id     string
+	ctx    context.Context
+	cancel context.CancelFunc
+	reply  chan object
+}
+type hardwareState struct {
+	role     string
+	removal  int
+	cooldown time.Time
+	active   *prompt
+	keys     []any
+	names    []string
+	target   string
+	pending  object
+	approved bool
+	until    time.Time
+}
+
+func (h *hardwareState) reset() {
+	if h.active != nil {
+		h.active.cancel()
+	}
+	*h = hardwareState{cooldown: h.cooldown}
+}
+
+var presented = errors.New("TERMDESK_YUBIKEY_ERROR_PRESENTED")
+var keyError = errors.New("YubiKey 操作未完成，请检查钥匙和运行组件")
+
+func (s *service) deviceReply(w int, ch string, p params) (any, error) {
+	d := s.hardware.active
+	if d == nil || d.w != w || d.id != param(p, 0) {
+		return nil, invalid
+	}
+	if ch == "security:cancel" {
+		if time.Now().After(s.hardware.cooldown) {
+			s.hardware.cooldown = time.Now().Add(15 * time.Second)
+		}
+		d.cancel()
+		return nil, nil
+	}
+	v := arg[object](p, 1)
+	if ch == "security:select-device" {
+		v = object{"serial": arg[int](p, 1)}
+	}
+	select {
+	case d.reply <- v:
+		return nil, nil
+	default:
+		return nil, invalid
+	}
+}
+func (s *service) prompt(d *prompt, stage string, fields object) {
+	fields["stage"] = stage
+	fields["id"] = d.id
+	s.emit(d.w, "security:yubikey-prompt", fields)
+}
+
+// Wait outside the workspace mutex so cancellation, system lock and device
+// choice remain live. Never accept a late touch for a new workspace epoch.
+func (s *service) withDevice(w int, role string, fn func(*prompt) (any, error)) (any, error) {
+	if time.Now().Before(s.hardware.cooldown) {
+		s.emit(w, "security:yubikey-prompt", object{"stage": "cooldown", "until": s.hardware.cooldown.UnixMilli()})
+		return nil, presented
+	}
+	if s.hardware.active != nil {
+		return nil, errors.New("另一项 YubiKey 操作正在进行")
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 180*time.Second)
+	defer cancel()
+	d := &prompt{w, uniqueID(), ctx, cancel, make(chan object, 1)}
+	s.hardware.active = d
+	epoch := s.epoch
+	fields := object{"role": role}
+	if role == "removal" {
+		fields["removalSerial"] = s.hardware.removal
+	}
+	s.prompt(d, "insert", fields)
+	s.mu.Unlock()
+	result, err := fn(d)
+	s.mu.Lock()
+	if s.hardware.active == d {
+		s.hardware.active = nil
+	}
+	if epoch != s.epoch || ctx.Err() == context.Canceled || s.windows[w] == nil {
+		s.prompt(d, "closed", object{})
+		return nil, presented
+	}
+	if err != nil || ctx.Err() != nil {
+		s.prompt(d, "failed", object{"message": keyError.Error()})
+		return nil, presented
+	}
+	s.prompt(d, "closed", object{})
+	return result, nil
+}
+func (s *service) helper(ctx context.Context, request object, fido bool, d *prompt) (any, error) {
+	return s.runDevice(ctx, request, fido, d, nil)
+}
+func (s *service) runDevice(ctx context.Context, request object, fido bool, d *prompt, touch func()) (any, error) {
+	cmd := s.pivCommand(ctx)
+	if fido {
+		root := filepath.Join(s.root, "fido2")
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(ctx, filepath.Join(root, "termdesk-yubikey.exe"), "--client")
+		} else {
+			python := "/opt/homebrew/opt/ykman/libexec/bin/python"
+			if _, err := os.Stat(python); err != nil {
+				python = "/usr/local/opt/ykman/libexec/bin/python"
+			}
+			cmd = exec.CommandContext(ctx, python, "-I", "-B", filepath.Join(root, "credentials.py"))
+		}
+		cmd.Dir = root
+		hideService(cmd)
+	}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, keyError
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, keyError
+	}
+	progress, err := cmd.StderrPipe()
+	if err != nil || cmd.Start() != nil {
+		return nil, keyError
+	}
+	done := make(chan struct{})
+	defer func() { cmd.Process.Kill(); <-done; cmd.Wait() }()
+	go func() {
+		defer close(done)
+		r := bufio.NewScanner(progress)
+		for r.Scan() {
+			if r.Text() == "touch" && touch != nil && ctx.Err() == nil {
+				touch()
+			}
+			if d == nil || ctx.Err() != nil {
+				continue
+			}
+			switch stage := r.Text(); stage {
+			case "pair-touch-ready", "touch":
+				s.prompt(d, "touch", object{})
+			case "waiting", "connecting", "reading":
+				s.prompt(d, "fido", object{"phase": stage})
+			}
+		}
+	}()
+	send := func(v object) error { b := append(encode(v), '\n'); defer clear(b); _, err := in.Write(b); return err }
+	if send(request) != nil {
+		return nil, keyError
+	}
+	scan := bufio.NewScanner(out)
+	scan.Buffer(make([]byte, 4096), 512<<10)
+	responses := make(chan object)
+	reading, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		defer close(responses)
+		for scan.Scan() {
+			var msg object
+			if json.Unmarshal(scan.Bytes(), &msg) != nil {
+				return
+			}
+			select {
+			case responses <- msg:
+			case <-reading.Done():
+				return
+			}
+		}
+	}()
+	var choices []any
+	var replies <-chan object
+	var tick <-chan time.Time
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, keyError
+		case <-tick:
+			if send(object{"check": true}) != nil {
+				return nil, keyError
+			}
+		case v := <-replies:
+			ok := false
+			for _, n := range choices {
+				if n == v["serial"] {
+					ok = true
+				}
+			}
+			if !ok || v["action"] != request["action"] || str(v["pin"]) == "" || len(str(v["pin"])) > 63 {
+				return nil, keyError
+			}
+			fields := object{"action": v["action"], "serial": v["serial"], "pin": v["pin"]}
+			if v["action"] == "create" {
+				if strings.TrimSpace(str(v["username"])) == "" || len(str(v["username"])) > 64 || len(str(v["name"])) > 64 {
+					return nil, keyError
+				}
+				fields["username"] = v["username"]
+				fields["name"] = v["name"]
+			}
+			tick = nil
+			replies = nil
+			if send(fields) != nil {
+				return nil, keyError
+			}
+		case msg, ok := <-responses:
+			if !ok || ctx.Err() != nil {
+				return nil, keyError
+			}
+			if serials := list(msg["serials"]); serials != nil && d != nil && fido {
+				if len(serials) == 0 {
+					return nil, keyError
+				}
+				choices = serials
+				replies = d.reply
+				tick = ticker.C
+				s.prompt(d, "fido-devices", object{"serials": serials, "action": request["action"]})
+				continue
+			}
+			if msg["error"] != nil || msg["result"] == nil {
+				return nil, keyError
+			}
+			return msg["result"], nil
+		}
+	}
+}
+func (s *service) piv(w int, role string, req object) (any, error) {
+	return s.withDevice(w, role, func(d *prompt) (any, error) {
+		ctx, cancel := context.WithTimeout(d.ctx, 45*time.Second)
+		defer cancel()
+		keys := list(req["keys"])
+		pair := req["action"] == "pair"
+		choices := []object{}
+		allowed := map[int]object{}
+		for len(choices) == 0 {
+			value, err := s.helper(ctx, object{"action": "list"}, false, nil)
+			if err != nil {
+				return nil, err
+			}
+			for _, device := range list(value) {
+				dev := obj(device)
+				serial := number(dev["serial"])
+				index := -1
+				for i, x := range keys {
+					if obj(x)["serial"] == dev["serial"] && obj(x)["public"] == dev["public"] {
+						index = i
+					}
+				}
+				if pair != (index < 0) {
+					continue
+				}
+				item := object{"serial": serial}
+				if !pair {
+					if index == 0 && !flag(req["vacant"]) {
+						item["role"] = "primary"
+					} else {
+						item["role"] = "backup"
+						item["backupNumber"] = index
+						if flag(req["vacant"]) {
+							item["backupNumber"] = index + 1
+						}
+					}
+				}
+				allowed[serial] = dev
+				choices = append(choices, item)
+			}
+			if len(choices) == 0 {
+				select {
+				case <-ctx.Done():
+					return nil, keyError
+				case <-time.After(650 * time.Millisecond):
+				}
+			}
+		}
+		delete(req, "vacant")
+		if pair && len(keys) > 0 {
+			req["action"] = "pair-new"
+		}
+		var selected int
+		if len(choices) == 1 || !pair {
+			selected = number(choices[0]["serial"])
+			if !pair {
+				for _, k := range keys {
+					if n := number(obj(k)["serial"]); allowed[n] != nil {
+						selected = n
+						break
+					}
+				}
+			}
+		}
+		for {
+			fields := object{"choices": choices}
+			if selected != 0 {
+				fields["selected"] = selected
+			}
+			s.prompt(d, "devices", fields)
+			type answer struct {
+				data any
+				err  error
+			}
+			result := make(chan answer, 1)
+			attempt, stop := context.WithCancel(ctx)
+			if selected != 0 {
+				req["target"] = allowed[selected]
+				go func() { data, err := s.helper(attempt, req, false, d); result <- answer{data, err} }()
+			}
+			select {
+			case <-ctx.Done():
+				stop()
+				return nil, keyError
+			case reply := <-d.reply:
+				stop()
+				if selected != 0 {
+					<-result
+				}
+				selected = number(reply["serial"])
+				if allowed[selected] == nil {
+					return nil, invalid
+				}
+			case a := <-result:
+				stop()
+				return a.data, a.err
+			}
+		}
+	})
+}
+func authInfo(db *snapshot) object {
+	var a object
+	if db != nil {
+		json.Unmarshal(db.Auth, &a)
+	}
+	return a
+}
+func (s *service) openHardware(w int, db *snapshot) ([]byte, error) {
+	a := authInfo(db)
+	role := s.hardware.role
+	s.hardware.role = ""
+	if role == "" {
+		role = "paired"
+	}
+	r, err := s.piv(w, role, object{"action": "open", "data": a["key"], "keys": a["keys"], "aad": db.aad("hardware"), "vacant": a["primaryVacant"]})
+	if err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(str(r))
+}
+func (s *service) keyNames() ([]string, error) {
+	a := authInfo(s.db)
+	keys := list(a["keys"])
+	var names []string
+	if a["names"] != nil {
+		var item sealed
+		if json.Unmarshal(encode(a["names"]), &item) != nil {
+			return nil, invalid
+		}
+		data, err := s.db.open(s.key, item, "key-names")
+		if err != nil || json.Unmarshal(data, &names) != nil || len(names) != len(keys) {
+			return nil, invalid
+		}
+	} else {
+		for i := range keys {
+			name := "备用钥匙"
+			if i == 0 {
+				name = "主钥匙"
+			}
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+func (s *service) keyStatus(out object) {
+	a := authInfo(s.db)
+	names, err := s.keyNames()
+	if err != nil {
+		return
+	}
+	keys := []object{}
+	for i, x := range list(a["keys"]) {
+		keys = append(keys, object{"serial": obj(x)["serial"], "name": names[i]})
+	}
+	out["primaryVacant"] = flag(a["primaryVacant"])
+	out["pairedKeys"] = keys
+}
+func (s *service) saveHardware(keys []any, names []string, vacant bool, minutes int) error {
+	if len(keys) < 1 || len(names) != len(keys) || !validMinutes(minutes) {
+		return invalid
+	}
+	db := snapshot{Version: 1, ID: uniqueID(), Minutes: minutes, Documents: encode(object{})}
+	key := randomBytes(32)
+	defer clear(key)
+	if s.db != nil {
+		if s.key == nil {
+			return locked
+		}
+		db = *s.db
+	}
+	previous := len(list(authInfo(s.db)["keys"]))
+	if len(keys) > max(9, previous) {
+		return invalid
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	wrap, err := s.helper(ctx, object{"action": "seal", "keys": keys, "data": key, "aad": db.aad("hardware"), "previousCount": previous}, false, nil)
+	if err != nil {
+		return err
+	}
+	item, err := db.seal(key, encode(names), "key-names")
+	if err != nil {
+		return err
+	}
+	a := object{"mode": "yubikey", "keys": keys, "names": item, "key": wrap}
+	if vacant {
+		a["primaryVacant"] = true
+	}
+	db.Auth = encode(a)
+	if err = s.rotate(db, key); err != nil {
+		return err
+	}
+	s.resetTimer()
+	s.notifyState()
+	return nil
+}
+func (s *service) manageKeys(w int, ch string, p params) (any, error) {
+	h := &s.hardware
+	auth := authInfo(s.db)
+	keys := list(auth["keys"])
+	vacant := flag(auth["primaryVacant"])
+	if s.db != nil && s.key == nil {
+		return nil, locked
+	}
+	name := strings.TrimSpace(param(p, 1))
+	if ch == "security:confirm-key" {
+		name = strings.TrimSpace(param(p, 0))
+	}
+	if ch == "security:confirm-key" || ch == "security:rename-key" || ch == "security:pair" {
+		if name == "" || len(utf16.Encode([]rune(name))) > 40 || strings.IndexFunc(name, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+			return nil, invalid
+		}
+	}
+	if ch == "security:pair" {
+		if len(h.keys) >= 9 || len(keys) > 0 || (len(h.keys) == 0 && param(p, 0) != "primary") || (len(h.keys) > 0 && param(p, 0) != "backup") {
+			return nil, invalid
+		}
+		key, err := s.piv(w, param(p, 0), object{"action": "pair", "keys": h.keys})
+		if err != nil {
+			return nil, err
+		}
+		h.keys = append(h.keys, key)
+		h.names = append(h.names, name)
+		return obj(key)["serial"], nil
+	}
+	if ch == "security:hardware" {
+		if s.db != nil {
+			if s.db.mode() != "password" {
+				return nil, invalid
+			}
+			key, err := s.authorize(w, s.db, param(p, 1))
+			clear(key)
+			if err != nil {
+				return nil, err
+			}
+		}
+		minutes := arg[int](p, 0)
+		if s.db != nil {
+			minutes = s.db.Minutes
+		}
+		if err := s.saveHardware(h.keys, h.names, false, minutes); err != nil {
+			return nil, err
+		}
+		return s.status(w), nil
+	}
+	if len(keys) == 0 {
+		return nil, invalid
+	}
+	names, err := s.keyNames()
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	for i, v := range keys {
+		if number(obj(v)["serial"]) == arg[int](p, 0) {
+			idx = i
+		}
+	}
+	switch ch {
+	case "security:verify-switch", "security:prepare-key", "security:remove-key":
+		if ch == "security:remove-key" {
+			if idx < 0 || len(keys) < 2 {
+				return nil, errors.New("至少保留一把钥匙")
+			}
+			h.role = "removal"
+			h.removal = arg[int](p, 0)
+		} else if ch == "security:prepare-key" {
+			if len(keys) >= 9 || param(p, 0) != "add" && param(p, 0) != "addPrimary" || param(p, 0) == "addPrimary" && !vacant {
+				return nil, invalid
+			}
+			h.role = "original"
+		}
+		db := s.db
+		key, err := s.authorize(w, db, "")
+		clear(key)
+		if err != nil {
+			return nil, err
+		}
+		if s.db != db {
+			return nil, keyError
+		}
+		if ch == "security:remove-key" {
+			if idx < 0 || len(keys) < 2 {
+				return nil, invalid
+			}
+			return nil, s.saveHardware(append(keys[:idx], keys[idx+1:]...), append(names[:idx], names[idx+1:]...), vacant || idx == 0, db.Minutes)
+		}
+		h.approved = ch == "security:verify-switch"
+		h.target = param(p, 0)
+		h.until = time.Now().Add(time.Minute)
+		h.pending = nil
+		return nil, nil
+	case "security:register-key":
+		if h.target != "add" && h.target != "addPrimary" || len(keys) >= 9 || time.Now().After(h.until) {
+			return nil, invalid
+		}
+		role := "new-backup"
+		if h.target == "addPrimary" {
+			role = "new-primary"
+		}
+		k, err := s.piv(w, role, object{"action": "pair", "keys": keys})
+		if err != nil {
+			return nil, err
+		}
+		h.pending = obj(k)
+		return h.pending["serial"], nil
+	case "security:confirm-key":
+		if h.pending == nil || time.Now().After(h.until) {
+			return nil, invalid
+		}
+		if h.target == "addPrimary" && vacant {
+			keys = append([]any{h.pending}, keys...)
+			names = append([]string{name}, names...)
+			vacant = false
+		} else {
+			keys = append(keys, h.pending)
+			names = append(names, name)
+		}
+		h.pending = nil
+		h.target = ""
+	case "security:rename-key":
+		if idx < 0 {
+			return nil, invalid
+		}
+		names[idx] = name
+	default:
+		return nil, unsupported
+	}
+	return nil, s.saveHardware(keys, names, vacant, s.db.Minutes)
+}
+func (s *service) fido(w int, ch string, p params) (any, error) {
+	if ch == "fido:pin" {
+		return s.deviceReply(w, ch, p)
+	}
+	doc, err := s.read(fidoDoc, object{"version": 1, "entries": []any{}})
+	if err != nil {
+		return nil, err
+	}
+	entries := list(doc["entries"])
+	switch ch {
+	case "fido:list":
+		out := []object{}
+		for _, v := range entries {
+			x := obj(v)
+			delete(x, "handle")
+			delete(x, "deviceSerial")
+			delete(x, "requiresPin")
+			out = append(out, x)
+		}
+		return out, nil
+	case "fido:remove-local":
+		id := param(p, 0)
+		if entry(entries, "id", id) == nil {
+			return false, nil
+		}
+		origin := s.db
+		item := entry(entries, "id", id)
+		if !s.confirm(w, "从 TermDesk 移除这条凭据？", str(item["name"])+"\n仅移除当前工作区的记录。钥匙上的凭据会保留，再次读取钥匙可恢复。") {
+			return false, nil
+		}
+		if s.db != origin {
+			return nil, invalid
+		}
+		v, err := s.vault()
+		if err != nil {
+			return nil, err
+		}
+		bindings := []any{}
+		ref := "fido:" + id
+		for _, row := range list(v["bindings"]) {
+			b := obj(row)
+			ids := []any{}
+			for _, key := range list(b["alternates"]) {
+				if key != ref {
+					ids = append(ids, key)
+				}
+			}
+			if b["credential"] == ref {
+				if len(ids) == 0 {
+					continue
+				}
+				b["credential"] = ids[0]
+				ids = ids[1:]
+			}
+			if len(ids) > 0 {
+				b["alternates"] = ids
+			} else {
+				delete(b, "alternates")
+			}
+			bindings = append(bindings, b)
+		}
+		v["bindings"] = bindings
+		doc["entries"] = without(entries, "id", id)
+		if err = s.writeDocuments(map[string]object{fidoDoc: doc, vaultDoc: v}); err != nil {
+			return nil, err
+		}
+		s.broadcast("vault:changed")
+		return true, nil
+	case "fido:manage":
+		action := param(p, 0)
+		if action != "read" && action != "create" {
+			return nil, invalid
+		}
+		result, err := s.withDevice(w, "fido", func(d *prompt) (any, error) { return s.helper(d.ctx, object{"action": action}, true, d) })
+		if err != nil {
+			return nil, err
+		}
+		latest, err := s.read(fidoDoc, object{"version": 1, "entries": []any{}})
+		if err != nil {
+			return nil, err
+		}
+		raw, err := rule("rememberFido", object{"previous": latest, "entries": obj(result)["entries"]})
+		var next object
+		if err != nil || json.Unmarshal(raw, &next) != nil || s.write(fidoDoc, next) != nil {
+			return nil, errors.New("数据库保存失败，请重新读取钥匙")
+		}
+		s.broadcast("vault:changed")
+		return nil, nil
+	}
+	return nil, unsupported
+}
+
+type securitySigner struct {
+	c          *connection
+	pub        ssh.PublicKey
+	credential object
+	matchedPIN []byte
+	parent     context.Context
+}
+
+func (k *securitySigner) PublicKey() ssh.PublicKey { return k.pub }
+func (k *securitySigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
+	if k.parent != nil {
+		return k.sign(k.parent, data)
+	}
+	return k.sign(k.c.ctx, data)
+}
+func (k *securitySigner) sign(parent context.Context, data []byte) (*ssh.Signature, error) {
+	c := k.c
+	hash := sha256.Sum256(data)
+	e := k.credential
+	req := object{"action": "sign", "id": e["id"], "application": e["application"], "handle": e["handle"], "publicKey": e["publicKey"], "challenge": hash[:]}
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
+	defer cancel()
+	c.authStage("等待插入 YubiKey")
+	defer func() { clear(k.matchedPIN); k.matchedPIN = nil }()
+	if len(k.matchedPIN) > 0 {
+		req["pin"] = string(k.matchedPIN)
+	} else if flag(e["requiresPin"]) {
+		ready, err := c.s.helper(ctx, object{"action": "detect"}, true, nil)
+		if err != nil || !flag(obj(ready)["deviceReady"]) {
+			return nil, keyError
+		}
+		pin, err := c.requestPin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req["pin"] = pin
+	}
+	result, err := c.deviceRequest(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(str(result["signature"]))
+	if err != nil || len(raw) > 90 {
+		return nil, keyError
+	}
+	return checkedSignature(k.pub, raw, data, req["pin"] != nil)
+}
+func (c *connection) authStage(msg string) {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if c.ctx.Err() == nil && c.state != "connected" {
+		c.status("authenticating", msg)
+	} else if c.ctx.Err() == nil {
+		stage := "insert"
+		if msg == "等待触摸 YubiKey" {
+			stage = "touch"
+		}
+		c.event(object{"type": "elevation", "stage": stage})
+	}
+}
+func (c *connection) requestPin(ctx context.Context) (string, error) {
+	c.s.mu.Lock()
+	if c.ctx.Err() != nil || c.waitingPin {
+		c.s.mu.Unlock()
+		return "", keyError
+	}
+	c.pin = make(chan string, 1)
+	pinChannel := c.pin
+	c.waitingPin = true
+	if c.state == "connected" {
+		c.event(object{"type": "elevation", "stage": "pin"})
+	} else {
+		c.status("authenticating", "请输入 YubiKey 的 FIDO2 PIN")
+		c.event(object{"type": "fido-pin"})
+	}
+	c.s.mu.Unlock()
+	defer func() { c.s.mu.Lock(); c.waitingPin = false; c.s.mu.Unlock() }()
+	select {
+	case pin := <-pinChannel:
+		return pin, nil
+	case <-ctx.Done():
+		return "", keyError
+	}
+}
+func (c *connection) deviceRequest(ctx context.Context, req object) (object, error) {
+	for i := 0; i < 2; i++ {
+		answer, err := c.s.runDevice(ctx, req, true, nil, func() { c.authStage("等待触摸 YubiKey") })
+		if err != nil {
+			return nil, err
+		}
+		if !flag(obj(answer)["pinRequired"]) {
+			return obj(answer), nil
+		}
+		if req["pin"] != nil {
+			return nil, keyError
+		}
+		pin, err := c.requestPin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		req["pin"] = pin
+	}
+	return nil, keyError
+}
+func (c *connection) selectDevice(entries []any) ([]ssh.Signer, error) {
+	return c.selectDeviceContext(c.ctx, entries)
+}
+func (c *connection) selectDeviceContext(ctx context.Context, entries []any) ([]ssh.Signer, error) {
+	e := obj(entries[0])
+	var pin []byte
+	if len(entries) > 1 {
+		c.authStage("等待插入 YubiKey")
+		candidates := []object{}
+		for _, v := range entries {
+			x := object{}
+			for _, key := range []string{"id", "handle", "application", "requiresPin", "deviceSerial"} {
+				if val := obj(v)[key]; val != nil {
+					x[key] = val
+				}
+			}
+			candidates = append(candidates, x)
+		}
+		req := object{"action": "match", "candidates": candidates}
+		result, err := c.deviceRequest(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		e = entry(entries, "id", str(result["matched"]))
+		pin = []byte(str(req["pin"]))
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(str(e["publicKey"])))
+	if err != nil || !strings.HasPrefix(pub.Type(), "sk-") {
+		clear(pin)
+		return nil, keyError
+	}
+	return []ssh.Signer{&securitySigner{c: c, pub: pub, credential: e, matchedPIN: pin}}, nil
+}
+func checkedSignature(pub ssh.PublicKey, raw, data []byte, requireUV bool) (*ssh.Signature, error) {
+	if len(raw) <= 5 || raw[len(raw)-5]&1 == 0 || requireUV && raw[len(raw)-5]&4 == 0 {
+		return nil, keyError
+	}
+	sig := &ssh.Signature{Format: pub.Type(), Blob: bytes.Clone(raw[:len(raw)-5]), Rest: bytes.Clone(raw[len(raw)-5:])}
+	if pub.Verify(data, sig) != nil {
+		return nil, keyError
+	}
+	return sig, nil
+}

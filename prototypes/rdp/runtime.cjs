@@ -115,10 +115,10 @@ const messages = {
   'argv-not-supported': '原生 RDP 后端不接受命令行连接参数。',
   'native-ui-failure': 'Windows RDP 控件界面发生错误。'
 }
-function info() { return { platform: process.platform, floatingControls: Boolean(controls && !controls.inline), backend: process.platform === 'win32' ? 'Microsoft RDP' : 'FreeRDP', rendering: process.platform === 'win32' ? 'native' : 'frames', available: supported && existsSync(helperFile), reason: supported && existsSync(helperFile) ? undefined : messages['backend-unavailable'], versions: { electron: process.versions.electron } } }
+function info() { return { platform: process.platform, floatingControls: Boolean(controls), backend: process.platform === 'win32' ? 'Microsoft RDP' : 'FreeRDP', rendering: process.platform === 'win32' ? 'native' : 'frames', available: supported && existsSync(helperFile), reason: supported && existsSync(helperFile) ? undefined : messages['backend-unavailable'], versions: { electron: process.versions.electron } } }
 function emit(event) { if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) notify(event) }
 function find(id) { if (typeof id !== 'string' || !sessions.has(id)) throw new Error('unknown-session'); return sessions.get(id) }
-function displayed(session) { return selectedSessionId === session.id && !suspended && !ownerHidden && (!obstructed || (controls && !controls.inline && session.state === 'connected')) && session.visible && window && !window.isDestroyed() && !window.isMinimized() }
+function displayed(session) { return selectedSessionId === session.id && !suspended && !ownerHidden && (!obstructed || (controls && session.state === 'connected')) && session.visible && window && !window.isDestroyed() && !window.isMinimized() }
 function active(session) { return !obstructed && displayed(session) }
 function workspaceFocused(session) {
   return window.isFocused() || Boolean(controls && session.desktopFocused && active(session))
@@ -143,8 +143,7 @@ function nativeRect(session) {
   if (window.isDestroyed()) return session.rect
   const factor = screen.getDisplayMatching(window.getBounds()).scaleFactor
   if (process.platform === 'darwin') return { ...session.rect, scaleFactor: factor }
-  const rect = controls?.inline ? controls.fit(session.rect, session.inlineOverlays) : session.rect
-  return Object.fromEntries(Object.entries(rect).map(([key, value]) => [key, ['width', 'height'].includes(key) ? Math.max(1, Math.round(value * factor)) : Math.round(value * factor)]))
+  return Object.fromEntries(Object.entries(session.rect).map(([key, value]) => [key, ['width', 'height'].includes(key) ? Math.max(1, Math.round(value * factor)) : Math.round(value * factor)]))
 }
 // Focus and popup layout are independent of the native desktop. Only send
 // a Windows surface update when the effective host geometry/visibility changes.
@@ -568,7 +567,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     if (!info().available) throw new Error('backend-unavailable')
     if (sessions.size >= 4) throw new Error('session-limit')
     const request = connectRequest(value)
-    const child = (controls?.spawn || spawn)(helperFile, [], { cwd: join(helperFile, '..'), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...(helperTemp ? { TEMP: helperTemp, TMP: helperTemp } : {}), WLOG_LEVEL: 'ERROR' } })
+    const child = spawn(helperFile, [], { cwd: join(helperFile, '..'), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...(helperTemp ? { TEMP: helperTemp, TMP: helperTemp } : {}), WLOG_LEVEL: 'ERROR' } })
     children.add(child)
     const id = randomUUID(), rect = { x: 0, y: 48, width: 1, height: 1 }
     const session = { id, child, rect, host: request.host, port: request.port, endpoint: `${request.host}:${request.port}`, desktop: { width: request.width, height: request.height }, visible: false, focused: false, closing: false, pendingFrame: null, state: 'connecting', eventsThisSecond: 0, eventSecond: 0 }
@@ -647,7 +646,6 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
         session.surface = { width, height, fullscreen, rect: bounds.rect }
       }
     }
-    if (controls?.inline) session.inlineOverlays = bounds.overlays
     const startupCovered = !floating && session.state === 'connecting' && bounds.overlays?.some(box =>
       box.x === 0 && box.y === 0 && box.width === bounds.rect.width && box.height === bounds.rect.height)
     if (!bounds.visible && fullscreenSession === session.id && !window.isMinimized()) restoreSessionWindow()
@@ -800,7 +798,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
         if (value) {
           session.certAbort?.abort()
           session.inputCaptured = false
-          if (!controls || controls.inline || session.state !== 'connected') hide(session)
+          if (!controls || session.state !== 'connected') hide(session)
         }
         applyBounds(session)
       }

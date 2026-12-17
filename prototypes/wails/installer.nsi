@@ -6,7 +6,7 @@ Unicode true
 !define SERVICE "resources\fido2\termdesk-yubikey.exe"
 !define REGKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\TermDeskWails"
 Name "${APP}"
-OutFile "../../release/wails/preview/TermDesk-Wails-windows-x64-setup.exe"
+OutFile "../../release/wails/native/TermDesk-Wails-windows-x64-setup.exe"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
@@ -45,10 +45,10 @@ Section
   !insertmacro stopService
   SetOutPath "$INSTDIR"
   SetOverwrite on
-  File "../../release/wails/preview/windows-x64/TermDeskWails.exe"
+  File "../../release/wails/native/windows-x64/TermDeskWails.exe"
   ; No previous private runtime file may survive a service update.
   RMDir /r "$INSTDIR\resources"
-  File /r "../../release/wails/preview/windows-x64/resources"
+  File /r "../../release/wails/native/windows-x64/resources"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${REGKEY}" "DisplayName" "${APP}"
   WriteRegStr HKLM "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'

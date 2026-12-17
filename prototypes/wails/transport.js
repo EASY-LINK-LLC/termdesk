@@ -1,3 +1,5 @@
+import {drop,registerFile} from './drop.js'
+import {windowsCaption} from './caption.js'
 import { Call, Events } from '/wails/runtime.js'
 
 // Serialise before returning. The original renderer clears credential objects
@@ -5,6 +7,7 @@ import { Call, Events } from '/wails/runtime.js'
 const subscriptions = new Map()
 const writes = new Map()
 function invoke(channel, ...args) {
+  if(channel==='files:upload-dropped'||channel==='rdp:drop-files')return drop(invoke,channel,args)
   const payload = JSON.stringify(args)
   const missing = args.flatMap((arg,index)=>arg===undefined?[index]:[])
   const call = () => Call.ByName('main.Desktop.Invoke',channel,payload,missing)
@@ -25,7 +28,7 @@ export const ipcRenderer = {
   invoke,
   send(channel, ...args) { void invoke(channel,...args).catch(()=>{}) },
   sendSync(channel, value) {
-    if(channel === 'files:native-drag-available') return false
+    if(channel === 'files:native-drag-available') return process.platform==='darwin'
     if(channel === 'settings:terminal'){
       if(value !== undefined) localStorage.setItem('lab-theme',value)
       return localStorage.getItem('lab-theme')
@@ -35,6 +38,9 @@ export const ipcRenderer = {
   on(channel, listener) {
     const off = Events.On('td:'+channel, event => {
       const args=event.data
+      if(channel==='serial:event' && args[0]?.type==='data'){
+        args[0].data=Uint8Array.from(atob(args[0].data), c=>c.charCodeAt(0))
+      }
       if(channel==='rdp:event' && args[0]?.type==='frame'){
         const frame=args[0].frame
         if(typeof frame.data!=='string')return
@@ -57,9 +63,8 @@ export const ipcRenderer = {
 }
 export const contextBridge = {
   exposeInMainWorld(key, api) {
-    // Use the OS title bar on Windows until overlay hit-testing is validated.
-    delete api.window.setTitleBarColors
+    if(process.platform==='win32')api.window.setTitleBarColors=windowsCaption()
     Object.defineProperty(window,key,{value:api})
   }
 }
-export const webUtils = {getPathForFile(){ return '' }}
+export const webUtils = {getPathForFile:registerFile}

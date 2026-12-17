@@ -1,3 +1,5 @@
+import "./rules.mjs"
+import {audit} from './audit.mjs'
 // Only this build resolves the real preload's Electron imports to Wails.
 import { build } from 'vite'
 import { buildService } from './service/build.mjs'
@@ -30,7 +32,8 @@ await build({
   build:{outDir:resolve(cwd,'assets/dist'),emptyOutDir:true, target:'safari15',
     license:{fileName:'licenses/renderer.md'},rollupOptions:{external:['/wails/runtime.js']}}
 })
-const base=resolve(root,'release/wails/preview')
+copyFileSync(resolve(root,'src/main/security-resources.json'),resolve(cwd,'assets/security-resources.json'))
+const base=resolve(root,'release/wails/native')
 mkdirSync(base,{recursive:true})
 const destination=resolve(base,mac?'mac-arm64':'windows-x64')
 const out=mkdtempSync(resolve(base,'.build-'))
@@ -60,6 +63,7 @@ if(mac){
 }else{
   await buildService(target,resolve(out,'resources'))
 }
+audit(out)
 // Publish only complete builds. Replacing in place can leave stale helpers
 // behind and fails for read-only third-party license files on macOS.
 const previous=out+'-previous'

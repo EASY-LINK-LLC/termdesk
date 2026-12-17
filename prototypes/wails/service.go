@@ -1,12 +1,9 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,221 +13,317 @@ import (
 	"time"
 )
 
-const unavailable = "桌面服务已断开，请退出后重新打开"
-
+type object = map[string]any
 type packet struct {
-	ID      uint64          `json:"id"`
-	Window  int             `json:"window"`
-	Event   string          `json:"event"`
-	Native  string          `json:"native"`
-	Title   string          `json:"title"`
-	Args    json.RawMessage `json:"args"`
-	Options json.RawMessage `json:"options"`
-	Value   json.RawMessage `json:"value"`
-	Error   string          `json:"error"`
-	Bytes   int             `json:"bytes"`
+	Window               int
+	Event, Native, Title string
+	Args, Options        json.RawMessage
+}
+type workspaceWindow struct {
+	drop                *droppedFiles
+	temp                []string
+	pending             json.RawMessage
+	calls               map[string]context.CancelFunc
+	geometry, bootstrap object
+	keyFiles            map[string][]byte
+	roots               map[string]string
+	backup              *snapshot
 }
 type service struct {
-	ssh         sshPool
-	relay       helperPool
-	cmd         *exec.Cmd
-	input       io.WriteCloser
-	writer      sync.Mutex
-	mu          sync.Mutex
-	next        uint64
-	calls       map[uint64]chan result
-	ready, done chan struct{}
-	event       func(packet, []byte)
-	native      func(packet) (any, error)
+	portalBusy      bool
+	mu              sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	root, profile   string
+	event           func(packet, []byte)
+	native          func(packet) (any, error)
+	windows         map[int]*workspaceWindow
+	next            int
+	db              *snapshot
+	key             []byte
+	revision, epoch int
+	timer           *time.Timer
+	deadline        time.Time
+	task            string
+	token           string
+	owner           int
+	hardware        hardwareState
+	pivCommand      func(context.Context) *exec.Cmd
+	sessions        map[string]*connection
+	transfers       map[string]*transfer
+	desktops        map[string]*remoteDesktop
+	serials         map[string]*serialPort
 }
 
-func launch(root, profile string, event func(packet, []byte), native func(packet) (any, error)) (*service, error) {
-	name := "node"
-	if runtime.GOOS == "windows" {
-		name = "node.exe"
+const unavailable = "桌面服务不可用，请检查程序文件"
+
+var locked = errors.New("请先解锁工作区")
+var unsupported = errors.New("此功能尚未迁移，请使用 Electron 版")
+
+func encode(v any) json.RawMessage { data, _ := json.Marshal(v); return data }
+func obj(v any) object             { m, _ := v.(object); return m }
+func str(v any) string             { x, _ := v.(string); return x }
+func flag(v any) bool              { x, _ := v.(bool); return x }
+func number(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
 	}
-	cmd := exec.Command(filepath.Join(root, "runtime", name), "--no-warnings", "--no-global-search-paths", filepath.Join(root, "out", "main", "index.mjs"), profile)
-	cmd.Dir = root
-	// Do not inherit Node injection options, debugger flags or development URLs.
-	for _, k := range []string{"HOME", "USER", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "SystemDrive", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "PATH", "SSH_AUTH_SOCK"} {
-		if v := os.Getenv(k); v != "" {
-			cmd.Env = append(cmd.Env, k+"="+v)
+	return 0
+}
+func list(v any) []any             { x, _ := v.([]any); return x }
+func param(p params, i int) string { return arg[string](p, i) }
+func newWindow() *workspaceWindow {
+	return &workspaceWindow{roots: map[string]string{}, keyFiles: map[string][]byte{}}
+}
+func launch(root, profile string, event func(packet, []byte), native func(packet) (any, error)) (*service, error) {
+	if err := os.MkdirAll(profile, 0700); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &service{ctx: ctx, cancel: cancel, root: root, profile: profile, event: event, native: native, windows: map[int]*workspaceWindow{1: newWindow()}, next: 1, sessions: map[string]*connection{}, transfers: map[string]*transfer{}, desktops: map[string]*remoteDesktop{}, serials: map[string]*serialPort{}}
+	s.pivCommand = func(ctx context.Context) *exec.Cmd { return s.secureCommand(ctx) }
+	if err := s.verifyResources(); err != nil {
+		cancel()
+		return nil, err
+	}
+	if _, err := os.Lstat(s.databaseFile()); !os.IsNotExist(err) {
+		s.db, err = s.readBackup(s.databaseFile())
+		if err != nil {
+			cancel()
+			return nil, err
 		}
 	}
-	hideService(cmd)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err = cmd.Start(); err != nil {
-		return nil, err
-	}
-	s := &service{cmd: cmd, input: stdin, ready: make(chan struct{}), done: make(chan struct{}), calls: make(map[uint64]chan result), event: event, native: native}
-	go func() {
-		s.read(out)
-		s.ssh.stop()
-		s.relay.stop()
-		stdin.Close()
-		cmd.Wait()
-		close(s.done)
-	}()
 	return s, nil
 }
-
-func (s *service) send(v any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	s.writer.Lock()
-	defer s.writer.Unlock()
-	_, err = s.input.Write(append(raw, '\n'))
-	return err
+func (s *service) databaseFile() string       { return filepath.Join(s.profile, "termdesk.db") }
+func (s *service) wait(context.Context) error { return s.ctx.Err() }
+func (s *service) emit(w int, name string, args ...any) {
+	s.event(packet{Window: w, Event: name, Args: encode(args)}, nil)
 }
-
-func (s *service) read(out io.Reader) {
-	rd := bufio.NewReaderSize(out, 64<<10)
-	var once sync.Once
-	for {
-		var line []byte
-		for {
-			part, err := rd.ReadSlice('\n')
-			if len(line)+len(part) > 128<<20 {
-				s.cmd.Process.Kill()
-				return
-			}
-			line = append(line, part...)
-			if err == nil {
-				break
-			}
-			if err != bufio.ErrBufferFull {
-				return
-			}
-		}
-		var p packet
-		if json.Unmarshal(line, &p) != nil || p.Bytes < 0 || p.Bytes > 64<<20 || p.Bytes != 0 && p.Event != "rdp:event" {
-			s.cmd.Process.Kill()
-			return
-		}
-		var frame []byte
-		if p.Bytes > 0 {
-			frame = make([]byte, p.Bytes)
-			if _, err := io.ReadFull(rd, frame); err != nil {
-				return
-			}
-		}
-		switch {
-		case p.Event != "":
-			if p.Event == "ready" && p.Window == 1 {
-				once.Do(func() { close(s.ready) })
-			}
-			s.event(p, frame)
-		case strings.HasPrefix(p.Native, "ssh-"):
-			s.dispatchSSH(p)
-		case p.Native != "":
-			go s.respond(p)
-		default:
-			s.mu.Lock()
-			ch := s.calls[p.ID]
-			s.mu.Unlock()
-			if ch != nil {
-				r := result{Error: p.Error}
-				if len(p.Value) > 0 {
-					r.Value = p.Value
-				}
-				ch <- r
-			}
-		}
+func (s *service) broadcast(name string, args ...any) {
+	for w := range s.windows {
+		s.emit(w, name, args...)
 	}
 }
-func (s *service) respond(p packet) {
-	var value any
-	var err error
-	if strings.HasPrefix(p.Native, "fido-") || strings.HasPrefix(p.Native, "rdphost-") {
-		err = s.relayCommand(p)
-	} else {
-		value, err = s.native(p)
+func (s *service) ask(w int, action string, o object) (object, error) {
+	win, epoch := s.windows[w], s.epoch
+	s.mu.Unlock()
+	v, err := s.native(packet{Window: w, Native: action, Options: encode(o)})
+	s.mu.Lock()
+	if win == nil || s.windows[w] != win || epoch != s.epoch || s.ctx.Err() != nil {
+		return nil, invalid
 	}
-	reply := map[string]any{"reply": true, "id": p.ID, "value": value}
-	if err != nil {
-		reply["error"] = "系统操作未完成"
-	}
-	s.send(reply)
+	var result object
+	json.Unmarshal(encode(v), &result)
+	return result, err
 }
-func (s *service) wait(ctx context.Context) error {
-	select {
-	case <-s.ready:
-		return nil
-	case <-s.done:
-		return errors.New(unavailable)
-	case <-time.After(15 * time.Second):
-		return errors.New("启动桌面服务超时")
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+func (s *service) confirm(w int, title, detail string) bool {
+	r, err := s.ask(w, "confirm", object{"title": "TermDesk", "message": title, "detail": detail, "buttons": []string{"取消", "确认"}, "cancelId": 0, "defaultId": 0})
+	return err == nil && number(r["response"]) == 1
 }
-func (s *service) request(ctx context.Context, window int, name string, payload string, missing []int) result {
-	if len(payload) > 64<<20 || !strings.HasPrefix(payload, "[") || !json.Valid([]byte(payload)) {
-		return result{Error: "请求格式无效"}
+func (s *service) choose(w int, title string, dir bool) (string, error) {
+	mode := "openFile"
+	if dir {
+		mode = "openDirectory"
+	}
+	r, err := s.ask(w, "open", object{"title": title, "properties": []string{mode}})
+	if err != nil || flag(r["canceled"]) {
+		return "", err
+	}
+	paths := list(r["filePaths"])
+	if len(paths) != 1 || !filepath.IsAbs(str(paths[0])) {
+		return "", invalid
+	}
+	return str(paths[0]), nil
+}
+func (s *service) send(value any) error {
+	var m object
+	if json.Unmarshal(encode(value), &m) != nil {
+		return invalid
 	}
 	s.mu.Lock()
-	if len(s.calls) >= 2048 {
-		s.mu.Unlock()
-		return result{Error: "待处理请求过多"}
+	defer s.mu.Unlock()
+	id := number(m["window"])
+	if m["lifecycle"] == "lock" {
+		s.lock()
+		return nil
 	}
-	s.next++
-	id := s.next
-	ch := make(chan result, 1)
-	s.calls[id] = ch
-	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.calls, id); s.mu.Unlock() }()
-	err := s.send(map[string]any{"id": id, "window": window, "channel": name, "args": json.RawMessage(payload), "missing": missing})
-	if err != nil {
-		return result{Error: unavailable}
+	win := s.windows[id]
+	if win == nil {
+		return nil
 	}
-	select {
-	case r := <-ch:
-		return r
-	case <-ctx.Done():
-		return result{Error: "请求已取消"}
-	case <-s.done:
-		return result{Error: unavailable}
+	if m["lifecycle"] == "closed" {
+		if s.owner == id {
+			s.endTask()
+		}
+		s.cleanup(id)
+		delete(s.windows, id)
+	} else if geo := obj(m["geometry"]); geo != nil {
+		win.geometry = geo
+		for _, d := range s.desktops {
+			if d.w == id {
+				if runtime.GOOS == "windows" {
+					if m["lifecycle"] == "focus" || m["lifecycle"] == "blur" {
+						d.send(object{"type": "sync-focus"})
+					}
+					if m["lifecycle"] == "move" || m["lifecycle"] == "resize" {
+						d.send(object{"type": "position"})
+					}
+				}
+				d.syncClipboard()
+			}
+		}
+		if m["lifecycle"] != "geometry" {
+			s.emit(id, "window:geometry", geometry(win))
+		}
+	}
+	return nil
+}
+func geometry(w *workspaceWindow) object {
+	return object{"transitioning": false, "minimized": flag(w.geometry["minimized"]), "fullscreen": flag(w.geometry["fullscreen"])}
+}
+func (s *service) cleanup(w int) {
+	for _, cancel := range s.windows[w].calls {
+		cancel()
+	}
+	s.windows[w].abortDrop()
+	s.windows[w].pending = nil
+	for _, dir := range s.windows[w].temp {
+		os.RemoveAll(dir)
+	}
+	s.windows[w].temp = nil
+	for k, v := range s.windows[w].keyFiles {
+		clear(v)
+		delete(s.windows[w].keyFiles, k)
+	}
+	for id, c := range s.sessions {
+		if c.w == w {
+			s.closeSSH(id)
+		}
+	}
+	for id, d := range s.desktops {
+		if d.w == w {
+			d.stop()
+			delete(s.desktops, id)
+		}
+	}
+	for id, d := range s.serials {
+		if d.w == w {
+			d.port.Close()
+			delete(s.serials, id)
+		}
 	}
 }
 func (s *service) stop() {
 	if s == nil {
 		return
 	}
-	go s.send(map[string]bool{"shutdown": true})
-	select {
-	case <-s.done:
-	case <-time.After(6 * time.Second):
-		s.cmd.Process.Kill()
+	s.cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lock()
+	for w := range s.windows {
+		s.cleanup(w)
 	}
 }
-
-// A frame is the only binary body. The desktop receives just one framed event
-// at a time per session, then acknowledges presentation via rdp:present.
-func eventPayload(p packet, frame []byte) json.RawMessage {
-	if len(frame) == 0 {
-		return p.Args
+func (s *service) request(ctx context.Context, w int, ch, payload string, missing []int) result {
+	var p params
+	if len(payload) > 64<<20 || json.Unmarshal([]byte(payload), &p) != nil || len(p) > 32 {
+		return result{Error: "请求格式无效"}
 	}
-	var args []struct {
-		ID    string                     `json:"id"`
-		Type  string                     `json:"type"`
-		Frame map[string]json.RawMessage `json:"frame"`
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil || ctx.Err() != nil || s.windows[w] == nil {
+		return result{Error: unavailable}
 	}
-	if json.Unmarshal(p.Args, &args) != nil || len(args) != 1 || args[0].Type != "frame" || args[0].Frame == nil {
-		return nil
+	if s.key != nil && !s.deadline.IsZero() && time.Now().After(s.deadline) {
+		s.lock()
 	}
-	args[0].Frame["data"], _ = json.Marshal(frame)
-	var buf bytes.Buffer
-	if json.NewEncoder(&buf).Encode(args) != nil {
-		return nil
+	for _, i := range missing {
+		if i >= 0 && i < len(p) {
+			p[i] = nil
+		}
 	}
-	return buf.Bytes()
+	epoch := s.epoch
+	val, err := s.handle(w, ch, p)
+	if (s.epoch != epoch && ch != "security:lock") || s.windows[w] == nil {
+		return result{Error: "工作区已锁定或窗口已关闭"}
+	}
+	if err != nil {
+		return result{Error: err.Error()}
+	}
+	if val == nil {
+		return result{}
+	}
+	return result{Value: encode(val)}
 }
+func (s *service) handle(w int, ch string, p params) (any, error) {
+	win := s.windows[w]
+	switch ch {
+	case "window:geometry":
+		return geometry(win), nil
+	case "window:bootstrap":
+		return win.bootstrap, nil
+	case "window:titlebar-colors":
+		return nil, nil
+	case "ssh:ack", "ssh:close", "ssh:resize", "ssh:cancel-scan":
+		return s.sshRequest(w, ch, p)
+	case "files:cancel":
+		return s.files(w, ch, p)
+	case "serial:close":
+		return s.serial(w, ch, p)
+	case "rdp:info":
+		return s.rdpInfo(), nil
+	case "rdp:obstruct", "rdp:activate", "rdp:bounds", "rdp:present", "rdp:release-input", "rdp:close":
+		return s.rdp(w, ch, p)
+	case "vault:available":
+		return s.key != nil, nil
+	}
+	if strings.HasPrefix(ch, "security:") || strings.HasPrefix(ch, "database:") {
+		return s.security(w, ch, p)
+	}
+	if s.key == nil {
+		return nil, locked
+	}
+	switch ch {
+	case "window:create", "window:duplicate":
+		if len(s.windows) >= 8 {
+			return nil, errors.New("最多打开 8 个工作区窗口")
+		}
+		s.next++
+		next := newWindow()
+		if host := arg[object](p, 0); host != nil {
+			next.bootstrap = object{"host": host}
+		}
+		s.windows[s.next] = next
+		s.event(packet{Window: s.next, Event: "ready", Title: "TermDesk"}, nil)
+		return nil, nil
+	case "workspace:load", "workspace:save", "host-systems:list":
+		return s.workspace(ch, p)
+	case "ssh:key":
+		return s.chooseKey(w)
+	}
+	switch strings.SplitN(ch, ":", 2)[0] {
+	case "vault", "snippets":
+		return s.records(w, ch, p)
+	case "ssh":
+		return s.sshRequest(w, ch, p)
+	case "drop":
+		return s.dropFiles(w, ch, p)
+	case "files":
+		return s.files(w, ch, p)
+	case "rdp":
+		return s.rdp(w, ch, p)
+	case "fido":
+		return s.fido(w, ch, p)
+	case "vmrack":
+		return s.platform(w, ch, p)
+	case "serial":
+		return s.serial(w, ch, p)
+	}
+	return nil, unsupported
+}
+func eventPayload(p packet, _ []byte) json.RawMessage { return p.Args }

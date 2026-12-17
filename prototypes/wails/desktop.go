@@ -54,7 +54,7 @@ func (d *Desktop) window(id int) *application.WebviewWindow {
 func (d *Desktop) open(id int, title string) *application.WebviewWindow {
 	w := d.app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: fmt.Sprintf("workspace-%d", id), URL: "/", Title: title,
-		Width: 1440, Height: 920, MinWidth: 900, MinHeight: 640,
+		Frameless: runtime.GOOS == "windows", Width: 1440, Height: 920, MinWidth: 900, MinHeight: 640,
 		BackgroundColour: application.NewRGB(19, 20, 29),
 		Mac:              application.MacWindow{TitleBar: application.MacTitleBarHiddenInset, InvisibleTitleBarHeight: 48},
 	})
@@ -132,16 +132,7 @@ func (d *Desktop) startWorker() {
 	d.mu.Lock()
 	d.worker = worker
 	d.mu.Unlock()
-	go func() {
-		<-worker.done
-		select {
-		case <-d.stopping:
-			return
-		default:
-		}
-		// No window should keep displaying an unlocked workspace after service loss.
-		d.app.Quit()
-	}()
+
 }
 func (d *Desktop) Invoke(ctx context.Context, channel, payload string, missing []int) result {
 	win, ok := ctx.Value(application.WindowKey).(application.Window)
@@ -159,6 +150,25 @@ func (d *Desktop) Invoke(ctx context.Context, channel, payload string, missing [
 	d.mu.RUnlock()
 	if id == 0 {
 		return result{Error: "窗口已关闭"}
+	}
+	if channel == "window:caption" && runtime.GOOS == "windows" {
+		w := d.window(id)
+		if w == nil {
+			return result{Error: unavailable}
+		}
+		switch payload {
+		case `["state"]`:
+			return result{Value: w.IsMaximised()}
+		case `["min"]`:
+			w.Minimise()
+		case `["max"]`:
+			w.ToggleMaximise()
+		case `["close"]`:
+			w.Close()
+		default:
+			return result{Error: "无效窗口操作"}
+		}
+		return result{}
 	}
 	if d.lab != nil {
 		return d.lab.Invoke(channel, payload)
@@ -182,8 +192,8 @@ func (d *Desktop) Invoke(ctx context.Context, channel, payload string, missing [
 		}
 		return result{}
 	}
-	if channel == "files:upload-dropped" || channel == "rdp:drop-files" || channel == "files:start-native-drag" || channel == "rdp:file-drag" {
-		return result{Error: "此版本暂不支持原生拖放，请使用文件栏"}
+	if channel == "files:start-native-drag" || channel == "files:cancel-native-drag" || channel == "rdp:file-drag" {
+		return d.fileDrag(id, channel, payload)
 	}
 	for _, i := range missing {
 		if i < 0 || i > 32 {

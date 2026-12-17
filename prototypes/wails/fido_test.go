@@ -30,7 +30,7 @@ func (s labSigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
 	challenge := sha256.Sum256(data)
 	extra := []byte{s.flags, 0, 0, 0, 1}
 	payload := bytes.Join([][]byte{rp[:], extra, challenge[:]}, nil)
-	return &ssh.Signature{Format: ssh.KeyAlgoSKED25519, Blob: ed25519.Sign(s.key, payload), Rest: extra}, nil
+	return checkedSignature(s.public, append(ed25519.Sign(s.key, payload), extra...), data, false)
 }
 func TestSecurityKeySSH(t *testing.T) {
 	public, key, err := ed25519.GenerateKey(rand.Reader)
