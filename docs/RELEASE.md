@@ -1,18 +1,18 @@
 # 桌面打包与平台验收
 
-## 0.2.14 Go/Wails 本地构建
+## 0.2.14 Go/Wails 构建与发布
 
-迁移分支使用 [Go/Wails 构建和验收步骤](../prototypes/wails/README.md)。Mac ZIP、DMG 和 Windows 安装器、安装器 ZIP 分别输出到 `release/mac/0.2.14/`、`release/win/0.2.14/`。下载或分发前核对各目录的 `SHA256SUMS.txt`。当前仅完成本地构建，Mac 使用临时签名，Windows 未签名。Windows 真机安装升级、实体 YubiKey 和跨平台验收仍待完成。
+本地使用 [Go/Wails 构建和验收步骤](../prototypes/wails/README.md)。Mac ZIP、DMG 和 Windows 安装器、安装器 ZIP 分别输出到 `release/mac/0.2.14/`、`release/win/0.2.14/`。本地文件可通过对应目录的 `SHA256SUMS.txt` 核对。Mac 使用临时签名，Windows 未签名。
+
+推送 main 会触发两个平台的 Go/Wails 构建。推送与 package.json 版本匹配的 v 标签会再次构建，并在两端成功后发布 GitHub Release。发布附件为 Mac 应用 ZIP 和 Windows 安装器 ZIP，说明取自 [v0.2.14](releases/v0.2.14.md)。CI 独立构建的文件以 Release 上的摘要为准。
 
 ## Electron 构建
 
-现有 npm 打包命令和标签工作流仍构建 Electron。
+保留原有 Electron 打包命令，供旧版维护和界面对照使用。
 
 首次准备依赖时在项目目录执行 `npm ci`，已有依赖的重新打包不需要机械重复安装。`npm run package:mac` 在 macOS 上生成 Apple Silicon 分享 ZIP，校验成功后自动删除项目内本次打包的 TermDesk.app；`npm run package:win` 构建 Windows x64 NSIS 安装程序，可从 macOS 交叉打包；按用户要求不再生成 Windows 便携 zip；`npm run package:all` 在 Mac 上先完成一轮生产构建，再依次打包两平台。产物按 `release/${os}/` 分平台保存：macOS 为 `release/mac/`，Windows 为 `release/win/`；不发布、不自动覆盖系统中的已安装 App。
 
 0.2.13 将 Windows YubiKey 服务、RDP 剪贴板和工作区改动合并发布。Windows 禁用向 RDP 画面及工具栏拖入文件，保留文本和文件复制粘贴。发布说明见 [v0.2.13](releases/v0.2.13.md)。
-
-推送与 package.json 版本一致的 v 标签会触发 `.github/workflows/desktop-build.yml`。两个任务均完成后发布 GitHub Release，上传 `TermDesk-0.2.13-mac-arm64.zip` 和 `TermDesk-0.2.13-windows-x64.zip`。Windows ZIP 内含 NSIS 安装程序。单独推送 main 只构建，不发布。
 
 `config/electron-builder.json` 固定应用 ID `com.laya.termdesk`，应用名 `TermDesk`；首次使用需要下载对应 Electron 运行时及 NSIS 工具。包含 YubiKey 服务的安装包使用所有用户模式，程序目录固定为 `%ProgramFiles%\TermDesk`。安装、升级和卸载由 Windows 确认管理员权限，安装完成后从普通用户桌面启动主程序。卸载默认保留用户数据和主密码；新卸载选项可显式清理个人信息。安装范围不等于运行账号，主密码库继续属于实际运行的 Windows 用户。当前包未使用开发者证书签名或 Apple 公证。平台图标保存在 `build/`，修改图标可在 Mac 执行 `npm run icons`，无需新增依赖；Windows 打包直接使用生成好的 ICO。
 

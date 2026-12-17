@@ -42,27 +42,62 @@ jobs:
           node-version: '24'
           cache: npm
 
+      - name: Check release version
+        shell: bash
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || exit 1
+          fi
+
       - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Set up Go for the Windows YubiKey service
-        if: runner.os == 'Windows'
-        uses: actions/setup-go@v6
+      - uses: actions/setup-go@v6
         with:
           go-version-file: native/fido2/service/go.mod
-          cache-dependency-path: native/fido2/service/go.sum
+          cache-dependency-path: |
+            prototypes/wails/go.sum
+            native/fido2/service/go.sum
 
-      - name: Build macOS native components and application ZIP
+      - name: Cache macOS RDP runtime
         if: runner.os == 'macOS'
+        id: rdp
+        uses: actions/cache@v4
+        with:
+          path: prototypes/rdp/native/macos/out
+          key: rdp-macos15-arm64-${{ hashFiles('prototypes/rdp/native/macos/**') }}
+
+      - name: Build macOS native components
+        if: runner.os == 'macOS' && steps.rdp.outputs.cache-hit != 'true'
         shell: bash
         run: |
           python3 prototypes/rdp/native/macos/build-openssl.py
           bash prototypes/rdp/native/macos/build.sh
-          node prototypes/rdp/native/macos/build-pasteboard.mjs --arch arm64
-          npm run package:mac -- --arm64
+
+      - name: Build and verify TermDesk for Apple Silicon
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          node prototypes/wails/build.mjs darwin
+          version=$(node -p 'require("./package.json").version')
+          source="release/wails/.packages.noindex/$version/mac-arm64/TermDesk.app"
+          zip="release/mac/TermDesk-$version-mac-arm64.zip"
+          mkdir -p release/mac
+          ditto -c -k --keepParent --norsrc "$source" "$zip"
+          ditto -xk "$zip" "$RUNNER_TEMP/verify"
+          app="$RUNNER_TEMP/verify/TermDesk.app"
+          diff -qr "$source" "$app"
+          codesign --verify --deep --strict "$app"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.laya.termdesk
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$version"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/TermDesk"
 
       - name: Compile Windows RDP components
         if: runner.os == 'Windows'
@@ -74,15 +109,39 @@ jobs:
         shell: pwsh
         run: ./prototypes/rdp/native/windows/tests/run-display-size.ps1
 
-      - name: Build Windows x64 installer ZIP
+      - name: Prepare the Windows C# toolchain and WebView2 SDK
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          npm run package:win
+          $tools = Join-Path $env:RUNNER_TEMP 'termdesk-tools'
+          $dotnet = Split-Path (Get-Command dotnet.exe).Source
+          $roslyn = Join-Path $dotnet "sdk/$(dotnet --version)/Roslyn/bincore"
+          $refs = "${env:ProgramFiles(x86)}\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
+          New-Item -ItemType Directory -Path "$tools/compiler/tasks/netcore","$tools/references/build/.NETFramework" -Force
+          New-Item -ItemType Junction -Path "$tools/dotnet" -Target $dotnet
+          New-Item -ItemType Junction -Path "$tools/compiler/tasks/netcore/bincore" -Target $roslyn
+          New-Item -ItemType Junction -Path "$tools/references/build/.NETFramework/v4.8" -Target $refs
+          Invoke-WebRequest -MaximumRetryCount 3 -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg' -OutFile "$tools/webview2.nupkg"
+          "TERMDESK_RDP_TOOLCHAIN=$tools" >> $env:GITHUB_ENV
+
+      - name: Build and verify Windows x64 installer ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node prototypes/wails/build.mjs win32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node prototypes/wails/package-windows.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          $base = "release/win/TermDesk-$version-windows-x64"
-          Compress-Archive -LiteralPath "$base-setup.exe" -DestinationPath "$base.zip"
+          $stage = "release/wails/.packages.noindex/$version"
+          $base = "TermDesk-$version-windows-x64"
+          $setup = "$stage/$base-setup.exe"
+          foreach ($file in @($setup, "$stage/windows-x64/TermDesk.exe")) {
+            $info = (Get-Item -LiteralPath $file).VersionInfo
+            if ($info.ProductName -ne 'TermDesk' -or $info.FileVersion -ne $version) { throw "Incorrect metadata on $file" }
+          }
+          New-Item -ItemType Directory -Path release/win -Force
+          Compress-Archive -LiteralPath $setup -DestinationPath "release/win/$base.zip"
 
       - name: Upload downloadable ZIP
         uses: actions/upload-artifact@v7
@@ -121,6 +180,8 @@ jobs:
           version="${tag#v}"
           files=("installers/TermDesk-$version-mac-arm64.zip" "installers/TermDesk-$version-windows-x64.zip")
           for file in "${files[@]}"; do unzip -tq "$file"; done
+          unzip -Z1 "${files[0]}" | grep -Fx 'TermDesk.app/Contents/MacOS/TermDesk'
+          test "$(unzip -Z1 "${files[1]}")" = "TermDesk-$version-windows-x64-setup.exe"
 
           current_sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq '.sha')
           [[ "$current_sha" == "$GITHUB_SHA" ]] || { echo "Tag has moved: $tag"; exit 1; }

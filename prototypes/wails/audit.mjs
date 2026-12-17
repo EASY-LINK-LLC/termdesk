@@ -14,7 +14,7 @@ export function audit(root,{testing=false,version}={}){
   }
   if(windows)verifyWindowsExe(exe,version)
   const binary=readFileSync(exe)
-  for(const marker of ['desktop:ready','SourceCodeVF-Italic','SourceCodeVF-Upright','licenses/renderer.md','licenses/source-code-pro.txt',version?.split('.').slice(0,3).join('.')]){
+  for(const marker of ['main.Desktop.Invoke','desktop:ready','SourceCodeVF-Italic','SourceCodeVF-Upright','licenses/renderer.md','licenses/source-code-pro.txt',version?.split('.').slice(0,3).join('.')]){
     if(marker&&!binary.includes(marker))throw Error('Missing application resource '+marker)
   }
   if(!testing){

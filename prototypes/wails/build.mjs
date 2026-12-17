@@ -1,7 +1,7 @@
 import "./rules.mjs"
 import {audit} from './audit.mjs'
 // Only this build resolves the real preload's Electron imports to Wails.
-import { build } from 'vite'
+import { build, normalizePath } from 'vite'
 import { buildService } from './service/build.mjs'
 import vue from '@vitejs/plugin-vue'
 import { fileURLToPath } from 'node:url'
@@ -28,7 +28,7 @@ await build({
   plugins:[{
     name:'termdesk-wails', enforce:'pre',
     transform(source,id){
-      if(id === resolve(root,'src/renderer/src/main.ts')) {
+      if(normalizePath(id) === normalizePath(resolve(root,'src/renderer/src/main.ts'))) {
         const startup = testing ? "import '../../../prototypes/wails/smoke.js';" :
           "import {ipcRenderer as desktop} from 'electron';void desktop.invoke('desktop:ready').catch(()=>{});"
         return "import '../../preload/index';"+startup+"\n"+source+

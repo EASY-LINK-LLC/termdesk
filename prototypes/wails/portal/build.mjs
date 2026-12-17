@@ -18,7 +18,10 @@ export function buildLogin(mac,dir){
  if(createHash('sha256').update(readFileSync(sdk)).digest('hex')!=='ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74')throw Error('Expected Microsoft.Web.WebView2 1.0.2903.40')
  const dll=['Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll']
  for(const file of ['LICENSE.txt','NOTICE.txt','runtimes/win-x64/native/WebView2Loader.dll',...dll.map(f=>'lib/net462/'+f)]){
-   writeFileSync(join(dir,basename(file)),execFileSync('unzip',['-p',sdk,file],{maxBuffer:8<<20}))
+   const data=process.platform==='win32'
+    ? execFileSync('python',['-I','-c','import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))',sdk,file],{maxBuffer:8<<20})
+    : execFileSync('unzip',['-p',sdk,file],{maxBuffer:8<<20})
+   writeFileSync(join(dir,basename(file)),data)
  }
  const refs=join(tools,'references/build/.NETFramework/v4.8')
  const files=['mscorlib','System','System.Core','System.Windows.Forms','System.Drawing','System.Web.Extensions'].map(n=>join(refs,n+'.dll')).concat(dll.map(n=>join(dir,n)))
