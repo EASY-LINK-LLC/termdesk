@@ -79,7 +79,7 @@ func (s *service) sql(mode, path string, input []byte) ([]byte, error) {
 func backupFilters() []object {
 	return []object{{"name": "TermDesk 数据库", "extensions": []string{"db"}}}
 }
-func (s *service) readBackup(path string) (*snapshot, error) {
+func databaseInfo(path string) (os.FileInfo, error) {
 	st, err := os.Lstat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() < 512 || st.Size() > 144<<20 {
 		return nil, dbError
@@ -89,12 +89,25 @@ func (s *service) readBackup(path string) (*snapshot, error) {
 			return nil, dbError
 		}
 	}
+	// Stat an open handle so Windows captures the file ID before any rename.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, dbError
+	}
+	defer f.Close()
+	return f.Stat()
+}
+func (s *service) readBackup(path string) (*snapshot, os.FileInfo, error) {
+	info, err := databaseInfo(path)
+	if err != nil {
+		return nil, nil, dbError
+	}
 	data, err := s.sql("read", path, nil)
 	var db snapshot
 	if err != nil || json.Unmarshal(data, &db) != nil || !db.validHeader() {
-		return nil, dbError
+		return nil, nil, dbError
 	}
-	return &db, nil
+	return &db, info, nil
 }
 
 var recordID = regexp.MustCompile("^[a-f0-9-]{36}$")
@@ -172,13 +185,27 @@ func (s *service) persist(db *snapshot, path string, exclusive bool) error {
 	if err != nil || !bytes.Equal(data, back) {
 		return dbError
 	}
+	next, err := databaseInfo(tmp)
+	if err != nil {
+		return dbError
+	}
 	if exclusive {
 		err = os.Link(tmp, path)
 	} else {
+		// Electron and Wails have separate single-instance locks. Reject a
+		// stale snapshot if another client changed the file since we read it.
+		current, statErr := databaseInfo(path)
+		if statErr != nil || s.dbFile == nil || !os.SameFile(current, s.dbFile) ||
+			current.Size() != s.dbFile.Size() || !current.ModTime().Equal(s.dbFile.ModTime()) {
+			return errors.New("工作区数据库已变更或正在使用，已停止保存。请退出其他版本后重新打开 TermDesk。")
+		}
 		err = os.Rename(tmp, path)
 	}
 	if err != nil {
 		return dbError
+	}
+	if path == s.databaseFile() {
+		s.dbFile = next
 	}
 	return nil
 }
@@ -504,7 +531,7 @@ func (s *service) security(w int, ch string, p params) (any, error) {
 			if path == s.databaseFile() || s.owner != w || s.token != a {
 				return nil, invalid
 			}
-			db, err := s.readBackup(path)
+			db, _, err := s.readBackup(path)
 			if err != nil {
 				return nil, err
 			}

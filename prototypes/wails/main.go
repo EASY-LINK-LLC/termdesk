@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -15,29 +16,34 @@ import (
 //go:embed assets/*
 var assets embed.FS
 
+// Same personal directory as Electron on macOS and Windows.
+func workspaceProfile() (string, error) {
+	config, err := os.UserConfigDir()
+	if err != nil || !filepath.IsAbs(config) {
+		return "", fmt.Errorf("cannot locate workspace directory")
+	}
+	return filepath.Join(config, "TermDesk"), nil
+}
+
 func main() {
 	mode := ""
 	if len(os.Args) == 2 && (os.Args[1] == "--smoke" || os.Args[1] == "--check-desktop") {
 		mode = os.Args[1]
 	}
-	config, err := os.UserConfigDir()
-	if err != nil {
-		panic("cannot locate workspace directory")
-	}
-	// Never open the Electron workspace in place. The existing database importer
-	// validates backups, unlocks them and merges into this independent profile.
-	profile := filepath.Join(config, "TermDesk-Wails")
 	if mode != "" {
-		profile, err = os.MkdirTemp("", "termdesk-wails-lab-")
+		temp, err := os.MkdirTemp("", "termdesk-wails-lab-")
 		if err != nil {
 			panic("cannot create test directory")
 		}
+		code := run(mode, temp)
+		os.RemoveAll(temp)
+		os.Exit(code)
 	}
-	code := run(mode, profile)
-	if mode != "" {
-		os.RemoveAll(profile)
+	profile, err := workspaceProfile()
+	if err != nil {
+		panic(err)
 	}
-	os.Exit(code)
+	os.Exit(run("", profile))
 }
 func run(mode, profile string) int {
 	ui, err := fs.Sub(assets, "assets/dist")
@@ -58,7 +64,15 @@ func run(mode, profile string) int {
 		d.lab.smoke = true
 	}
 	d.check = mode == "--check-desktop"
-	d.setupApp(ui, filepath.Join(profile, "WebView2"))
+	cache := profile
+	if runtime.GOOS == "windows" && mode == "" {
+		local, err := os.UserCacheDir()
+		if err != nil || !filepath.IsAbs(local) {
+			return 1
+		}
+		cache = filepath.Join(local, "TermDesk")
+	}
+	d.setupApp(ui, filepath.Join(cache, "WebView2"))
 	w := d.open(1, "TermDesk")
 	done := make(chan bool, 1)
 	if mode != "" {

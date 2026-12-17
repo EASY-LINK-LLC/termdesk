@@ -40,6 +40,7 @@ type service struct {
 	unlockWait          chan struct{}
 	paths               map[*fileReservation]bool
 	dbFailure           bool
+	dbFile              os.FileInfo
 	failures            int
 	securityBusy        bool
 	systemRevision      int
@@ -106,7 +107,7 @@ func launch(root, profile string, event func(packet, []byte), native func(packet
 		return nil, err
 	}
 	if _, err := os.Lstat(s.databaseFile()); !os.IsNotExist(err) {
-		s.db, err = s.readBackup(s.databaseFile())
+		s.db, s.dbFile, err = s.readBackup(s.databaseFile())
 		s.dbFailure = err != nil
 	}
 	return s, nil

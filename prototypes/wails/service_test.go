@@ -48,6 +48,9 @@ func newServiceTest(t *testing.T) *serviceTest {
 	if runtime.GOOS == "windows" {
 		base = "../../release/wails/native/windows-x64/resources"
 	}
+	if override := os.Getenv("TERMDESK_WAILS_TEST_RESOURCES"); override != "" {
+		base = override
+	}
 	root, err := filepath.Abs(base)
 	if err != nil {
 		t.Fatal(err)
@@ -573,14 +576,73 @@ func TestServiceRDP(t *testing.T) {
 	h.must("rdp:close", id)
 }
 
-// The caller creates an Electron backup in a disposable test directory.
-// Exercise only the original import/export handlers, never write back to it.
+func TestServiceStaleDatabase(t *testing.T) {
+	h := newServiceTest(t)
+	pw := uniqueID()
+	h.must("security:setup", pw, 5)
+	other := newServiceTest(t)
+	other.s.stop()
+	other.profile = h.profile
+	other.start()
+	other.must("security:unlock", pw)
+	other.must("snippets:save", object{"name": "new", "command": "echo new"})
+	if h.call("snippets:save", object{"name": "stale", "command": "echo stale"}).Error == "" {
+		t.Fatal("overwrote newer database")
+	}
+	h.s.stop()
+	h.start()
+	h.must("security:unlock", pw)
+	items := h.must("snippets:list")
+	if !bytes.Contains(items, []byte("echo new")) || bytes.Contains(items, []byte("echo stale")) {
+		t.Fatal("lost changes made by another instance")
+	}
+}
+
+// Use only the disposable workspace created by interop.test.ts.
 func TestServiceElectronBackup(t *testing.T) {
 	dir := os.Getenv("TERMDESK_LAB_FIXTURES")
 	if dir == "" {
 		t.Skip("requires Electron fixture")
 	}
 	h := newServiceTest(t)
+	t.Run("original profile without import", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+		config := filepath.Join(home, "Library", "Application Support")
+		if runtime.GOOS == "windows" {
+			config = os.Getenv("APPDATA")
+		}
+		profile, err := workspaceProfile()
+		if err != nil || profile != filepath.Join(config, "TermDesk") {
+			t.Fatal("wrong workspace directory")
+		}
+		before, err := os.ReadFile(filepath.Join(dir, "termdesk.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(profile, "termdesk.db")
+		if os.MkdirAll(profile, 0700) != nil || os.WriteFile(file, before, 0600) != nil {
+			t.Fatal("cannot prepare original profile")
+		}
+		local := newServiceTest(t)
+		local.s.stop()
+		local.profile = profile
+		local.start()
+		status := decode[object](t, local.must("security:status"))
+		if status["configured"] != true || status["locked"] != true || status["error"] != nil {
+			t.Fatal("existing database did not start locked")
+		}
+		local.must("security:unlock", "temporary-interop-only")
+		if !bytes.Contains(local.must("workspace:load"), []byte("edge-gateway-01")) ||
+			!bytes.Contains(local.must("vault:list"), []byte("electron-fixture")) ||
+			!bytes.Contains(local.must("snippets:list"), []byte("electron-snippet")) {
+			t.Fatal("original workspace not loaded")
+		}
+		if after, err := os.ReadFile(file); err != nil || !bytes.Equal(before, after) {
+			t.Fatal("opening the original database changed its contents")
+		}
+	})
 	h.backup = filepath.Join(dir, "from-electron.db")
 	token := uniqueID()
 	h.must("security:begin", "import", token)
