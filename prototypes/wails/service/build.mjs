@@ -28,7 +28,7 @@ export async function buildService(target,res){
     buildWindowsHost(join(res,'rdp/termdesk-rdp-host.exe'))
     copy('native/fido2/windows_reader.py','fido2/windows_reader.py')
     await require('../../../scripts/pack-windows-fido.cjs')({
-      electronPlatformName:'win32',appOutDir:dirname(res),wailsPreview:true
+      electronPlatformName:'win32',appOutDir:dirname(res)
     })
   }
 }

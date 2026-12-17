@@ -1,13 +1,14 @@
 # TermDesk Go/Wails 迁移验证版
 
-本版运行时已移除 Node 和 Electron。分支为 `codex/wails-proof-of-concept`，对照版本为 Electron 0.2.13（`main` 的 `e25c3f7`）。原 Vue 页面、预加载接口、主分支和 Electron 打包入口保持原样。双平台全流程验收尚未完成，日常使用请保留 Electron。
+本版运行时已移除 Node 和 Electron。分支为 `codex/wails-proof-of-concept`，对照版本为 Electron 0.2.13（`main` 的 `e25c3f7`）。原 Vue 页面、预加载接口、主分支和 Electron 打包入口保持原样。双平台全流程验收尚未完成，测试前请保留原安装包和数据库备份。
 
 ## 试用和工作区兼容
 
-本次真机测试包在 `release/wails/0.2.14.2/`，常规构建输出到 `release/wails/native/`。自本地测试版 0.2.14.2 起，正常启动直接使用 Electron 原工作区。测试前请先备份工作区，切换版本时先退出正在使用的客户端。两版使用独立的进程锁，不能同时编辑同一数据库。
+Mac 测试包在 `release/wails/0.2.14.2/`，Windows 测试包在 `release/wails/0.2.14.3/`，常规构建输出到 `release/wails/native/`。自本地测试版 0.2.14.2 起，正常启动直接使用 Electron 原工作区。测试前请先备份工作区，切换版本时先退出正在使用的客户端。两版使用独立的进程锁，不能同时编辑同一数据库。
 
 - Mac ARM64 可挂载 DMG 后复制应用，或解压 ZIP。本地 ad hoc 签名，未公证。FIDO2 使用原版约定的 Homebrew ykman Python 环境。
-- Windows x64 需要 WebView2、.NET Framework 4.8 和管理员安装权限。未签名的 NSIS 安装程序写入 `Program Files\TermDesk Wails`，注册独立的 `TermDeskWailsYubiKey` 服务。直接启动解包目录的 EXE 无法完成服务验收。卸载保留个人数据库。
+- Windows x64 需要 WebView2、.NET Framework 4.8 和管理员安装权限。0.2.14.3 恢复原版 NSIS 安装向导、应用标识、图标和快捷方式，直接覆盖 `%ProgramFiles%\TermDesk\TermDesk.exe`，沿用 `TermDeskYubiKey` 服务。先退出原版和预览版，再运行未签名的安装包，无需手动卸载。更新保留个人数据库，正常卸载也默认保留。
+- 检测到并行安装的旧预览版时，安装成功后由固定目录中的旧卸载器移除该程序、快捷方式和服务。若目录异常或旧程序仍在运行，则保留旧程序并提示。原版和预览版的数据目录均不参与清理。
 - 工作库沿用原路径，macOS 为 `~/Library/Application Support/TermDesk/termdesk.db`，Windows 为 `%APPDATA%\TermDesk\termdesk.db`。已有工作区直接按原认证方式解锁，无需导出导入。检测到数据库被其他进程替换或修改时，Wails 停止保存，避免覆盖。旧版 Windows 系统密钥数据仍需原客户端、原用户完成迁移。
 - 早期预览版的 `TermDesk-Wails` 目录保留原样，不自动合并、移动或清理。Windows WebView2 缓存位于 `%LOCALAPPDATA%\TermDesk\WebView2`。浏览器本地偏好不会从 Electron 自动复制。
 - 包含测试用的 `--smoke` 和 `--check-desktop` 入口，均使用临时数据。正常启动走 Go 桌面服务。
@@ -20,10 +21,10 @@
 |---|---:|---:|---:|---:|
 | Mac ARM64 ZIP | 117.06 | 54.72 | 17.69 | 84.89% |
 | Mac ARM64 应用文件 | 267.34 | 159.35 | 43.08 | 83.89% |
-| Windows x64 NSIS | 103.01 | 44.73 | 22.83 | 77.84% |
-| Windows x64 应用文件 | 388.26 | 164.29 | 81.37 | 79.04% |
+| Windows x64 NSIS | 103.01 | 44.73 | 23.01 | 77.67% |
+| Windows x64 应用文件 | 388.26 | 164.29 | 81.47 | 79.02% |
 
-当前 Mac ULMO DMG 为 14.85 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取 Electron NSIS 内的 app-64.7z 或 Wails NSIS 应用载荷。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
+当前 Mac ULMO DMG 为 14.85 MB。没有同口径 Electron DMG，降幅采用 ZIP 对 ZIP。基线来自 `release/mac/size-test-0.2.13` 和 `release/win/size-test-0.2.13` 的实际归档。Mac 解压应用，Windows 提取两版安装包内的 app-64.7z。按普通文件长度合计，排除符号链接和安装器临时文件。未计系统 WebView、磁盘分配粒度、用户数据、卸载器和首次运行缓存。Windows 数字为解包实测，尚未测量真机安装后的磁盘占用。Windows 私有 FIDO2 目录占 40.51 MB。
 
 ## 运行架构
 
@@ -46,7 +47,7 @@
 | YubiKey、提权 | 原生测试读卡器模拟 PIV，双设备显式选择、优先主钥匙、等待期间切换备用、改名及授权过期、主钥匙授权移除、禁止移除最后一把、密码切换、取消与冷却。软件 SK 签名、软件提权确认、错误口令、重放及锁屏拒绝 | 实体设备、PIN、触摸、热插拔、FIDO2 驻留凭据、实际 sudo、服务安装和设备权限 |
 | 远程桌面 | Mac FreeRDP 连接本机 TLS fixture，收到 800×600 帧并应答。独立 NSPasteboard 实测文本、文件 URL 和过期写入保护。模拟文件插件验证目录收发、分页、取消、共享变更和大小变化。焦点与剪贴板联动、Windows 布局、全屏事件、输入边界、错误及诊断事件为模拟测试。临时数据库下切换标签后，旧证书确认结果未能写入信任记录 | 真 Windows 服务器、ActiveX、NLA、网关、文件插件、剪贴板联动、全屏和焦点切换。Windows 使用原 Vue 工具栏，在 ActiveX 窗口上排除控件占用的矩形，保持远程视口尺寸。与 Electron 独立浮窗的显示和交互差异待真机对照 |
 | 其他 | 模拟平台签名读取、登录域名限制、运维规则及分段终端回执。原项目类型检查通过。43 个测试文件中 587 项通过，依赖专用账户测试镜像的 4 项跳过。原 RDP 140 项通过 | 未连接真实云账号，未下单，未执行服务器账户变更、端口迁移、软件安装或防火墙变更。串口硬件待测。原版测试不能代替 Wails 端到端测试 |
-| 交付 | ZIP 完整性和解包差异检查、DMG 只读挂载与签名校验、Windows 交叉编译、NSIS 解包和应用目录逐文件比对 | Windows 真机安装、运行、升级、卸载保留数据以及签名公证 |
+| 交付 | ZIP 完整性和解包差异检查、DMG 只读挂载与签名校验、Windows 交叉编译、NSIS 解包和应用目录逐文件比对，核对原版升级 GUID、三页向导及安装器、卸载器、主程序的七种尺寸图标 | Windows 真机安装、运行、升级、卸载保留数据以及签名公证 |
 
 ### 页面和入口核对
 
@@ -101,7 +102,7 @@ Go 读取已有的 PuTTY v2 RSA、DSA 文件，校验完整性并支持原来的
 1. 在独立用户目录分别启动 Electron 和 Wails。使用同一份脱敏备份和一致的系统缩放，逐页对照主题、字号、布局、弹窗、快捷键、全屏与多窗口。分别检查取消、重试、锁定、应用重启和错误提示。
 2. 使用测试库覆盖首次创建、导入合并、跨窗口修改冲突、旧密钥迁移、恢复备份与旧版重新打开。导出前验证主密码或硬件，取消后确认不会继续导出。
 3. 使用测试服务器覆盖首次信任及指纹变化、密码和加密私钥、FIDO2 登录、多设备切换和取消、主备钥匙配对及撤销、SFTP 跨服务器与拖放。单独验证串口热插拔和锁屏恢复。
-4. 在 Windows 安装、升级、卸载，核对服务、数据保留和实际安装后占用。用测试 RDP 服务器验证两端登录、焦点、展开与隐藏工具栏、文件插件、剪贴板及锁屏后恢复。跨系统测试使用无敏感信息的独立剪贴板环境。
+4. 在 Windows 分别验证全新安装、原版覆盖、旧预览版升级、两者并存升级和默认卸载。核对安装向导、桌面及开始菜单快捷方式、任务栏图标、单一卸载项、YubiKey 服务和实际安装后占用。用测试库确认覆盖后可直接解锁，默认卸载后库文件仍在。用测试 RDP 服务器验证两端登录、焦点、展开与隐藏工具栏、文件插件、剪贴板及锁屏后恢复。跨系统测试使用无敏感信息的独立剪贴板环境。
 
 ## 构建和复查
 
@@ -117,7 +118,10 @@ export TERMDESK_RDP_TOOLCHAIN=/path/to/rdp-toolchain
 export TERMDESK_WEBVIEW_SDK=/path/to/microsoft.web.webview2.1.0.2903.40.nupkg
 node prototypes/wails/build.mjs win32
 node prototypes/wails/audit.mjs release/wails/native/mac-arm64 release/wails/native/windows-x64
-makensis -V2 prototypes/wails/installer.nsi
+node prototypes/wails/package-windows.mjs
+# 指定本地测试版时，两步使用相同的版本号。
+# node prototypes/wails/build.mjs win32 0.2.14.3
+# node prototypes/wails/package-windows.mjs 0.2.14.3
 (
   cd release/wails/native
   ditto -c -k --keepParent --norsrc 'mac-arm64/TermDesk Wails.app' TermDesk-Wails-mac-arm64.zip

@@ -16,7 +16,10 @@ if (!['darwin','win32'].includes(target)) throw Error('Only darwin and win32 are
 if (target === 'darwin' && (process.platform !== 'darwin' || process.arch !== 'arm64')) throw Error('Build on Apple Silicon')
 const mac = target === 'darwin'
 const checks=process.env.TERMDESK_VIEW_AUDIT==="1"?[await (await import("./parity.mjs")).checkVueGraph()]:[]
-const version = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).version
+const packageVersion = JSON.parse(readFileSync(resolve(root,'package.json'),'utf8')).version
+const buildVersion = process.argv[3] || packageVersion
+if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(buildVersion) || buildVersion.split('.').some(n=>Number(n)>65535)) throw Error('Invalid build version')
+const version = buildVersion.split('.').slice(0,3).join('.')
 await build({
   configFile:false, root:resolve(root,'src/renderer'), envFile:false,
   define:{'process.platform':JSON.stringify(target),'import.meta.env.VITE_APP_VERSION':JSON.stringify(version),__VMRACK_DEV__:'false'},
@@ -35,12 +38,12 @@ await build({
     license:{fileName:'licenses/renderer.md'},rollupOptions:{external:['/wails/runtime.js']}}
 })
 copyFileSync(resolve(root,'src/main/security-resources.json'),resolve(cwd,'assets/security-resources.json'))
-const base=resolve(root,'release/wails/native')
+const base=resolve(root,'release/wails',process.argv[3] ? buildVersion : 'native')
 mkdirSync(base,{recursive:true})
 const destination=resolve(base,mac?'mac-arm64':'windows-x64')
 const out=mkdtempSync(resolve(base,'.build-'))
 const contents=resolve(out,'TermDesk Wails.app/Contents')
-const exe=mac?resolve(contents,'MacOS/TermDeskWails'):resolve(out,'TermDeskWails.exe')
+const exe=mac?resolve(contents,'MacOS/TermDeskWails'):resolve(out,'TermDesk.exe')
 mkdirSync(mac?resolve(contents,'MacOS'):out,{recursive:true})
 execFileSync('go',['build','-trimpath','-buildvcs=false','-tags','production','-ldflags',mac?'-s -w -extldflags=-mmacosx-version-min=12.0':'-s -w -H windowsgui','-o',exe,'.'],{
   cwd,stdio:'inherit',env:{...process.env,GOOS:mac?'darwin':'windows',GOARCH:mac?'arm64':'amd64',...(mac?{MACOSX_DEPLOYMENT_TARGET:'12.0'}:{CGO_ENABLED:'0'})}
@@ -63,6 +66,8 @@ if(mac){
   // The standalone security helper must retain the digest expected by SecureNative.
   execFileSync('codesign',['--force','--sign','-',resolve(contents,'..')],{stdio:'inherit'})
 }else{
+  const {stampWindowsExe}=await import('./windows-resources.mjs')
+  stampWindowsExe(exe,buildVersion)
   await buildService(target,resolve(out,'resources'))
 }
 audit(out)

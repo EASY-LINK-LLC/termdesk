@@ -2,15 +2,17 @@
 import {readdirSync,lstatSync,existsSync} from 'node:fs'
 import {join,resolve,relative} from 'node:path'
 import {fileURLToPath} from 'node:url'
+import {verifyWindowsExe} from './windows-resources.mjs'
 export function audit(root){
-  const windows=existsSync(join(root,'TermDeskWails.exe'))
+  const windows=existsSync(join(root,'TermDesk.exe'))
   const app=windows?root:join(root,'TermDesk Wails.app','Contents')
-  const exe=join(app,windows?'TermDeskWails.exe':'MacOS/TermDeskWails')
+  const exe=join(app,windows?'TermDesk.exe':'MacOS/TermDeskWails')
   const res=join(app,windows?'resources':'Resources')
   const helpers=windows?['portal/login.exe','security/termdesk-security.exe','rdp/termdesk-rdp-host.exe','fido2/termdesk-yubikey.exe']:['portal/login','security/termdesk-security','rdp/termdesk-freerdp']
   for(const file of [exe,...helpers.map(f=>join(res,f))]){
     if(!lstatSync(file).isFile())throw Error('Missing helper '+file)
   }
+  if(windows)verifyWindowsExe(exe)
   let bytes=0,files=0
   const visit=dir=>{
     for(const name of readdirSync(dir)){

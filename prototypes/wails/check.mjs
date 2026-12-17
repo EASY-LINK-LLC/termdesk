@@ -2,7 +2,7 @@
 // Require an explicit completion marker even when the OS reports success.
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-const executable=process.platform==='win32'?'windows-x64/TermDeskWails.exe':'mac-arm64/TermDesk Wails.app/Contents/MacOS/TermDeskWails'
+const executable=process.platform==='win32'?'windows-x64/TermDesk.exe':'mac-arm64/TermDesk Wails.app/Contents/MacOS/TermDeskWails'
 const file=process.argv[2]||fileURLToPath(new URL('../../release/wails/native/'+executable,import.meta.url))
 // The test driver needs Node. The application and helpers only see system tools.
 const options={encoding:'utf8',timeout:90000,env:{...process.env,PATH:process.platform==='win32'?process.env.SystemRoot+'\\System32':'/usr/bin:/bin:/usr/sbin:/sbin'}}

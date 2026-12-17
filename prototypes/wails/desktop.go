@@ -358,9 +358,16 @@ func (d *Desktop) stop() {
 		d.lab.stop()
 	}
 }
+
+const windowsAppID = "com.laya.termdesk"
+
 func (d *Desktop) setupApp(ui fs.FS, webview string) {
+	name, id := "TermDesk Wails", "com.laya.termdesk.wailspreview"
+	if runtime.GOOS == "windows" {
+		name, id = "TermDesk", windowsAppID
+	}
 	opts := application.Options{
-		Name: "TermDesk Wails", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Name: name, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Services:   []application.Service{application.NewService(d)},
 		Assets:     application.AssetOptions{Handler: application.BundledAssetFileServer(ui), DisableLogging: true},
 		Windows:    application.WindowsOptions{WebviewUserDataPath: webview, DisabledFeatures: []string{"RemoveRedirectionBitmap"}},
@@ -368,7 +375,7 @@ func (d *Desktop) setupApp(ui fs.FS, webview string) {
 		OnShutdown: d.stop,
 	}
 	if d.lab == nil && !d.check {
-		opts.SingleInstance = &application.SingleInstanceOptions{UniqueID: "com.laya.termdesk.wailspreview", OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+		opts.SingleInstance = &application.SingleInstanceOptions{UniqueID: id, OnSecondInstanceLaunch: func(application.SecondInstanceData) {
 			if w := d.window(1); w != nil {
 				w.Show()
 				w.Focus()
