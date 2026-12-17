@@ -71,6 +71,7 @@ export async function buildService(target,res){
   runtime(target,res)
   modules(target,res)
   copy('prototypes/wails/service/desktop.cjs','node_modules/electron/index.js')
+  copy('prototypes/wails/service/ssh-client.cjs','out/main/ssh-client.cjs')
   copy('native/resources/'+(mac?'darwin-arm64':'win32-x64'),'security')
   copy('native/fido2/credentials.py','fido2/credentials.py')
   copy('prototypes/rdp/file-plugin/TermDeskFiles.exe','rdp/TermDeskFiles.exe')
@@ -100,6 +101,10 @@ export async function buildService(target,res){
     banner:{js:"const __dirname=import.meta.dirname;"},
     define:{__VMRACK_DEV__:'false'},
     plugins:[{name:'termdesk-service',setup(builder){
+      // Only normal workspace sessions opt into Go. Gateways and migration
+      // checks retain their independently pinned authentication flows.
+      builder.onResolve({filter:/^ssh2$/},args=>
+        /[\\/]ssh\.ts$/.test(args.importer)?{path:'./ssh-client.cjs',external:true}:undefined)
       if(!mac)builder.onResolve({filter:/^node:child_process$/},args=>
         args.importer.endsWith('/fido.ts')||args.importer.endsWith('\\fido.ts')?{path:'./relay.cjs',external:true}:undefined)
       builder.onResolve({filter:/\?(raw|asset)$/},args=>({path:resolve(args.resolveDir,args.path.split('?')[0]),namespace:'resource'}))

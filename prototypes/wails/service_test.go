@@ -211,7 +211,7 @@ func TestServiceDatabase(t *testing.T) {
 }
 
 // A real SSH transport, isolated to IPv4 loopback. The fixture permits only
-// an echo channel and the OS SFTP subsystem, never arbitrary shell commands.
+// echo, a canned system probe and OS SFTP. Never run a supplied command.
 func TestServiceSSHAndSFTP(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("uses macOS OpenSSH subsystem")
@@ -264,6 +264,7 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 	}
 	defer server.Close()
 	remote := t.TempDir()
+	var resized atomic.Bool
 	go func() {
 		for {
 			conn, err := server.Accept()
@@ -291,7 +292,19 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 						defer ch.Close()
 						for req := range reqs {
 							switch req.Type {
-							case "pty-req", "window-change":
+							case "window-change":
+								var size struct{ Cols, Rows, Width, Height uint32 }
+								if ssh.Unmarshal(req.Payload, &size) == nil && size.Cols == 99 && size.Rows == 32 {
+									resized.Store(true)
+								}
+								req.Reply(true, nil)
+							case "exec":
+								req.Reply(true, nil)
+								io.WriteString(ch.Stderr(), "fixture diagnostic")
+								io.WriteString(ch, "ID=debian\n__TERMDESK_UNAME__\nLinux\n")
+								ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+								return
+							case "pty-req":
 								req.Reply(true, nil)
 							case "shell":
 								req.Reply(true, nil)
@@ -311,9 +324,6 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 								return
 							default:
 								req.Reply(false, nil)
-								if req.Type == "exec" {
-									return
-								}
 							}
 						}
 					}()
@@ -329,7 +339,19 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		t.Fatal("authenticated before host approval")
 	}
 	h.must("ssh:close", rejected)
+	h.waitPeers(0)
 	h.expected.Store(ssh.FingerprintSHA256(key.PublicKey()))
+	wrong := decode[string](t, h.must("ssh:create", host, "terminal"))
+	h.must("ssh:connect", wrong, map[string]string{"password": uniqueID()})
+	h.until(wrong, func(e serviceEvent) bool { return e.State == "error" })
+	h.must("ssh:close", wrong)
+	h.waitPeers(0)
+	if !passwordUsed.Load() {
+		t.Fatal("fixture never received the rejected login")
+	}
+	// Future connections must recognize the previously confirmed database key.
+	h.expected.Store("")
+	passwordUsed.Store(false)
 	for _, test := range []struct{ mode, auth string }{{"terminal", "password"}, {"sftp", "password"}, {"terminal", "key"}} {
 		mode := test.mode
 		host["auth"] = test.auth
@@ -341,6 +363,11 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 		id := decode[string](t, h.must("ssh:create", host, mode))
 		h.must("ssh:connect", id, auth)
 		h.until(id, func(e serviceEvent) bool { return e.State == "connected" })
+		if test.auth == "password" {
+			h.waitPeers(1)
+		} else {
+			h.waitPeers(0)
+		}
 		if mode == "terminal" {
 			h.must("ssh:resize", id, 99, 32)
 			h.must("ssh:write", id, "终端回显")
@@ -349,10 +376,23 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 				return string(data) == "终端回显"
 			})
 			h.must("ssh:ack", id, len("终端回显"))
+			if test.auth == "password" {
+				h.exerciseFlow(id, remote)
+				if !resized.Load() {
+					t.Fatal("window change not received")
+				}
+				for !bytes.Contains(h.must("host-systems:list"), []byte("debian")) {
+					select {
+					case <-time.After(10 * time.Millisecond):
+					case <-h.ctx.Done():
+						t.Fatal("exec channel missing system metadata")
+					}
+				}
+			}
 		} else {
 			local := decode[struct{ Token string }](t, h.must("files:choose"))
 			listing := decode[struct{ Path string }](t, h.must("files:remote", id, remote))
-			data := randomBytes(270000)
+			data := randomBytes(2<<20 + 137)
 			name := "回环测试.bin"
 			if err := os.WriteFile(filepath.Join(h.local, name), data, 0600); err != nil {
 				t.Fatal(err)
@@ -371,6 +411,7 @@ func TestServiceSSHAndSFTP(t *testing.T) {
 			}
 		}
 		h.must("ssh:close", id)
+		h.waitPeers(0)
 	}
 	if !keyUsed.Load() || !passwordUsed.Load() {
 		t.Fatal("missing authentication mode")
@@ -472,4 +513,105 @@ func TestServiceElectronBackup(t *testing.T) {
 	h.must("security:begin", "export", token)
 	h.must("database:export", token)
 	h.must("security:end", token)
+}
+
+func (h *serviceTest) waitPeers(count int) {
+	h.t.Helper()
+	until := time.Now().Add(3 * time.Second)
+	for {
+		pool := &h.s.ssh
+		pool.mu.Lock()
+		n := len(pool.peers)
+		pool.mu.Unlock()
+		if n == count {
+			return
+		}
+		if time.Now().After(until) {
+			h.t.Fatalf("Go SSH connection count %d, want %d", n, count)
+		}
+		time.Sleep(time.Millisecond * 5)
+	}
+}
+
+// Cross the production pause threshold without acknowledging any output.
+// After resuming, all buffered terminal data must still arrive in order.
+func (h *serviceTest) exerciseFlow(id, remote string) {
+	const block = 16 << 10
+	sent := make([]byte, 0, 24*block)
+	received := 0
+	read := func() {
+		h.until(id, func(e serviceEvent) bool {
+			if e.Type != "data" {
+				return false
+			}
+			part, err := base64.StdEncoding.DecodeString(e.Data)
+			end := received + len(part)
+			if err != nil || end > len(sent) || !bytes.Equal(part, sent[received:end]) {
+				h.t.Fatal("SSH bytes out of order")
+			}
+			received = end
+			return true
+		})
+	}
+	for i := 0; i < 24; i++ {
+		part := strings.Repeat(string(rune('a'+i)), block)
+		sent = append(sent, part...)
+		h.must("ssh:write", id, part)
+		for i < 16 && received < len(sent) {
+			read()
+		}
+	}
+	for received <= highWater {
+		read()
+	}
+	// SFTP on this same SSH connection must remain live while the terminal is paused.
+	listing := decode[struct{ Path string }](h.t, h.must("files:remote", id, remote))
+	if listing.Path == "" {
+		h.t.Fatal("SFTP stalled behind terminal backpressure")
+	}
+	h.waitPeers(1)
+	select {
+	case p := <-h.events:
+		if p.Event == "ssh:event" {
+			h.t.Fatal("SSH output continued while paused")
+		}
+	case <-time.After(80 * time.Millisecond):
+	}
+	for i := 0; i < 16; i++ {
+		h.must("ssh:ack", id, block)
+	}
+	for received < len(sent) {
+		read()
+	}
+	for i := 0; i < 8; i++ {
+		h.must("ssh:ack", id, block)
+	}
+}
+
+// The remote peer accepts the TCP connection but never sends a banner.
+// Closing the tab must interrupt the handshake well before readyTimeout.
+func TestServiceSSHCancelHandshake(t *testing.T) {
+	h := newServiceTest(t)
+	h.must("security:setup", uniqueID(), 5)
+	server, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	server.SetDeadline(time.Now().Add(5 * time.Second))
+	host := fixtureHost(server.Addr().(*net.TCPAddr).Port)
+	id := decode[string](t, h.must("ssh:create", host, "terminal"))
+	h.must("ssh:connect", id, map[string]string{"password": uniqueID()})
+	conn, err := server.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	h.waitPeers(1)
+	h.must("ssh:close", id)
+	h.waitPeers(0)
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err = io.Copy(io.Discard, conn); err != nil {
+		t.Fatal("SSH socket remained open after close")
+	}
 }

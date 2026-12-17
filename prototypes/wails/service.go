@@ -31,6 +31,7 @@ type packet struct {
 	Bytes   int             `json:"bytes"`
 }
 type service struct {
+	ssh         sshPool
 	relay       helperPool
 	cmd         *exec.Cmd
 	input       io.WriteCloser
@@ -71,6 +72,7 @@ func launch(root, profile string, event func(packet, []byte), native func(packet
 	s := &service{cmd: cmd, input: stdin, ready: make(chan struct{}), done: make(chan struct{}), calls: make(map[uint64]chan result), event: event, native: native}
 	go func() {
 		s.read(out)
+		s.ssh.stop()
 		s.relay.stop()
 		stdin.Close()
 		cmd.Wait()
@@ -127,6 +129,8 @@ func (s *service) read(out io.Reader) {
 				once.Do(func() { close(s.ready) })
 			}
 			s.event(p, frame)
+		case strings.HasPrefix(p.Native, "ssh-"):
+			s.dispatchSSH(p)
 		case p.Native != "":
 			go s.respond(p)
 		default:
