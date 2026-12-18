@@ -195,7 +195,7 @@ onBeforeUnmount(()=>{disposed=true;cancelLog();unsubscribe?.()})
   <section class="managed-processes" :class="docker?'docker-containers':'supervisor-processes'" :aria-label="heading">
     <div class="process-heading">
       <strong>{{heading}}</strong><span>{{ processes.length }}</span>
-      <label><Search aria-hidden="true"/><input v-model="query" class="input" :placeholder="searchLabel" :aria-label="searchLabel"/></label>
+      <label><Search aria-hidden="true"/><input v-model="query" class="input" :placeholder="searchLabel" :aria-label="searchLabel" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
     </div>
     <div class="op-box process-list">
       <div v-for="p in filtered" :key="p.id" class="process" :class="{chosen:p.id===selectedId}">

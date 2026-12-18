@@ -111,7 +111,7 @@ onBeforeUnmount(()=>{alive=false})
 <div class="resource-box">
   <div class="filters">
     <Select v-if="kind==='disk'" v-model="diskType" class="disk-filter" label="磁盘类型" :options="diskTypes"/>
-    <label><Search/><input v-model="query" :aria-label="'搜索'+spec.title" :placeholder="kind==='ssh'?'搜索密钥名称或公钥指纹':kind==='disk'?'搜索云硬盘名称或挂载实例':kind==='metal'?'搜索名称、公网 IP 或系统':'搜索名称、ID 或属性'"/></label>
+    <label><Search/><input v-model="query" :aria-label="'搜索'+spec.title" :placeholder="kind==='ssh'?'搜索密钥名称或公钥指纹':kind==='disk'?'搜索云硬盘名称或挂载实例':kind==='metal'?'搜索名称、公网 IP 或系统':'搜索名称、ID 或属性'" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
     <span v-if="!busy&&!error">{{visible.length}} 项</span>
   </div>
   <p v-if="busy" class="empty" role="status">正在读取{{spec.title}}…</p>

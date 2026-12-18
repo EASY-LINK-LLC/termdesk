@@ -109,7 +109,7 @@ onBeforeUnmount(()=>{++revision})
         <div><strong>{{config.workers||'1'}}</strong><small>工作进程</small></div>
       </div>
       <button class="main-file" @click="showConfig=true"><FileText/><span>{{config.path}}</span><strong>查看主配置</strong></button>
-      <div class="section-title"><h3>站点</h3><input v-model="query" class="input" placeholder="搜索域名、端口或路径" aria-label="搜索站点" @input="expanded=undefined"/></div>
+      <div class="section-title"><h3>站点</h3><input v-model="query" class="input" placeholder="搜索域名、端口或路径" aria-label="搜索站点" @input="expanded=undefined" autocorrect="off" autocapitalize="off" spellcheck="false"/></div>
       <div v-if="sites.length" class="op-box">
         <div v-for="(site,i) in sites" :key="i" class="site">
           <button class="op-row" :aria-expanded="expanded===i" @click="expanded=expanded===i?undefined:i">

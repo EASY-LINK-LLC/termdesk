@@ -108,7 +108,7 @@ onMounted(list);onBeforeUnmount(()=>{disposed=true;rev++;clearTimeout(timer)})
  </template>
  <p v-else-if="systemdStatus==='inactive'" class="op-note">已检测到 systemctl。请以 systemd 作为 PID 1 启动此环境，再刷新服务列表。</p>
  <template v-else>
- <input v-model="query" class="input" :placeholder="docker?'搜索项目或容器':'搜索 systemd 服务'" aria-label="筛选列表"/>
+ <input v-model="query" class="input" :placeholder="docker?'搜索项目或容器':'搜索 systemd 服务'" aria-label="筛选列表" autocorrect="off" autocapitalize="off" spellcheck="false"/>
  <div class="op-caption"><strong>{{docker?(embedded?'容器':'Compose 项目'):'服务'}}</strong></div>
  <div class="op-box op-scroll"><template v-for="(item,index) in entries" :key="item.id"><h4 v-if="docker&&item.group!==entries[index-1]?.group">{{item.group}}</h4>
  <button class="op-row" :class="{chosen:selected===item.id}" @click="selected=item.id"><span>{{item.label}}</span><small class="op-state" :class="stateColor(item.state)">{{item.state}}</small></button></template>

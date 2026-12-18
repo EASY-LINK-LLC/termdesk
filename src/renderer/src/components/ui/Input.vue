@@ -17,6 +17,9 @@ defineEmits<{ "update:modelValue": [value: string] }>();
     ><span class="input-prefix" aria-hidden="true">{{ prefix }}</span
     ><input
       v-bind="$attrs"
+      autocorrect="off"
+      autocapitalize="off"
+      spellcheck="false"
       class="input"
       :type="type || 'text'"
       :value="modelValue"
@@ -32,6 +35,9 @@ defineEmits<{ "update:modelValue": [value: string] }>();
   <input
     v-else
     v-bind="$attrs"
+    autocorrect="off"
+    autocapitalize="off"
+    spellcheck="false"
     class="input"
     :type="type || 'text'"
     :value="modelValue"

@@ -49,7 +49,7 @@ async function submit(){
       <label class="signing-label" :for="formId+'-password'">工作区主密码</label>
       <div class="signing-field">
         <input :id="formId+'-password'" ref="field" v-model="password" class="input" :type="revealed?'text':'password'" autocomplete="off" spellcheck="false" maxlength="2048"
-          :disabled="busy" required :aria-invalid="!!error" :aria-describedby="formId+'-host '+formId+'-context '+formId+'-error'" @input="error=''"/>
+          :disabled="busy" required :aria-invalid="!!error" :aria-describedby="formId+'-host '+formId+'-context '+formId+'-error'" @input="error=''" autocorrect="off" autocapitalize="off"/>
         <PasswordVisibilityButton class="signing-eye" :disabled="busy" :aria-label="revealed?'隐藏主密码':'显示主密码'" :aria-pressed="revealed" @click="revealed=!revealed"><EyeOff v-if="revealed"/><Eye v-else/></PasswordVisibilityButton>
       </div>
       <p :id="formId+'-error'" class="signing-error" aria-live="polite">{{error}}</p>

@@ -134,8 +134,8 @@ onMounted(refresh)
           <p v-if="limitError" class="op-error" role="alert">{{limitError}}</p>
           <template v-if="limits">
             <div class="limit-inputs">
-              <label>软限制<input v-model="soft" class="input" inputmode="numeric" :disabled="!editable"/></label>
-              <label>硬限制<input v-model="hard" class="input" inputmode="numeric" :disabled="!editable"/></label>
+              <label>软限制<input v-model="soft" class="input" inputmode="numeric" :disabled="!editable" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
+              <label>硬限制<input v-model="hard" class="input" inputmode="numeric" :disabled="!editable" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
             </div>
             <p v-if="!validLimits&&editable" class="op-error">{{info.nrOpen?'请输入正整数，软限制 ≤ 硬限制 ≤ '+info.nrOpen:'无法读取单进程上限'}}</p>
             <p v-if="limits.saved.length" class="op-note">已保存 · {{limits.saved.join(' / ')}}</p>

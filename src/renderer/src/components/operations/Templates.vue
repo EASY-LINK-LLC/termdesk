@@ -148,7 +148,7 @@ async function commit() {
         <div class="ft-field">
           <label class="ft-name">模板名称
             <input v-model.trim="draft.name" class="input" required maxlength="80" placeholder="例如：Web 服务" :disabled="busy"
-              :aria-invalid="!!nameError" :aria-describedby="nameError ? formId+'-name-error' : undefined" @input="nameError=''"/>
+              :aria-invalid="!!nameError" :aria-describedby="nameError ? formId+'-name-error' : undefined" @input="nameError=''" autocorrect="off" autocapitalize="off" spellcheck="false"/>
           </label>
           <p v-if="nameError" :id="formId+'-name-error'" class="ft-error" role="alert">{{nameError}}</p>
         </div>
@@ -165,7 +165,7 @@ async function commit() {
             <label :for="formId+'-addresses'" class="ft-name">来源地址</label>
             <small class="ft-hint" :id="formId+'-address-hint'">{{kind==='allowlist'?'允许':'拒绝'}}来自以下地址的入站流量。每行一个 IPv4 地址或 CIDR 网段，最多 64 个。填写 /24 时，末段可为 0–255，按整个网段生效。</small>
             <textarea :id="formId+'-addresses'" v-model="addresses" class="input ft-addresses" rows="4" spellcheck="false" required :disabled="busy"
-                :aria-invalid="!!addressError" :aria-describedby="formId+(addressError?'-address-error':'-address-hint')" placeholder="192.0.2.10&#10;198.51.100.0/24"/>
+                :aria-invalid="!!addressError" :aria-describedby="formId+(addressError?'-address-error':'-address-hint')" placeholder="192.0.2.10&#10;198.51.100.0/24" autocorrect="off" autocapitalize="off"/>
             <p v-if="addressError" :id="formId+'-address-error'" class="ft-error" role="alert">{{addressError}}</p>
           </div>
           <ListPortFields v-model:port="portText" v-model:protocol="protocol" :disabled="busy"/>

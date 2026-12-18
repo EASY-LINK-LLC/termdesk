@@ -89,7 +89,7 @@ watch([() => props.keys.length, () => props.busy], async () => {
           <td class="key-name" :title="key.name">
             <input v-if="slots.actions" class="inline-name" :aria-label="role(i + offset) + '名称'" v-key-name="key"
               @focus="editingSerial = key.serial" @blur="editingSerial = undefined"
-              :maxlength="keyNameLimit" :disabled="busy" autocomplete="off" spellcheck="false" />
+              :maxlength="keyNameLimit" :disabled="busy" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" />
             <template v-else>{{ key.name }}</template>
           </td>
           <td class="serial">{{key.serial}}</td>

@@ -123,7 +123,7 @@ onBeforeUnmount(()=>{alive=false})
   <div class="box">
     <div class="filters">
       <Select v-model="status" label="快照状态" :options="[...states,{value:'expired',label:'已过期'}]"/>
-      <label><Search/><input v-model="query" type="search" placeholder="搜索实例、快照或 ID" aria-label="搜索实例、快照或 ID"/></label>
+      <label><Search/><input v-model="query" type="search" placeholder="搜索实例、快照或 ID" aria-label="搜索实例、快照或 ID" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
       <button v-if="query||status!=='all'" class="link" @click="query='';status='all'">重置</button>
     </div>
     <p v-if="warning" class="warning" role="alert">{{warning}}</p>

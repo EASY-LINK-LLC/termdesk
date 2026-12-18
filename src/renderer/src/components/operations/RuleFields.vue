@@ -27,9 +27,9 @@ function setPort(event: Event) {
      :options="[{value:'tcp',label:'TCP'},{value:'udp',label:'UDP'},{value:'all',label:'ALL'}]"/></label>
    <label>目标端口<input class="input" type="number" min="1" max="65535"
      :value="rule.port" :placeholder="protocol === 'all' ? '留空表示全部端口' : undefined" :disabled="disabled"
-     :required="protocol !== 'all'" @input="setPort"/></label>
-   <label>{{rule.direction==='out'?'目标网段':'来源网段'}}<input v-model.trim="rule.source" class="input" placeholder="0.0.0.0/0" :disabled="disabled" required/></label>
+     :required="protocol !== 'all'" @input="setPort" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
+   <label>{{rule.direction==='out'?'目标网段':'来源网段'}}<input v-model.trim="rule.source" class="input" placeholder="0.0.0.0/0" :disabled="disabled" required autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
    <slot name="scope"/>
-   <label class="wide">备注<input v-model="rule.note" class="input" placeholder="选填" :disabled="disabled" maxlength="80"/></label>
+   <label class="wide">备注<input v-model="rule.note" class="input" placeholder="选填" :disabled="disabled" maxlength="80" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
  </div>
 </template>

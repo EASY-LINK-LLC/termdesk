@@ -72,7 +72,7 @@ async function submit(){
       <div class="inner">
         <label class="field" for="vmrack-usdt-amount">充值金额</label>
         <div class="amount-row"><div class="input-group"><span aria-hidden="true">$</span>
-          <input id="vmrack-usdt-amount" v-model="amount" aria-label="充值金额（美元）" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="输入整数金额" :disabled="busy||pending" :aria-invalid="!!amount&&!valid" aria-describedby="vmrack-usdt-hint"/><small>USD</small></div>
+          <input id="vmrack-usdt-amount" v-model="amount" aria-label="充值金额（美元）" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="输入整数金额" :disabled="busy||pending" :aria-invalid="!!amount&&!valid" aria-describedby="vmrack-usdt-hint" autocorrect="off" autocapitalize="off" spellcheck="false"/><small>USD</small></div>
           <div class="presets" role="group" aria-label="常用金额"><button v-for="n in ['25','50','100']" :key="n" type="button" :disabled="busy||pending" :aria-pressed="amount===n" @click="amount=n">{{n}}</button></div>
         </div>
         <p id="vmrack-usdt-hint" :class="{'bad':amount&&!valid}">{{amount&&!valid?'请输入大于零的整数美元金额。':'按整数美元充值'}}</p>

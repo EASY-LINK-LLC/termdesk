@@ -4,6 +4,9 @@ defineEmits<{ 'update:modelValue': [value: string] }>();
 </script>
 <template>
   <textarea
+    autocorrect="off"
+    autocapitalize="off"
+    spellcheck="false"
     class="input"
     :value="modelValue"
     :aria-label="label"

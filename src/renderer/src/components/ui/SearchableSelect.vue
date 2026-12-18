@@ -44,7 +44,7 @@ function choose(value:unknown){
     <ComboboxInput v-bind="$attrs" class="input searchable-input" :aria-label="label"
      :model-value="open?query:(selected?.label||label)" @update:model-value="query=$event"
      :placeholder="open?'搜索名称、账号或类型':label" :disabled="unavailable" :spellcheck="false"
-     @keydown.enter="!$event.isComposing && $event.preventDefault()" />
+     @keydown.enter="!$event.isComposing && $event.preventDefault()" autocorrect="off" autocapitalize="off" />
     <ComboboxTrigger class="searchable-toggle" :aria-label="'展开'+label" @mousedown.prevent>
      <ChevronDown class="termdesk-select-chevron" aria-hidden="true"/>
     </ComboboxTrigger>

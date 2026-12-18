@@ -42,7 +42,7 @@ async function remove(){
 <template>
  <section class="terminal-tool-panel snippet-panel" aria-label="命令片段">
   <header class="snippet-heading"><h2>Snippets</h2><Button variant="ghost" size="sm" :disabled="!snippetsSupported||busy" @click="edit()"><Plus/>新建</Button></header>
-  <div class="terminal-search"><Search/><input v-model="query" aria-label="搜索命令片段" placeholder="搜索命令片段…" maxlength="256"/><Button variant="ghost" size="icon-sm" aria-label="刷新命令片段" :disabled="snippetsLoading" @click="refreshSnippets"><RotateCw :class="{spinning:snippetsLoading}"/></Button></div>
+  <div class="terminal-search"><Search/><input v-model="query" aria-label="搜索命令片段" placeholder="搜索命令片段…" maxlength="256" autocorrect="off" autocapitalize="off" spellcheck="false"/><Button variant="ghost" size="icon-sm" aria-label="刷新命令片段" :disabled="snippetsLoading" @click="refreshSnippets"><RotateCw :class="{spinning:snippetsLoading}"/></Button></div>
   <div ref="list" class="terminal-history-list snippet-list">
    <div v-for="item in filtered" :key="item.id" :data-snippet-id="item.id" class="command-row snippet-row" :class="{selected:activeId===item.id,expanded:expandedId===item.id}">
     <button class="command-row-main snippet-command" :title="item.command" aria-description="单击展开完整命令，双击填入终端，不执行" :aria-expanded="expandedId===item.id" @click="activeId=item.id;expandedId=expandedId===item.id?'':item.id" @dblclick="paste(item)"><strong>{{item.name}}</strong><span v-if="item.command!==item.name">{{item.command}}</span></button>
@@ -54,7 +54,7 @@ async function remove(){
    <p v-if="!filtered.length&&(snippetsLoading||query)" class="terminal-tool-hint">{{snippetsLoading?'正在读取…':'没有匹配的命令片段'}}</p>
   </div>
  <Dialog v-model:open="editorOpen" :title="editingId?'编辑命令片段':'新建命令片段'" :busy="busy">
-  <form :id="formId" class="host-form" @submit.prevent="save"><label>名称<Input v-model="name" label="片段名称" maxlength="128" required placeholder="例如：检查磁盘空间"/></label><label>命令<textarea v-model="command" class="input snippet-editor" aria-label="片段命令" rows="6" maxlength="8192" required spellcheck="false" placeholder="输入命令或脚本…"/></label></form>
+  <form :id="formId" class="host-form" @submit.prevent="save"><label>名称<Input v-model="name" label="片段名称" maxlength="128" required placeholder="例如：检查磁盘空间"/></label><label>命令<textarea v-model="command" class="input snippet-editor" aria-label="片段命令" rows="6" maxlength="8192" required spellcheck="false" placeholder="输入命令或脚本…" autocorrect="off" autocapitalize="off"/></label></form>
   <template #footer><Button :disabled="busy" @click="editorOpen=false">取消</Button><Button variant="primary" type="submit" :form="formId" :disabled="busy||!snippetsSupported">{{busy?'保存中…':'保存'}}</Button></template>
  </Dialog>
  <Dialog v-model:open="deleting" title="删除命令片段" description="删除后无法恢复。" :busy="busy"><p class="snippet-delete-name">{{deleteTarget?.name}}</p><template #footer><Button :disabled="busy" @click="deleting=false">取消</Button><Button variant="destructive" :disabled="busy" @click="remove">删除</Button></template></Dialog>

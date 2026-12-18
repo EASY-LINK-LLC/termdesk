@@ -25,7 +25,7 @@ function edit(e:Event){
       <input type="range" :aria-label="metered?'每月流量滑块':'固定带宽滑块'" :aria-valuetext="format(sliderValue)" :min="min" :max="sliderMax" :step="step" :value="sliderValue" :style="{'--used':used+'%'}" :disabled="disabled||sliderMax===min" @input="emit('input',($event.target as HTMLInputElement).value)" @click="!value&&emit('input',String(sliderValue))"/>
       <div class="bounds"><span>{{format(min)}}</span><span>{{format(sliderMax)}}</span></div>
     </div>
-    <label class="amount"><input type="number" :aria-label="metered?'每月流量（GB）':'固定带宽（Mbps）'" :min="min" :max="hasCeiling?max:undefined" :step="step" :value="value" :disabled="disabled" required @input="edit"/><span>{{metered?'GB/月':'Mbps'}}</span></label>
+    <label class="amount"><input type="number" :aria-label="metered?'每月流量（GB）':'固定带宽（Mbps）'" :min="min" :max="hasCeiling?max:undefined" :step="step" :value="value" :disabled="disabled" required @input="edit" autocorrect="off" autocapitalize="off" spellcheck="false"/><span>{{metered?'GB/月':'Mbps'}}</span></label>
     <slot/>
   </div>
   <small v-if="!hasCeiling" class="hint">滑块用于快捷调节，也可输入更高带宽。可购范围以平台报价为准。</small>

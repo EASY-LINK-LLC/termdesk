@@ -207,7 +207,7 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
         </template>
 
         <form v-else-if="connecting && needsFidoPin" class="setup-secret-form" @submit.prevent="sendPin">
-          <label>YubiKey FIDO2 PIN<input ref="pinField" v-model="fidoPin" class="input" type="password" autocomplete="off" maxlength="63" required/></label>
+          <label>YubiKey FIDO2 PIN<input ref="pinField" v-model="fidoPin" class="input" type="password" autocomplete="off" maxlength="63" required autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
           <footer class="setup-footer"><Button type="button" variant="ghost" @click="emit('close')">取消</Button><Button type="submit" variant="primary" :disabled="!fidoPin">继续</Button></footer>
         </form>
         <template v-else-if="connecting">
@@ -220,19 +220,19 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
           <h2>选择协议</h2>
           <div class="setup-protocol-card" :class="{selected:selectedProtocol==='ssh'}">
             <button type="button" class="setup-protocol-choice" :aria-pressed="selectedProtocol==='ssh'" aria-label="选择 SSH 协议" @click="selectedProtocol='ssh'"><strong>SSH</strong><p :title="`ssh ${draft.address}`">ssh {{ draft.address }}</p></button>
-            <label :for="portId">端口：<input :id="portId" v-model.number="draft.port" type="number" min="1" max="65535" aria-label="SSH 端口" :disabled="selectedProtocol!=='ssh'" :required="selectedProtocol==='ssh'" @focus="selectedProtocol='ssh'" @keydown.enter="enter($event, advanceProtocol)"/></label>
+            <label :for="portId">端口：<input :id="portId" v-model.number="draft.port" type="number" min="1" max="65535" aria-label="SSH 端口" :disabled="selectedProtocol!=='ssh'" :required="selectedProtocol==='ssh'" @focus="selectedProtocol='ssh'" @keydown.enter="enter($event, advanceProtocol)" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
           </div>
           <div v-if="!sftpOnly" class="setup-protocol-card" :class="{selected:selectedProtocol==='rdp'}">
             <button type="button" class="setup-protocol-choice" :aria-pressed="selectedProtocol==='rdp'" aria-label="选择 RDP 协议" @click="selectedProtocol='rdp'"><strong>RDP</strong><p :title="`rdp ${draft.address}`">rdp {{draft.address}}</p></button>
-            <label :for="rdpPortId">端口：<input :id="rdpPortId" v-model.number="rdpPort" type="number" min="1" max="65535" :disabled="selectedProtocol!=='rdp'" :required="selectedProtocol==='rdp'" aria-label="RDP 端口" @focus="selectedProtocol='rdp'" @keydown.enter="enter($event,advanceProtocol)"/></label>
+            <label :for="rdpPortId">端口：<input :id="rdpPortId" v-model.number="rdpPort" type="number" min="1" max="65535" :disabled="selectedProtocol!=='rdp'" :required="selectedProtocol==='rdp'" aria-label="RDP 端口" @focus="selectedProtocol='rdp'" @keydown.enter="enter($event,advanceProtocol)" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
           </div>
           <label v-if="selectedProtocol==='rdp'&&!sftpOnly" class="setup-protocol-domain">域（可选）<Input v-model="rdpDomain" label="RDP 域" maxlength="256" autocomplete="off"/></label>
           <footer class="setup-footer setup-protocol-actions"><Button variant="ghost" class="setup-secondary" @click="emit('close')">关闭</Button><Button variant="primary" class="setup-primary setup-end" type="submit" :disabled="!portValid">继续</Button></footer>
         </form>
 
         <form v-else-if="step === 'identity'" class="setup-identity-form" @submit.prevent="submit()">
-          <label class="setup-floating-field" :for="usernameId"><span>用户名</span><input :id="usernameId" ref="usernameField" v-model="draft.username" autocomplete="username" required maxlength="256" @input="changeUsername" @keydown.enter="enter($event, () => submit())"/></label>
-          <div class="setup-identity-search"><Search aria-hidden="true"/><input v-model="identityQuery" aria-label="搜索已保存凭据" placeholder="搜索已保存凭据" maxlength="256"/><Keyboard aria-hidden="true"/></div>
+          <label class="setup-floating-field" :for="usernameId"><span>用户名</span><input :id="usernameId" ref="usernameField" v-model="draft.username" autocomplete="username" required maxlength="256" @input="changeUsername" @keydown.enter="enter($event, () => submit())" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
+          <div class="setup-identity-search"><Search aria-hidden="true"/><input v-model="identityQuery" aria-label="搜索已保存凭据" placeholder="搜索已保存凭据" maxlength="256" autocorrect="off" autocapitalize="off" spellcheck="false"/><Keyboard aria-hidden="true"/></div>
           <div class="setup-identities" aria-label="已保存凭据">
             <button v-for="item in identities" :key="item.id" type="button" class="setup-identity-card" :class="{ selected: selectedId === item.id }" :disabled="!credentialUsable(item)" :aria-pressed="selectedId === item.id" :title="credentialUsable(item) ? item.name || item.username : '请先在密钥管理补充账号'" @click="chooseIdentity(item)">
               <span class="setup-identity-icon" aria-hidden="true"><IdCard/></span><span class="setup-identity-text"><strong>{{ item.name || item.username || '未命名凭据' }}</strong><small>{{ isFidoReference(item.id) ? 'YubiKey FIDO2' : item.kind === 'key' ? 'SSH 密钥' : '密码' }}{{ !credentialUsable(item) ? ' · 缺少账号' : '' }}</small></span>
@@ -245,8 +245,8 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
         </form>
 
         <form v-else class="setup-secret-form" @submit.prevent="submit()">
-          <div v-if="draft.auth === 'password'" class="setup-secret-field"><input ref="secretField" v-model="password" :type="reveal ? 'text' : 'password'" aria-label="SSH 密码" placeholder="密码" autocomplete="off" maxlength="8192" @keydown.enter="enter($event, () => submit())"/><PasswordVisibilityButton :aria-label="reveal ? '隐藏密码' : '显示密码'" :aria-pressed="reveal" @click="reveal = !reveal"><Eye v-if="reveal"/><EyeOff v-else/></PasswordVisibilityButton></div>
-          <template v-else><Button class="setup-key-file setup-secondary" :disabled="choosingKey" @click="chooseKey"><KeyRound/>{{ choosingKey ? '正在选择…' : keyName || '选择私钥文件' }}</Button><div class="setup-secret-field"><input ref="secretField" v-model="passphrase" :type="reveal ? 'text' : 'password'" aria-label="私钥口令" placeholder="私钥口令（未加密可留空）" autocomplete="off" maxlength="8192" @keydown.enter="enter($event, () => submit())"/><PasswordVisibilityButton :aria-label="reveal ? '隐藏口令' : '显示口令'" :aria-pressed="reveal" @click="reveal = !reveal"><Eye v-if="reveal"/><EyeOff v-else/></PasswordVisibilityButton></div></template>
+          <div v-if="draft.auth === 'password'" class="setup-secret-field"><input ref="secretField" v-model="password" :type="reveal ? 'text' : 'password'" aria-label="SSH 密码" placeholder="密码" autocomplete="off" maxlength="8192" @keydown.enter="enter($event, () => submit())" autocorrect="off" autocapitalize="off" spellcheck="false"/><PasswordVisibilityButton :aria-label="reveal ? '隐藏密码' : '显示密码'" :aria-pressed="reveal" @click="reveal = !reveal"><Eye v-if="reveal"/><EyeOff v-else/></PasswordVisibilityButton></div>
+          <template v-else><Button class="setup-key-file setup-secondary" :disabled="choosingKey" @click="chooseKey"><KeyRound/>{{ choosingKey ? '正在选择…' : keyName || '选择私钥文件' }}</Button><div class="setup-secret-field"><input ref="secretField" v-model="passphrase" :type="reveal ? 'text' : 'password'" aria-label="私钥口令" placeholder="私钥口令（未加密可留空）" autocomplete="off" maxlength="8192" @keydown.enter="enter($event, () => submit())" autocorrect="off" autocapitalize="off" spellcheck="false"/><PasswordVisibilityButton :aria-label="reveal ? '隐藏口令' : '显示口令'" :aria-pressed="reveal" @click="reveal = !reveal"><Eye v-if="reveal"/><EyeOff v-else/></PasswordVisibilityButton></div></template>
           <p v-if="!secure" class="setup-hint">本地安全存储不可用，仅用于本次连接</p>
           <footer class="setup-footer"><Button variant="ghost" class="setup-secondary" @click="emit('close')">关闭</Button><div class="setup-split-button setup-end"><Button variant="primary" class="setup-primary" type="submit" :disabled="!secretReady || choosingKey">{{ primaryLabel }}</Button><DropdownMenu :items="splitActions" @select="submitAction"><Button variant="primary" class="setup-primary setup-menu-button" aria-label="选择连接和保存方式" :disabled="!secretReady || choosingKey"><ChevronDown/></Button></DropdownMenu></div></footer>
           <div v-if="showLogs" :id="logsId" class="setup-log-card" role="region" aria-label="连接日志"><p v-for="(line, index) in logs" :key="index">{{ line }}</p><p v-if="!logs.length">尚未开始连接</p></div>
@@ -264,8 +264,8 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
         <section>
           <h3>连接</h3>
           <div class="editor-endpoint">
-            <label>主机地址<input ref="drawerField" v-model="editHost.address" class="input" required maxlength="256" spellcheck="false"/></label>
-            <label>SSH 端口<input v-model.number="editHost.port" class="input" type="number" min="1" max="65535" required/></label>
+            <label>主机地址<input ref="drawerField" v-model="editHost.address" class="input" required maxlength="256" spellcheck="false" autocorrect="off" autocapitalize="off"/></label>
+            <label>SSH 端口<input v-model.number="editHost.port" class="input" type="number" min="1" max="65535" required autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
           </div>
         </section>
         <section>

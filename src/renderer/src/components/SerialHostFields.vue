@@ -33,7 +33,7 @@ onMounted(refresh)
   </div>
   <p v-if="error" role="status">{{error}}</p>
   <div class="form-row serial-framing">
-    <label>波特率<input v-model.number="settings.baudRate" class="input" type="number" aria-label="波特率" min="1" max="4000000" step="1" required/></label>
+    <label>波特率<input v-model.number="settings.baudRate" class="input" type="number" aria-label="波特率" min="1" max="4000000" step="1" required autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
     <label>数据位<Select :model-value="String(settings.dataBits)" :options="dataOptions" label="数据位" @update:model-value="settings.dataBits=Number($event) as SerialSettings['dataBits']"/></label>
     <label>停止位<Select :model-value="String(settings.stopBits)" :options="stopOptions" label="停止位" @update:model-value="settings.stopBits=Number($event) as SerialSettings['stopBits']"/></label>
   </div>
