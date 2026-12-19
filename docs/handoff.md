@@ -1,6 +1,104 @@
 # TermDesk 当前交接
 
-更新于 2026-12-09。本轮完成了主机库标签返回、启动时的分组状态，以及 VMRack 控制台和购买界面的调整。Windows RDP 和 Rocky Linux 防火墙的既有真机待验收项保留在下文。
+更新于 2026-12-19。**当前版本为 0.2.20，待用户实机测试。** 自 0.2.16 起，Mac 和 Windows 均使用根目录的 Electron + Node.js 实现，Wails 留作历史对照。
+
+## 当前代码与安装包
+
+| 项目 | 交接状态 |
+| --- | --- |
+| Windows x64 | 本地修复包为 `release/win/TermDesk-0.2.20-windows-x64-setup.exe`，未签名。已解包比对 330 个文件，远程 Windows 安装和启动待用户确认。 |
+| Mac ARM64 | 本机 `/Applications/TermDesk.app` 主进程与修复版一致。临时签名通过校验，未公证。按用户要求未代为启动。 |
+| 构建与发布 | 这次仅提交源码、测试和文档，跳过 CI，不打标签、不发布。参见[构建文档](RELEASE.md)和[桌面 CI](../.github/workflows/desktop-build.yml)。 |
+
+两个版本共用 SQLCipher 数据库。备份后退出旧客户端，再以同一用户启动新版。Electron 在写入前检查原文件是否已被替换或修改。浏览器本地偏好可能需要重新设置。历史预览目录不自动合并。
+
+## 0.2.20 修复和待验收项
+
+**两端都应使用修复包。** 首包和修复包的版本号相同。首包在 Electron 主进程加载时报告 `Named export 'utils' not found`。[远程登录模块](../src/main/rdpLogin.ts)已改用默认导入的 `ssh2.utils.parseKey`。[打包检查](../scripts/verify-desktop-package.cjs)现在会拦截不受支持的命名导出，已验证旧包会被拒绝，两端新包的主进程一致。此检查不代表应用已通过实机启动验证。
+
+1. **重新连接 RDP。** 两端更新后新建连接以协商签名通道。在远程 Windows 的「密钥管理」点击「读取钥匙」。关闭预览后，最近一次收到的公钥留在 YubiKey 分组，锁屏清空。填写 SSH 账号并保存登录方式后，才能在 SSH 主机中绑定对应条目。目标服务器需要已授权该公钥。
+2. **优先验收 Mac 授权。** 保持智能卡共享关闭，分别新建 SSH 和 SFTP 连接。Mac 应显示来源、账号和服务器指纹，核对后在 Mac 输入 PIN 并触摸。已知指纹改变时拒绝签名。复测取消、切换标签和锁屏后迟到的触摸无效。
+3. **单独验收智能卡触摸。** 仅在可信 Windows 上开启「共享智能卡」，选用兼容 FIDO over CCID 的 YubiKey 5.8。Mac 需另行确认向 Windows 提供凭据 ID，远端可保留该 ID。若设备、凭据或服务器要求用户验证，改用 Mac 授权，Windows 不收集 PIN。完成后关闭共享。详见[两种登录方式](CREDENTIALS.md#从远程-windows-使用-mac-上的-yubikey-登录-ssh-和-sftp)。
+4. **复验焦点与输入。** 0.2.19 上已复现切回 Mac 窗口时误报传输失败。修复后自动同步异常只进「诊断」，主动操作失败仍提示。实测切换应用、中文输入法切换、嵌套桌面缩放及双向复制。
+
+已通过类型检查、生产构建、模拟 SSH 和 SFTP 握手、加密工作区绑定、界面模拟和 Mac FreeRDP 回环测试。回环测试覆盖文件、公钥和登录三个通道。真实 Windows 与实体钥匙的端到端结果待确认。
+
+本地测试包默认直接交付 Mac 的 `.app` 和 Windows 的安装 `.exe`，不额外生成 ZIP 或独立校验文件。Mac 如只需要应用，生产构建后使用 `node_modules/.bin/electron-builder --mac dir --arm64 --publish never`。用户自行安装和测试，除非另行要求，不启动应用或覆盖已安装版本。
+
+## 0.2.18 双端测试
+
+- 后续用户截图确认 0.2.17 在另一目标上成功显示嵌套桌面，内层文字和图标偏小。0.2.18 同步 Windows 初始与动态桌面的 DPI 请求，真实高分屏效果待复验。
+- Mac 上的钥匙由 Mac 读取。Windows 远程会话使用独立的 TDPUB 通道临时预览 SSH 公钥，保留本机服务的控制台限制。[操作流程与范围](CREDENTIALS.md#在远程-windows-查看-mac-上的-yubikey-ssh-公钥)。Mac 回环通道及模拟数据测试通过，真实 Windows 接收和实体钥匙联测待验收。
+
+## 0.2.17 Windows 测试包
+
+- Windows Server 2019 上第 10 版 RDP 控件已注册，实际创建返回 `0x80040111`。第 9 和 8 版均可在本机创建。新版按 10 → 9 → 8 尝试，仅在控件类不可用或未注册时切换。
+- 已在上述 Windows 上覆盖安装 0.2.17，解锁后原主机条目保留。嵌套 RDP 诊断确认自动选中 `MsRdpClient9`。连接目标时报 `rdp-disconnected-516`，同机系统远程桌面连接同一地址和端口也失败。尚未验证登录或桌面交互。
+- `npm run package:win` 从工作区构建并自动重编原生 RDP 助手和文件插件。控件选择测试和 134 项相关测试通过。已解开安装包核对程序、RDP 运行时和前端资源。
+
+## 0.2.16 验证
+
+- 生产构建和类型检查通过。12 个文件 245 项定向测试通过，另有 14 项跳转和账号测试通过，其中 OpenSSH、SFTP 和账号变更使用一次性断网 Rocky 容器。浏览器模拟验证 A → B → C → B → A、PIN、取消及失败。
+- 使用 0.2.15 Mac 包中的安全助手和临时工作区，通过两项 Electron 与 Wails 互通测试，覆盖主机、凭据和命令片段。未打开个人数据库。
+- 使用 Mac 包内 Electron 分别加载两平台 app.asar，通过密码、私钥、加密私钥和错误密码拒绝四种内存 SSH 场景。Windows 真机覆盖安装、实体 YubiKey、RDP 和现场服务器仍待验证。
+
+## SSH 和 YubiKey 待复验
+
+- **运维账号**　[账号创建](../src/main/linuxAccount.ts)在公钥检查前调用 [AllowUsers 检查](../src/main/ssh-allow-users.sh)，与 root 策略共用[配置校验和回滚](../src/main/ssh-config-update.sh)。未启用时不创建全局白名单，已有限制按[账号说明](CREDENTIALS.md#权限与默认值)处理。失败停在白名单步骤，原会话可重试。Rocky 9.9 临时容器已通过自动补齐、双模拟 YubiKey 公钥检查、普通密钥实际登录和模拟重载失败回滚。尚未在用户服务器或 Windows 实体钥匙上验收新代码。
+- **直接登录**　另一张截图已通过指纹校验，显示「等待插入 YubiKey」后失败。核对新包是否出现 PIN 或触摸提示，以及最后显示的是公钥未确认、已签名但登录未通过、还需要额外认证，还是连接中断。保留原有主机指纹校验和硬件确认流程。[登录诊断](../src/main/sshLogin.ts) · [连接页](../src/renderer/src/components/ConnectionSetup.vue)
+- **排查边界**　收到反馈后先对照项目调试日志和实际版本，记录脱敏后的错误文案和阶段。此前本地日志未覆盖用户的 Windows 现场。未连接截图中的主机。不要记录 PIN、密钥、密码、终端正文或原始 IPC 内容。
+
+## 0.2.15 系列历史验证记录
+
+- 93 项 Vitest 测试、前端类型检查、Go 静态检查和 12 组 Go 竞态测试通过。Mac 本机回环 SSH、SFTP 及模拟双 YubiKey 覆盖签名前后失败、PIN、触摸和重试。Windows x64 测试程序已交叉编译，并检查了 Windows 网络错误码映射。
+- 0.2.15.1 已按用户要求做本地打包。Windows 真机覆盖安装、原数据库读取、实体 YubiKey 以及用户服务器上的登录结果仍待反馈。未重新构建 Mac 安装包。
+- 交接时使用本地已有的 Wails 内嵌资源复跑 9 组 Go 定向测试，覆盖账号步骤、错误提示、登录阶段、内存 SSH 和文件诊断，全部通过。链接器提示 macOS 目标版本不一致和重复链接 `-lobjc`，未在旧版 macOS 验收。
+- Mac 和 Windows 的 0.2.15 共四份归档与各自的 `SHA256SUMS.txt` 一致。单独计算的 Windows 0.2.15.1 安装包 SHA-256 为 `1564c2bd1610286259d83ba50c0fc9f39c8faacf0f7b6ec526a63034d09821f6`，可用于核对现场拿到的文件。
+
+---
+
+## 多级 SSH 跳转
+
+[使用说明](OPERATIONS.md#多级-ssh-跳转) · [会话切换](../src/renderer/src/components/SshWorkspace.vue) · [Electron 转发](../src/main/sshJump.ts)。只有受管跳转会切换面板，原生嵌套 SSH 保留前台保护。账号验证及防火墙复核沿用同一路径。已纳入 0.2.16。
+
+在本地隔离 Rocky Linux 环境验证过三级 OpenSSH、SFTP、性能采样和逐级退出。Wails 回环测试用相同逻辑地址区分 B、C，并用模拟设备验证签名。浏览器测试使用模拟桥接。Windows 实机、实体 YubiKey 和现场转发策略待验收。
+
+## SSH 机器性能
+
+- **入口**　登录或重连后默认展开「机器性能」。波形图标在盾牌和扳手之间。当前布局以 [ConnectionView.vue](../src/renderer/src/components/ConnectionView.vue) 和[运维说明](OPERATIONS.md) 为准，早期预览图中的工具顺序已经变化。
+- **采集**　远端 Linux 需要 Python 3 和 procfs。[性能面板](../src/renderer/src/components/operations/MachinePerformance.vue) 约每 2 秒只读采样一次，保留最近 60 秒的 CPU、内存和所选网卡收发趋势。CPU 和网速从第二次采样开始显示。暂停、收起侧栏、切走工具、隐藏会话或锁定后停止轮询。[采集脚本](../src/main/linux-metrics.py) · [速率计算](../src/shared/machinePerformance.ts)
+- **磁盘**　挂载点容量、inode 使用率和目录扫描已整合到「磁盘使用率」。复验时进入子目录，等两次刷新，确认路径和选中项保留，目录不会自动重扫。再检查从右键菜单跳转到 SFTP。[磁盘组件](../src/renderer/src/components/operations/Disk.vue)
+- **验证范围**　本次交接复跑了 [3 项采样计算测试](../tests/performance.test.ts) 和 [3 项 Linux 采集测试](../tests/test_linux_metrics.py)，均通过。此前以无特权用户在 Debian、Ubuntu、Rocky 和 CentOS 容器验证过采集；[侧栏测试](../tests/integration/performance-toolbar.mjs) 使用模拟 SSH 数据。新增的 AlmaLinux 9 尚未在本会话验证，可按[实验环境说明](SSH_LAB.md) 在现有容器补测。
+- **终端输入与监控**　旧版在采样前检查前台进程，检查期间的按键会触发「终端正在使用或会话已变化」。现有 [SSH 会话逻辑](../src/main/ssh.ts) 让只读性能采样使用独立执行通道，忽略输入变化，仍检查连接、终端通道和嵌套 SSH。Wails 通过 [session-build.mjs](../prototypes/wails/session-build.mjs) 复用该逻辑。排查时按窗口和同一请求编号对照日志中的 `ssh:operation` 与 `performance`。
+- **待实机复验**　SSH 登录后保持「机器性能」可见，连续输入、停在半条命令上、再按回车，观察多个约 2 秒的采样周期。曲线应持续更新，输入应完整保留。进入未接管的原生嵌套 SSH 后应暂停，退出后可恢复。交接时重跑 `npm test -- tests/ssh.test.ts tests/performance.test.ts`，共 43 项通过，覆盖模拟输入、断线和嵌套 SSH。
+- **侧栏**　「磁盘使用率」内可扫描目录，双击只更新目录区域，「在 SFTP 中打开」与扫描操作同栏。扳手页保留「常用功能」和「常用软件」，软件状态进入详情后查看。「Linux 参数优化」默认两项设置、三项只读指标，逐项展开，修改需确认。此前已用[模拟页面](../tests/integration/software-shortcuts.mjs)验证交互，未向真实主机写入参数。参见[运维说明](OPERATIONS.md)。
+
+## Windows RDP 剪贴板待验收
+
+用户此前确认 Windows YubiKey 读取修复有效。RDP 双向复制、拖入文件和 SFTP「准备 Windows 插件」仍需单独验收。同一主机使用 mstsc 时文本和文件复制均正常。真机复验时分别在本机复制文本和文件，切回 TermDesk 后直接按第一次 Ctrl+V，再测反向复制和插件发送。向远程桌面拖入文件应被拒绝，剪贴板内容应保持不变。打开第二个会话并锁屏，检查剪贴板隔离与锁屏保护。
+
+[Windows 文件互通](RDP_INTERACTION.md)保留文字和文件双向 Ctrl+C / Ctrl+V，SFTP 拖放独立保留。Windows 作为 RDP 客户端时，[原生控件](../prototypes/rdp/native/windows/RdpHost.cs) 的 `RedirectSmartCards` 仍为 `false`。Mac 作为客户端时已支持[智能卡共享](RDP.md#智能卡共享)，适用于第一层 Windows 会话。
+
+---
+
+## 2026-12-16 运维工具交接
+
+以下功能已随 `e25c3f7` 进入当前 `main`。后续从 [Electron SSH 会话](../src/main/ssh.ts) 和 [运维操作](../src/main/operations.ts) 跟进。
+
+| 入口 | 接手时保留的行为 |
+| --- | --- |
+| [一键初始化与账号管理](CREDENTIALS.md#一键初始化仅执行一次) | 已初始化的主机禁止再次初始化。保留当前会话处理待完成步骤，后续变更走同级的运维账号管理、SSH 端口、root 登录策略或 root 密码入口。sudo 和 su 授权跟随目标账号。 |
+| [Supervisor 与 Docker](OPERATIONS.md) | 区分服务整体和单个进程或容器的启停。Supervisor 支持全局模板、配置文件编辑和手动重载。Docker 直接管理容器。独立 SSH 通道跟随日志，需借用提权终端时等空闲再读，不能打断用户输入。 |
+| [Nginx 站点](OPERATIONS.md#nginx-站点) | HTTP、HTTP 转 HTTPS、HTTPS、双协议分别支持静态网站与反向代理，八套模板按组合跨主机保存。编辑已有站点核对文件版本。写入时用 `nginx -T` 校验，错误或新增域名冲突会回滚。手动重载才应用变更。 |
+| [MySQL、PostgreSQL、Redis](OPERATIONS.md#数据库容器) | 单机 Compose 默认绑定服务器回环地址。支持健康检查、运行指标、日志、启停和重启。数据库页对外部容器只读。移除托管容器保留数据和凭据，重新部署已有数据要用原镜像版本。 |
+
+**此前验证**　100 项 Vitest、40 项 Python 定向测试、类型检查和[模拟会话界面测试](../tests/integration/software-shortcuts.mjs)通过。隔离容器中验证了八套 Nginx 配置的语法、HTTP 和 HTTPS 响应、301 跳转保留路径和查询参数，以及错误配置回滚。MySQL 8.4、PostgreSQL 17、Redis 8 实测启动、健康检查、目录复用和指标读取。未在生产服务器部署，未验证高可用或备份恢复。
+
+**下一轮运维验收**　用当前 Electron 客户端连接可恢复的测试机，分别验证直接 root 登录和普通用户提权后的站点写入与重载、数据库启停和终端输入期间的日志跟随。可按[五台 SSH 实验环境说明](SSH_LAB.md)先检查现有容器。重建会清空实验机上的变更，仅在用户要求重建时执行。
+
+## 2026-12-09 及更早的历史记录
+
+下文保留此前各页面的验收说明和历史待办。版本和提交状态以上文为准。
 
 ## 主机库、SSH 与 SFTP
 
@@ -20,7 +118,7 @@
 
 本轮已通过 `npm run build`。[主机库浏览器测试](../tests/integration/host-create.mjs) 覆盖重载后的默认分组和嵌套折叠。[Electron 集成测试](../tests/integration/vmrack-electron.mjs) 使用模拟账号，覆盖三个管理页面分别经 SSH、SFTP 和 SSH → SFTP 返回，检查密钥搜索、云硬盘资源页和请求次数，也检查线路提示能在弹窗前被鼠标命中。没有使用真实账号下单或扣费。上述改动仍在工作区，本轮未提交或制作新安装包。
 
-## 代码与测试包
+## 历史代码与测试包（0.2.3）
 
 - 本地 `main` 与本地记录的 `origin/main` 均指向 `2ffed0c`（版本 0.2.2）。此前推送的 `cce7de5` 已包含「新增 Linux SSH」「新增 Windows RDP」「新增串口」三个独立弹窗。新建 Linux SSH 默认使用密码，编辑已有主机保留原认证方式。
 - 防火墙自动读取的修改和两个回归测试仍在工作区，尚未提交或推送。工作区还包含 VMRack、工作区数据库测试及升至 0.2.3 的变更。单独提交防火墙修复时核对差异，保留这些并行改动。

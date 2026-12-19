@@ -21,14 +21,16 @@ const instructions: Record<YubiKeyRole,string> = {
   'backup-file': '请插入一把与此备份配对的 YubiKey。',
 }
 const state = ref<{
-  id: string; stage: 'insert' | 'choose' | 'connecting' | 'reading' | 'touch' | 'failed'
+  id: string; stage: 'insert' | 'choose' | 'connecting' | 'reading' | 'touch' | 'failed' | 'rdp-public'
   action?:'read'|'create'
+  login?:string
   serials?:number[]
   role:YubiKeyRole; message:string; removalSerial?:number; elevationTarget?:string; choices?:PivChoice[]; selected?:number
 }>()
-const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败'}
+const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败','rdp-public':'等待 Mac 发送 SSH 公钥'}
 const title = computed(() => {
   const current=state.value
+  if(current?.stage==='choose'&&current.login)return '授权 SSH 登录'
   if(current?.stage==='choose'&&current.role==='fido')return current.action==='create'?'新增 FIDO2 SSH 密钥':'读取 YubiKey 凭据'
   return titles[current?.stage??'insert']
 })
@@ -87,13 +89,18 @@ async function receive(event: YubiKeyPromptEvent) {
     if(state.value.role!=='fido'||!['insert','connecting','choose'].includes(state.value.stage))return
     state.value.stage='choose'
     state.value.action=event.action
+    state.value.login=event.login
     state.value.serials=event.serials
-    state.value.message=''
+    state.value.message=event.login?'正在 Mac 上授权 '+event.login:''
   } else if (event.stage === 'fido') {
     if(state.value.role!=='fido'||state.value.stage==='failed')return
     // Device lists and discovery progress arrive on separate pipes.
     if(state.value.serials&&event.phase!=='reading')return
     state.value.stage=event.phase==='waiting'?'insert':event.phase
+    if(event.phase==='rdp-public'){
+      state.value.message='请在两分钟内到 Mac 上确认授权并输入 PIN。若未弹窗，请在 Mac 远程桌面工具栏点击「发送公钥」。Windows 仅接收公钥。'
+      return
+    }
     state.value.message=event.phase==='waiting'?instructions.fido:event.phase==='connecting'
       ?'已检测到 YubiKey，正在连接 FIDO2 接口。':'正在读取 FIDO2 凭据，请保持钥匙连接。'
   } else if (event.stage === 'devices') {
@@ -184,7 +191,7 @@ onBeforeUnmount(() => {
       <p v-if="state.removalSerial">将移除序列号为 {{ state.removalSerial }} 的钥匙</p>
       <p v-if="state.elevationTarget">提权验证 · {{ state.elevationTarget }}</p>
       <p v-if="cancelling || state.message" id="key-prompt-message" :class="{failed: state.stage === 'failed'}" role="status">{{ cancelling ? '正在取消…' : state.message }}</p>
-      <FidoCredentialForm v-if="state.stage==='choose' && state.action && state.serials && !cancelling" :key="state.id" :prompt-id="state.id" :action="state.action" :serials="state.serials" @cancel="dismiss"/>
+      <FidoCredentialForm v-if="state.stage==='choose' && state.action && state.serials && !cancelling" :key="state.id" :prompt-id="state.id" :action="state.action" :login="Boolean(state.login)" :serials="state.serials" @cancel="dismiss"/>
       <Button v-if="alternatives.length===1" :key="alternatives[0].serial" class="device-choice alternate" size="sm" :disabled="cancelling" @click="selectDevice(alternatives[0].serial)">
         {{ choiceLabel(alternatives[0]) }}
       </Button>

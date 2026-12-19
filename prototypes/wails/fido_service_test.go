@@ -108,6 +108,11 @@ func TestServiceFIDO(t *testing.T) {
 		}
 		refs = append(refs, "fido:"+str(e["id"]))
 	}
+	device, _, _, _, err := ssh.ParseAuthorizedKey([]byte(str(stored[0]["publicKey"])))
+	if err != nil {
+		t.Fatal("fixture public key")
+	}
+	h.jumpPath(device, refs[0], pin)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +192,35 @@ func TestServiceFIDO(t *testing.T) {
 		})
 		if pins != tc.pins || touches != tc.touches {
 			t.Fatal("unexpected PIN or touch count", pins, touches)
+		}
+		h.must("ssh:close", id)
+	}
+	// Both paths start with device selection. A failure before signing
+	// must not be presented as the same error as a refused signed login.
+	for _, tc := range []struct {
+		index   int
+		signed  bool
+		message string
+	}{
+		{0, false, "SSH 服务未确认 YubiKey 公钥，请核对目标账号和已授权的公钥"},
+		{1, true, "YubiKey 已签名，但 SSH 登录未通过，请核对服务器认证策略"},
+	} {
+		id := start("backup", tc.index, tc.signed)
+		selected, touched := false, false
+		h.until(id, func(e serviceEvent) bool {
+			if e.Message == "等待插入 YubiKey" {
+				selected = true
+			}
+			if e.Type == "fido-pin" {
+				h.must("ssh:fido-pin", id, pin)
+			}
+			if e.Message == "等待触摸 YubiKey" {
+				touched = true
+			}
+			return e.State == "error" && e.Message == tc.message
+		})
+		if !selected || touched != tc.signed {
+			t.Fatal("wrong hardware login stage")
 		}
 		h.must("ssh:close", id)
 	}

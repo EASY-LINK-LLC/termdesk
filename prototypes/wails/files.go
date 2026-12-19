@@ -71,6 +71,8 @@ func fileFailure(err error) error {
 		return errors.New("文件或目录不存在")
 	case 3:
 		return errors.New("没有权限")
+	case 6, 7:
+		return errors.New("SFTP 连接已断开，请重新连接")
 	case 8:
 		return errors.New("服务器不支持此操作，原文件未被覆盖")
 	}
@@ -166,17 +168,17 @@ func localList(root, dir string) (object, error) {
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, fileError
+		return nil, fileFailure(err)
 	}
 	defer r.Close()
 	f, err := r.Open(dir)
 	if err != nil {
-		return nil, fileError
+		return nil, fileFailure(err)
 	}
 	defer f.Close()
 	items, err := f.Readdir(20001)
 	if err != nil && err != io.EOF {
-		return nil, fileError
+		return nil, fileFailure(err)
 	}
 	if dir == "." {
 		dir = ""
@@ -379,7 +381,7 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 			if _, e := fs.Lstat(target); e == nil {
 				return nil, errors.New("目标名称已存在")
 			} else if !os.IsNotExist(e) {
-				return nil, fileError
+				return nil, fileFailure(e)
 			}
 			err = fs.Rename(base, target)
 		case "delete":
@@ -416,8 +418,11 @@ func (s *service) files(w int, ch string, p params) (any, error) {
 			return false, nil
 		}
 		current, e := fs.Lstat(b)
-		if e != nil || st.Mode().Type() != current.Mode().Type() {
-			return nil, fileError
+		if e != nil {
+			return nil, fileFailure(e)
+		}
+		if st.Mode().Type() != current.Mode().Type() {
+			return nil, errors.New("目标类型已变化，请刷新后重试")
 		}
 		mode := os.FileMode(m & 0777)
 		if m&04000 != 0 {
@@ -572,7 +577,7 @@ func (t *transfer) copy(ctx context.Context, c, d *connection, base string, r ob
 			src, dst = dst, src
 		}
 	}
-	if r["direction"] == "remote-copy" && strings.EqualFold(str(c.host["address"]), str(d.host["address"])) && c.host["port"] == d.host["port"] && (src == dst || strings.HasPrefix(dst, src+"/")) {
+	if r["direction"] == "remote-copy" && c.route == d.route && strings.EqualFold(str(c.host["address"]), str(d.host["address"])) && c.host["port"] == d.host["port"] && (src == dst || strings.HasPrefix(dst, src+"/")) {
 		return fileError
 	}
 	type item struct {

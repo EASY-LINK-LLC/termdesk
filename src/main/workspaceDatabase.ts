@@ -4,7 +4,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { derive, minutes, password, seal, unseal, validateLegacy, type Sealed } from './security'
-import { SecureNative, validKey, validPair, validStoredPair, type Pair, type HardwareKey } from './secureNative'
+import { databaseVersion, SecureNative, validKey, validPair, validStoredPair, type Pair, type HardwareKey } from './secureNative'
 import { parseRootPasswords, rootPasswordDocument, sameServer } from './hostRootPasswords'
 import { parseWorkspace, type Host } from '../shared/model'
 import { approvalExpired, keyRoles, validKeyName, maxWorkspaceKeys, NEVER_LOCK, type KeyTarget, WorkspacePasswordError, type SecurityState, type LockMinutes } from '../shared/security'
@@ -82,6 +82,7 @@ function checkContent(name:FileName,text:string){
 export class WorkspaceDatabase implements DocumentStore {
  readonly file:string
  private snapshot?:Snapshot
+ private fileVersion?:string
  private sessionSecrets = new Map<string,Sealed>()
  private dataKey?:Buffer
  private failure?:string
@@ -96,7 +97,11 @@ export class WorkspaceDatabase implements DocumentStore {
  }
  async initialize(){
   mkdirSync(this.directory,{recursive:true,mode:0o700})
-  try{if(lstatSync(this.file,{throwIfNoEntry:false}))this.snapshot=validate(JSON.parse(this.native.read(this.file)))
+  try{
+   if(lstatSync(this.file,{throwIfNoEntry:false})){
+    this.fileVersion=databaseVersion(this.file)
+    this.snapshot=validate(JSON.parse(this.native.read(this.file)))
+   }
   }catch{this.failure='无法读取 TermDesk 数据库，请恢复完整备份后重试。'}
  }
  status():SecurityState{
@@ -125,7 +130,8 @@ export class WorkspaceDatabase implements DocumentStore {
  private enter(key:Buffer){this.dataKey?.fill(0);this.dataKey=Buffer.from(key);this.activityTime=Date.now();this.failures=0;return this.publish()}
  private save(s:Snapshot,key:Buffer){
   const next={...s,mac:sign(s,key).toString('base64')}
-  this.native.write(this.file,JSON.stringify(next));this.snapshot=next
+  this.fileVersion=this.native.write(this.file,JSON.stringify(next),!this.snapshot,this.fileVersion)
+  this.snapshot=next
  }
  read(name:FileName){
   this.assertUnlocked()

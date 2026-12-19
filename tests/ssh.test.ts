@@ -114,6 +114,16 @@ describe('SSH lifecycle (mock transport, no network)',()=>{
  })
  it('blocks authentication when host identity is rejected',async()=>{const events:SshEvent[]=[];const sessions=new SshSessions(e=>events.push(e),async()=>false);const id=sessions.create(host);sessions.connect(id,{password:'test-only'});await vi.waitFor(()=>expect(events.some(e=>e.type==='state'&&e.state==='error')).toBe(true));expect(events.some(e=>e.type==='state'&&e.state==='connected')).toBe(false)})
  it('does not revive a cancelled session after late verification',async()=>{let approve!:(ok:boolean)=>void;const events:SshEvent[]=[];const sessions=new SshSessions(e=>events.push(e),()=>new Promise(resolve=>{approve=resolve}));const id=sessions.create(host);sessions.connect(id,{});await vi.waitFor(()=>expect(approve).toBeTypeOf('function'));sessions.close(id);approve(true);await Promise.resolve();expect(events.some(e=>e.type==='state'&&e.state==='connected')).toBe(false)})
+ it('distinguishes a pending fingerprint dialog from an authentication timeout',async()=>{
+  const events:SshEvent[]=[]
+  const sessions=new SshSessions(e=>events.push(e),()=>new Promise(()=>{}))
+  const id=sessions.create(host)
+  sessions.connect(id,{})
+  await vi.waitFor(()=>expect(events.at(-1)).toMatchObject({state:'verifying'}))
+  mocks.clients[0].emit('error',Object.assign(Error('private fixture'),{level:'client-timeout'}))
+  expect(events.at(-1)).toMatchObject({state:'error',message:'等待服务器身份确认超时'})
+  sessions.closeAll()
+ })
  it('redacts raw authentication error messages',async()=>{const events:SshEvent[]=[];const sessions=new SshSessions(e=>events.push(e),async()=>true);const id=sessions.create(host);sessions.connect(id,{});mocks.clients[0].emit('error',Object.assign(new Error('secret-value'),{level:'client-authentication'}));expect(JSON.stringify(events)).not.toContain('secret-value')})
 })
 
@@ -132,7 +142,7 @@ describe('SSH idle/half-closed recovery',()=>{
   f.sessions.write(f.id,'x');expect(f.events.at(-1)).toMatchObject({type:'state',state:'error'});expect(JSON.stringify(f.events)).not.toContain('fixture-sensitive-transport-detail');f.sessions.closeAll()
  })
  it('never revives a session when ready arrives after its keepalive timeout',async()=>{
-  const f=await connected();f.client.emit('error',Object.assign(new Error('keepalive'),{level:'client-timeout'}));const count=f.events.length;f.client.emit('ready');f.client.channel.emit('data',Buffer.from('late output'));expect(f.events.length).toBe(count);const verified=vi.fn();f.client.options.hostVerifier(Buffer.from('late-key'),verified);expect(verified).toHaveBeenCalledWith(false);expect(f.events.length).toBe(count);f.sessions.closeAll()
+  const f=await connected();f.client.emit('error',Object.assign(new Error('keepalive'),{level:'client-timeout'}));expect(f.events.at(-1)).toMatchObject({message:'SSH 连接超时，请检查网络和服务器状态'});const count=f.events.length;f.client.emit('ready');f.client.channel.emit('data',Buffer.from('late output'));expect(f.events.length).toBe(count);const verified=vi.fn();f.client.options.hostVerifier(Buffer.from('late-key'),verified);expect(verified).toHaveBeenCalledWith(false);expect(f.events.length).toBe(count);f.sessions.closeAll()
  })
 })
 
@@ -201,11 +211,12 @@ it('preserves a handshake across lock and clears login material when authenticat
 it('creates only a new user in an idle, freshly verified su shell',async()=>{
   vi.mocked(terminalAccount.foregroundShellUid).mockResolvedValue('0')
   const probe=vi.spyOn(await import('../src/main/sshPortMigration'),'probeSshPort').mockResolvedValue(undefined)
+  const connection=vi.spyOn(await import('../src/main/firewallActivation'),'sshConnectionEnvironment').mockResolvedValue("export SSH_CONNECTION='192.0.2.1 45000 192.0.2.2 22'")
   const root=vi.spyOn(terminalAccount,'terminalIsRoot').mockResolvedValue(true)
   const stage=vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,user,script,_signal,run)=>{
     expect(user).toBe(host.username)
     expect(script).toContain('user=operator')
-    return run('verified-create')
+    return run(script.includes('policy=allowUsers')?'verified-allow':'verified-create')
   })
   const sessions=new SshSessions(()=>{},async()=>true,vi.fn(),()=>({read:()=>'',save:vi.fn(),clear:vi.fn()}))
   const id=sessions.create(host)
@@ -234,10 +245,15 @@ it('creates only a new user in an idle, freshly verified su shell',async()=>{
     expect(command).toContain('verified-create')
     const marker=command.match(/TD_[0-9a-f]+/)![0]
     channel.emit('data',Buffer.from(['',marker,marker+'|TD_UID=1002',marker+'|'+marker+':0','root# '].join('\r\n')))
-    await expect(request).resolves.toMatchObject({username:'operator',port:22,keyStatus:'installed'})
+    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledTimes(4))
+    const update:string=channel.write.mock.calls[3][0]
+    expect(update).toContain('verified-allow')
+    const next=update.match(/TD_[0-9a-f]+/)![0]
+    channel.emit('data',Buffer.from(['',next,next+'|added',next+'|'+next+':0','root# '].join('\r\n')))
+    await expect(request).resolves.toMatchObject({username:'operator',port:22,keyStatus:'installed',allowUsers:'added'})
     expect(sessions.host(id).username).toBe(host.username)
     expect(probe).toHaveBeenCalledOnce()
-  } finally { sessions.closeAll();probe.mockRestore();stage.mockRestore();root.mockRestore() }
+  } finally { sessions.closeAll();probe.mockRestore();stage.mockRestore();root.mockRestore();connection.mockRestore() }
 })
 
 it.each(['success','failure','pending input'] as const)('automatically applies the existing account configuration after su: %s',async scenario=>{

@@ -4,6 +4,7 @@ import {mkdtemp,mkdir,readFile,readdir,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 const check=createRequire(import.meta.url)('../scripts/check-rdp-package.cjs')
+const prepare=createRequire(import.meta.url)('../scripts/prepare-desktop-package.cjs')
 const verify=createRequire(import.meta.url)('../scripts/verify-desktop-package.cjs')
 const {createPackage,uncache}=createRequire(import.meta.url)('@electron/asar')
 const roots:string[]=[]
@@ -22,6 +23,41 @@ it('keeps Windows and cross-build helper sources in sync without a dangling Powe
 })
 async function root(){const path=await mkdtemp(join(tmpdir(),'termdesk-rdp-package-'));roots.push(path);return path}
 afterEach(async()=>{await Promise.all(roots.splice(0).map(path=>rm(path,{recursive:true,force:true})))})
+it.skipIf(process.platform==='win32')('rebuilds even a valid cached Windows helper and stops on compiler failure',async()=>{
+ const project=await root(),out=join(project,'prototypes/rdp/native/windows/out')
+ const context={packager:{projectDir:project},electronPlatformName:'win32'}
+ const script=join(project,'scripts/build-rdp-windows.mjs'),helper=join(out,'termdesk-rdp-host.exe')
+ await Promise.all([mkdir(out,{recursive:true}),mkdir(join(project,'scripts'))])
+ const binary=Buffer.alloc(128)
+ binary.writeUInt16LE(0x5a4d,0);binary.writeUInt32LE(64,0x3c);binary.write('PE\0\0',64);binary.writeUInt16LE(0x8664,68)
+ await writeFile(helper,binary)
+ await writeFile(script,"import {appendFileSync} from 'node:fs';appendFileSync('prototypes/rdp/native/windows/out/termdesk-rdp-host.exe','fresh')")
+ await prepare(context)
+ expect(await readFile(helper)).toEqual(Buffer.concat([binary,Buffer.from('fresh')]))
+ await writeFile(script,'process.exit(1)')
+ await expect(prepare(context)).rejects.toThrow()
+})
+it.each(['helper','runtime'])('rejects a stale Windows %s before packaging FIDO',async stale=>{
+ const project=await root(),source=join(project,'source'),resources=join(project,'resources')
+ const archive=join(resources,'app.asar')
+ const put=async(path:string,content:string)=>{await mkdir(join(path,'..'),{recursive:true});await writeFile(path,content)}
+ await Promise.all([
+  put(join(source,'out/main/index.js'),'termdesk-yubikey.exe'),
+  put(join(project,'out/main/index.js'),'termdesk-yubikey.exe'),
+  put(join(source,'node_modules/@serialport/bindings-cpp/prebuilds/win32-x64/binding.node'),'fixture'),
+  put(join(source,'prototypes/rdp/runtime.cjs'),'stale'),
+  put(join(project,'prototypes/rdp/runtime.cjs'),'fresh'),
+  put(join(project,'prototypes/rdp/native/windows/out/termdesk-rdp-host.exe'),'fresh'),
+  put(join(resources,'rdp/termdesk-rdp-host.exe'),stale==='helper'?'stale':'fresh'),
+  put(join(project,'prototypes/rdp/file-plugin/TermDeskFiles.exe'),'fresh'),
+  put(join(resources,'rdp/TermDeskFiles.exe'),'fresh')
+ ])
+ await createPackage(source,archive)
+ try {
+  await expect(verify({appOutDir:project,packager:{projectDir:project},electronPlatformName:'win32'}))
+   .rejects.toThrow(stale==='helper'?'RDP 组件与本次编译不一致':'打包期间构建文件发生变化')
+ } finally {uncache(archive)}
+})
 it('reads the packaged Windows main entry and rejects development builds before bundling FIDO',async()=>{
  const appOutDir=await root()
  const source=join(appOutDir,'source'),resources=join(appOutDir,'resources')

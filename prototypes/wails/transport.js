@@ -16,8 +16,8 @@ function invoke(channel, ...args) {
       if (result.error) throw new Error(result.error)
       return result.value
     })
-  if (channel !== 'ssh:write' && channel !== 'serial:write') return call()
-  const id = channel + ':' + args[0]
+  if (channel !== 'ssh:write' && channel !== 'ssh:prepare-jump' && channel !== 'serial:write') return call()
+  const id = (channel === 'ssh:prepare-jump' ? 'ssh:write' : channel) + ':' + args[0]
   const pending = (writes.get(id) || Promise.resolve()).then(call)
   writes.set(id, pending)
   const done = () => { if (writes.get(id) === pending) writes.delete(id) }

@@ -30,6 +30,7 @@ import {platformHost,indexPlatformHosts,type VmrackServer} from '../../shared/vm
 import HostLibrary from './components/HostLibrary.vue'
 import ResizableSidebar from './components/ResizableSidebar.vue'
 import VaultManager from './components/VaultManager.vue'
+import type { PublicKeyPreview } from '../../shared/fido'
 import HostCredentialPicker from './components/HostCredentialPicker.vue'
 import HostSearchConnect from './components/HostSearchConnect.vue'
 import HostAlternateKeys from './components/HostAlternateKeys.vue'
@@ -44,6 +45,7 @@ import SerialConnectionView from './components/SerialConnectionView.vue'
 import { defaultSerialSettings, isSerialPath } from '../../shared/serial'
 import RdpConnectionView from './components/RdpConnectionView.vue'
 import ConnectionView from './components/ConnectionView.vue'
+import SshWorkspace from './components/SshWorkspace.vue'
 import { terminalPreferences, applySkin } from './terminalPreferences'
 import { reorderTerminalTab, activeTabAfterClose, createTerminalTabFactory, terminalTabName as formatTerminalTabName, terminalTabNumber as formatTerminalTabNumber, type TerminalTab } from '../../shared/terminalTabs'
 import type { SessionState } from '../../shared/ssh'
@@ -57,8 +59,11 @@ onUnmounted(() => stopHostSystems())
 const workspace = ref(createEmptyWorkspace())
 const hostSearch=ref<InstanceType<typeof HostSearchConnect>>()
 const hostLibraryView=ref<{focusHost(id?:string):boolean}>()
-const fileManagerView=ref<{retireSession(id:string):void;selectRemote(side:FilePaneId,id:string,path?:string,fileTarget?:SftpFileTarget):void;selectLocal(side:FilePaneId):Promise<void>|undefined;prepareConnection(side:FilePaneId):void}>()
+const fileManagerView=ref<{isEmpty(side:FilePaneId):boolean;retireSession(id:string):void;selectRemote(side:FilePaneId,id:string,path?:string,fileTarget?:SftpFileTarget):void;selectLocal(side:FilePaneId):Promise<void>|undefined;prepareConnection(side:FilePaneId):void}>()
 const vaultRevision=ref(0)
+// Per unlocked window only. Never put previews into the workspace or credential store.
+const receivedPublicKeys=ref<PublicKeyPreview[]>([])
+watch([()=>securityState.locked,()=>securityState.lockEpoch],()=>{receivedPublicKeys.value=[]},{flush:'sync'})
 const yubiKeyHosts=ref(new Set<string>())
 watch([()=>workspace.value.hosts,vaultRevision,()=>securityState.locked],async([hosts,,locked],_,onCleanup)=>{
   let current=true
@@ -85,7 +90,22 @@ function windowFocus(){windowFocused.value=true;clearViewedOutput()}
 function windowBlur(){windowFocused.value=false}
 function visibilityChanged(){windowVisible.value=document.visibilityState==='visible';clearViewedOutput()}
 function recordOutput(id:string){if(tabs.value.some(tab=>tab.id===id)&&!(visibleTabIds.value.includes(id)&&windowFocused.value&&windowVisible.value))unreadOutput[id]=true}
-function recordSession(tabId:string,id:string){if(!connectionEntries.value.some(tab=>tab.id===tabId))return;sessionIds[tabId]=id;delete unreadOutput[tabId];completeSftpConnection(tabId)}
+const jumpHosts=reactive<Record<string,Host>>({})
+function recordRoute(tabId:string,host?:Host){
+ if(host)jumpHosts[tabId]=host
+ else delete jumpHosts[tabId]
+}
+function recordSession(tabId:string,id:string){
+ if(!connectionEntries.value.some(tab=>tab.id===tabId))return
+ const changed=sessionIds[tabId] && sessionIds[tabId]!==id
+ sessionIds[tabId]=id
+ delete unreadOutput[tabId]
+ completeSftpConnection(tabId)
+ if(changed)void nextTick(()=>{
+   if(sessionIds[tabId]!==id||sessionStates[tabId]!=='connected')return
+   for(const side of filePaneIds)if(paneConnections[side]===tabId)fileManagerView.value?.selectRemote(side,id)
+ })
+}
 function recordState(tabId:string,state:SessionState){if(!connectionEntries.value.some(tab=>tab.id===tabId))return;sessionStates[tabId]=state;completeSftpConnection(tabId)}
 type ConnectionHandle={showConnectionDetails():void;showSftpConnection():void;focusTerminal():boolean}
 const connectionViews=new Map<string,ConnectionHandle>()
@@ -93,11 +113,11 @@ const savedConnectionIds=new Map<string,string>()
 const connectionHostSnapshots=new Map<string,string|undefined>()
 function setConnectionView(id:string,view:unknown){if(view)connectionViews.set(id,view as ConnectionHandle);else connectionViews.delete(id)}
 const fileHosts = computed(() => workspace.value.hosts.filter(host => host.protocol !== 'serial'))
-const fileSessions=computed(()=>connectionEntries.value.filter(t=>isSshHost(t.host)&&sessionStates[t.id]==='connected'&&sessionIds[t.id]).map(t=>({id:sessionIds[t.id],name:connectionName(t),kind:('ordinal' in t?'terminal':'sftp') as 'terminal'|'sftp',address:t.host.address,port:t.host.port,tags:[...t.host.tags],username:t.host.username,hostId:t.host.id})))
+const fileSessions=computed(()=>connectionEntries.value.filter(t=>isSshHost(t.host)&&sessionStates[t.id]==='connected'&&sessionIds[t.id]).map(t=>{const host=jumpHosts[t.id]??t.host;return {id:sessionIds[t.id],name:connectionName(t),kind:('ordinal' in t?'terminal':'sftp') as 'terminal'|'sftp',address:host.address,port:host.port,tags:[...host.tags],username:host.username,hostId:host.id}}))
 const tabSearchOpen=ref(false),tabQuery=ref(''),tabChoice=ref(0)
-const tabResults=computed(()=>[{id:'library',name:'主机库',detail:'主机与分组'},{id:'sftp',name:'SFTP',detail:'文件管理'},...tabs.value.map(t=>({id:t.id,name:terminalTabName(t),detail:t.host.protocol==='serial'?t.host.address+' · '+t.host.serial?.baudRate+' baud':t.host.username+'@'+t.host.address+':'+t.host.port}))].filter(t=>(t.name+' '+t.detail).toLowerCase().includes(tabQuery.value.toLowerCase())))
+const tabResults=computed(()=>[{id:'library',name:'主机库',detail:'主机与分组'},{id:'sftp',name:'SFTP',detail:'文件管理'},...tabs.value.map(t=>({id:t.id,name:terminalTabName(t),detail:t.host.protocol==='serial'?t.host.address+' · '+t.host.serial?.baudRate+' baud':shownHost(t).username+'@'+shownHost(t).address+':'+shownHost(t).port}))].filter(t=>(t.name+' '+t.detail).toLowerCase().includes(tabQuery.value.toLowerCase())))
 function openTabSearch(){tabQuery.value='';tabChoice.value=0;tabSearchOpen.value=true}
-function jumpTab(id:string){tabSearchOpen.value=false;if(id==='library')returnToLibrary();else if(id==='sftp')navigate('sftp');else activateTab(id)}
+function jumpTab(id:string){tabSearchOpen.value=false;if(id==='library')returnToLibrary();else if(id==='sftp')openFilesTab();else activateTab(id)}
 function moveTabChoice(delta:number){const count=tabResults.value.length;if(count)tabChoice.value=(tabChoice.value+delta+count)%count;void nextTick(()=>(rdpPortal.value||document).querySelector('.tab-jump-row.highlighted')?.scrollIntoView({block:'nearest'}))}
 watch(tabQuery,()=>tabChoice.value=0)
 let pendingSaves = 0
@@ -126,7 +146,8 @@ const tabs = ref<TerminalTab[]>([]), activeTab = ref(''), sidebar = ref(false)
 interface SftpConnection {id:string;host:Host;owner:FilePaneId}
 const sftpConnections=ref<SftpConnection[]>([])
 const connectionEntries=computed((): (TerminalTab|SftpConnection)[]=>[...tabs.value,...sftpConnections.value])
-function terminalTabName(tab:TerminalTab){return formatTerminalTabName(tab)}
+function shownHost(tab:TerminalTab){return jumpHosts[tab.id]??tab.host}
+function terminalTabName(tab:TerminalTab){return jumpHosts[tab.id]?.name??formatTerminalTabName(tab)}
 function terminalTabNumber(tab:TerminalTab){return formatTerminalTabNumber(tab)}
 function connectionName(entry:TerminalTab|SftpConnection){return 'ordinal' in entry?terminalTabName(entry):entry.host.name}
 const tabMenuId=ref(''),tabMenuOutside=ref(false),renamingTab=ref(''),renameDraft=ref(''),terminalStage=ref<HTMLElement>()
@@ -183,7 +204,7 @@ function rdpSetupTarget(id:string){
 const sftpConnecting=computed(()=>({left:Boolean(pendingSftpTabs.left),right:Boolean(pendingSftpTabs.right)}))
 function setSftpConnectionTarget(element:HTMLElement|null,side:FilePaneId){sftpConnectionTargets[side]=element}
 const createTerminalTab = createTerminalTabFactory()
-const connectedHosts = computed(()=>new Set(tabs.value.filter(t=>sessionStates[t.id]==='connected').map(t=>t.host.id)))
+const connectedHosts = computed(()=>new Set(tabs.value.filter(t=>sessionStates[t.id]==='connected').flatMap(t=>[t.host.id,shownHost(t).id])))
 watch(activeTab,async()=>{await nextTick();document.querySelector('.top-session-tab.selected')?.scrollIntoView({block:'nearest',inline:'nearest',behavior:'auto'})})
 watch(activeTab,clearViewedOutput,{flush:'sync'})
 watch(visibleTabIds,clearViewedOutput)
@@ -353,6 +374,13 @@ function newWindowShortcut(event:KeyboardEvent){
   if(!event.repeat)void newWorkspaceWindow()
 }
 function shortcut(e: KeyboardEvent) { if(securityState.locked||renamingTab.value)return;if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='j'){e.preventDefault();openTabSearch();return}if(e.ctrlKey&&e.key==='Tab'){e.preventDefault();const ids=['library','sftp',...tabs.value.map(t=>t.id)];const id=activeTab.value||(page.value==='sftp'?'sftp':'library');jumpTab(ids[(ids.indexOf(id)+(e.shiftKey?-1:1)+ids.length)%ids.length]);return} if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault();navigate('settings');return } if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault();navigate('hosts');void nextTick(()=>hostSearch.value?.focus()) } }
+function openFilesTab(){
+ const tab=activeTab.value
+ if(jumpHosts[tab] && sessionStates[tab]==='connected' && !Object.values(paneConnections).includes(tab) && fileManagerView.value?.isEmpty('right')){
+   selectSftpSession(sessionIds[tab],'right',false)
+ }
+ navigate('sftp')
+}
 function navigate(value: string) {
   sftpTab.value = value === 'sftp'
   if (!sftpTab.value) libraryPage.value = value
@@ -765,7 +793,7 @@ function connectSftpHost(hostId:string,side:FilePaneId='right'){
   navigate('sftp')
   return
  }
- const current=connectionEntries.value.find(entry=>entry.id===paneConnections[side]&&entry.host.id===hostId&&sessionStates[entry.id]==='connected'&&sessionIds[entry.id])
+ const current=connectionEntries.value.find(entry=>entry.id===paneConnections[side]&&(jumpHosts[entry.id]??entry.host).id===hostId&&sessionStates[entry.id]==='connected'&&sessionIds[entry.id])
  if(current){selectSftpSession(sessionIds[current.id],side);return}
  const existing=sftpConnections.value.find(entry=>entry.id===paneConnections[side]&&entry.host.id===hostId&&entry.owner===side)
  paneConnections[side]=existing?.id||'';pendingSftpTabs[side]=existing?.id||''
@@ -778,7 +806,7 @@ function connectSftpHost(hostId:string,side:FilePaneId='right'){
 function closeSftpConnection(id:string){for(const side of filePaneIds)if(paneConnections[side]===id){paneConnections[side]='';pendingSftpTabs[side]='';fileManagerView.value?.prepareConnection(side)}sftpConnections.value=sftpConnections.value.filter(entry=>entry.id!==id);savedConnectionIds.delete(id);delete sessionStates[id];delete sessionIds[id];delete unreadOutput[id]}
 function releaseFileSession(sessionId:string){const entry=sftpConnections.value.find(value=>sessionIds[value.id]===sessionId);if(entry&&!Object.values(paneConnections).includes(entry.id))closeSftpConnection(entry.id)}
 function closeConnection(id:string){if(sftpConnections.value.some(entry=>entry.id===id))closeSftpConnection(id);else void closeTab(id)}
-function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)if(paneConnections[side]===id){paneConnections[side]='';pendingSftpTabs[side]=''};if(renamingTab.value===id)renamingTab.value='';if(tabMenuId.value===id)tabMenuId.value='';const group=splitGroups.value.find(value=>value.tabs.includes(id)),index=group?.tabs.indexOf(id)??-1,peer=group?.tabs[index+1]||group?.tabs[index-1];activeTab.value=activeTab.value===id&&peer?peer:activeTabAfterClose(tabs.value,id,activeTab.value);if(group){group.tabs.splice(index,1);group.weights.splice(index,1);const total=group.weights.reduce((sum,value)=>sum+value,0);if(total)group.weights=group.weights.map(value=>value/total);if(group.tabs.length<2)splitGroups.value=splitGroups.value.filter(value=>value!==group)}tabs.value=tabs.value.filter(t=>t.id!==id);connectionHostSnapshots.delete(id);savedConnectionIds.delete(id);delete sessionStates[id];delete sessionIds[id];delete unreadOutput[id];void nextTick(()=>connectionViews.get(activeTab.value)?.focusTerminal()) }
+function closeTab(id: string) { delete jumpHosts[id];stopSplitResize();for(const side of filePaneIds)if(paneConnections[side]===id){paneConnections[side]='';pendingSftpTabs[side]=''};if(renamingTab.value===id)renamingTab.value='';if(tabMenuId.value===id)tabMenuId.value='';const group=splitGroups.value.find(value=>value.tabs.includes(id)),index=group?.tabs.indexOf(id)??-1,peer=group?.tabs[index+1]||group?.tabs[index-1];activeTab.value=activeTab.value===id&&peer?peer:activeTabAfterClose(tabs.value,id,activeTab.value);if(group){group.tabs.splice(index,1);group.weights.splice(index,1);const total=group.weights.reduce((sum,value)=>sum+value,0);if(total)group.weights=group.weights.map(value=>value/total);if(group.tabs.length<2)splitGroups.value=splitGroups.value.filter(value=>value!==group)}tabs.value=tabs.value.filter(t=>t.id!==id);connectionHostSnapshots.delete(id);savedConnectionIds.delete(id);delete sessionStates[id];delete sessionIds[id];delete unreadOutput[id];void nextTick(()=>connectionViews.get(activeTab.value)?.focusTerminal()) }
 </script>
 
 <template>
@@ -787,7 +815,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
   <header class="unified-titlebar">
     <div class="top-fixed-tabs" role="tablist" aria-label="工作区入口">
       <button class="top-tab library-tab" :class="{selected:!activeTab&&page!=='sftp'}" role="tab" :aria-selected="!activeTab&&page!=='sftp'" @click="returnToLibrary"><Server/>主机库</button>
-      <button class="top-tab library-tab" :class="{selected:!activeTab&&page==='sftp'}" role="tab" :aria-selected="!activeTab&&page==='sftp'" @click="navigate('sftp')"><FolderSync/>SFTP</button>
+      <button class="top-tab library-tab" :class="{selected:!activeTab&&page==='sftp'}" role="tab" :aria-selected="!activeTab&&page==='sftp'" @click="openFilesTab"><FolderSync/>SFTP</button>
     </div>
     <span v-if="tabs.length" class="top-tab-divider"/>
     <div class="top-tabs" :class="{'many-tabs':tabs.length>4,'sorting-tabs':draggedTab}" role="tablist" aria-label="连接标签" @dragover="overTabStrip" @drop="dropTab" @dragleave="leaveTabStrip($event)">
@@ -796,8 +824,8 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
         :style="{ order: previewTabOrder?.get(tab.id) }"
         :class="{'tab-placeholder':tabDrop && draggedTab===tab.id,selected:activeTab===tab.id,online:sessionStates[tab.id]==='connected',failed:sessionStates[tab.id]==='error',unread:unreadOutput[tab.id],'context-open':tabMenuId===tab.id}">
         <button class="top-session-close" draggable="true" @dragstart.stop.prevent :aria-label="`关闭 ${terminalTabName(tab)} 标签`" @click="closeConnection(tab.id)"><X/></button>
-        <div v-if="renamingTab===tab.id" class="top-session-editor"><HostSystemIcon :host="tab.host" :tags="tab.host.tags"/><input :ref="setRenameInput" v-model="renameDraft" class="top-session-title-input" aria-label="标签名称" maxlength="128" @pointerdown.stop @click.stop @keydown.stop @keydown.enter.prevent="finishRename(tab.id,true)" @keydown.escape.prevent="cancelRename" @blur="finishRename(tab.id)" autocorrect="off" autocapitalize="off" spellcheck="false"/><span v-if="terminalTabNumber(tab)!==undefined">({{terminalTabNumber(tab)}})</span></div>
-        <button v-else class="top-session-name" aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight" @keydown.alt.shift.left.prevent="shiftTab($event,tab.id,-1)" @keydown.alt.shift.right.prevent="shiftTab($event,tab.id,1)" role="tab" :aria-selected="activeTab===tab.id" :aria-label="terminalTabName(tab)+(unreadOutput[tab.id]?'，有新输出':'')" :title="`${terminalTabName(tab)} · ${tab.host.address} · ${sessionStates[tab.id]==='connected'?'已连接':sessionStates[tab.id]==='error'?'连接失败':'未连接'}${unreadOutput[tab.id]?' · 有新输出':''}`" @click="activateTab(tab.id)"><HostSystemIcon :host="tab.host" :tags="tab.host.tags"/><span>{{terminalTabName(tab)}}</span><Rows2 v-if="splitGroups.some(group=>group.tabs.includes(tab.id))" class="top-split-icon" aria-label="分屏终端"/></button>
+        <div v-if="renamingTab===tab.id" class="top-session-editor"><HostSystemIcon :host="shownHost(tab)" :tags="shownHost(tab).tags"/><input :ref="setRenameInput" v-model="renameDraft" class="top-session-title-input" aria-label="标签名称" maxlength="128" @pointerdown.stop @click.stop @keydown.stop @keydown.enter.prevent="finishRename(tab.id,true)" @keydown.escape.prevent="cancelRename" @blur="finishRename(tab.id)" autocorrect="off" autocapitalize="off" spellcheck="false"/><span v-if="terminalTabNumber(tab)!==undefined">({{terminalTabNumber(tab)}})</span></div>
+        <button v-else class="top-session-name" aria-keyshortcuts="Alt+Shift+ArrowLeft Alt+Shift+ArrowRight" @keydown.alt.shift.left.prevent="shiftTab($event,tab.id,-1)" @keydown.alt.shift.right.prevent="shiftTab($event,tab.id,1)" role="tab" :aria-selected="activeTab===tab.id" :aria-label="terminalTabName(tab)+(unreadOutput[tab.id]?'，有新输出':'')" :title="`${terminalTabName(tab)} · ${shownHost(tab).address} · ${sessionStates[tab.id]==='connected'?'已连接':sessionStates[tab.id]==='error'?'连接失败':'未连接'}${unreadOutput[tab.id]?' · 有新输出':''}`" @click="activateTab(tab.id)"><HostSystemIcon :host="shownHost(tab)" :tags="shownHost(tab).tags"/><span>{{terminalTabName(tab)}}</span><Rows2 v-if="splitGroups.some(group=>group.tabs.includes(tab.id))" class="top-split-icon" aria-label="分屏终端"/></button>
         <button v-if="activeTab===tab.id" class="top-session-status-button" draggable="true" @dragstart.stop.prevent :aria-label="`查看 ${terminalTabName(tab)} 连接日志`" title="查看连接详情与日志" @click="connectionViews.get(tab.id)?.showConnectionDetails()"><Terminal class="top-session-status" aria-hidden="true"/></button>
       </div></DropdownMenu>
     </div>
@@ -838,7 +866,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
        <section v-for="tab in tabs" v-show="visibleTabIds.includes(tab.id)" :id="'terminal-pane-'+tab.id" :key="tab.id" class="terminal-pane" :class="{focused:activeTab===tab.id}" :style="paneStyle(tab.id)" :aria-label="terminalTabName(tab)">
         <header v-if="visibleTabIds.includes(tab.id)&&visibleTabIds.length>1" class="terminal-pane-header"><button class="terminal-pane-title" @click="activateTab(tab.id)">{{terminalTabName(tab)}}</button><Button variant="ghost" size="icon-sm" :aria-label="'将 '+terminalTabName(tab)+' 恢复为单终端视图'" title="恢复单终端视图" @click="singleTerminal(tab.id)"><Square/></Button><Button variant="ghost" size="icon-sm" :aria-label="'关闭 '+terminalTabName(tab)" title="关闭此终端" @click="closeConnection(tab.id)"><X/></Button></header>
         <SerialConnectionView v-if="tab.host.protocol==='serial'" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" @state="recordState(tab.id,$event)" @output="recordOutput(tab.id)"/>
-        <RdpConnectionView v-else-if="tab.host.protocol==='rdp'" :setup-target="rdpSetupTarget(tab.id)" :save-connection="!loadFailed?((host,credentialId)=>saveConnectionHost(tab.id,host,credentialId)):undefined" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&!rdpObstructed&&activeTab===tab.id" @session="recordRdpSession(tab.id,$event)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/><ConnectionView v-else :firewall-templates="workspace.firewallTemplates??[]" @directory="openOpsPath(tab.id,$event)" @file="openOpsPath(tab.id,$event,'select')" @config-file="openOpsPath(tab.id,$event,'preview')" :initial-credential-id="tab.initialCredentialId" @open-account="openTerminal" @initialized="initializedConnectionHost(tab.id,$event)" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&visibleTabIds.includes(tab.id)" :vault-revision="vaultRevision" :groups="rows" :save-connection="!loadFailed?((host,credentialId,keys)=>saveConnectionHost(tab.id,host,credentialId,keys)):undefined" @protocol="switchConnectionProtocol(tab.id,$event)" @host="updateConnectionHost(tab.id,$event)" @focus="focusPane(tab.id)" @session="recordSession(tab.id,$event)" @output="recordOutput(tab.id)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/>
+        <RdpConnectionView v-else-if="tab.host.protocol==='rdp'" :setup-target="rdpSetupTarget(tab.id)" :save-connection="!loadFailed?((host,credentialId)=>saveConnectionHost(tab.id,host,credentialId)):undefined" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&!rdpObstructed&&activeTab===tab.id" @session="recordRdpSession(tab.id,$event)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/><SshWorkspace v-else :hosts="workspace.hosts" @route="recordRoute(tab.id,$event)" :firewall-templates="workspace.firewallTemplates??[]" @directory="openOpsPath(tab.id,$event)" @file="openOpsPath(tab.id,$event,'select')" @config-file="openOpsPath(tab.id,$event,'preview')" :initial-credential-id="tab.initialCredentialId" @open-account="openTerminal" @initialized="initializedConnectionHost(tab.id,$event)" :ref="view=>setConnectionView(tab.id,view)" :host="tab.host" :active="!securityState.locked&&activeTab===tab.id" :visible="!securityState.locked&&visibleTabIds.includes(tab.id)" :vault-revision="vaultRevision" :groups="rows" :save-connection="!loadFailed?((host,credentialId,keys)=>saveConnectionHost(tab.id,host,credentialId,keys)):undefined" @protocol="switchConnectionProtocol(tab.id,$event)" @host="updateConnectionHost(tab.id,$event)" @focus="focusPane(tab.id)" @session="recordSession(tab.id,$event)" @output="recordOutput(tab.id)" @state="recordState(tab.id,$event)" @close="closeConnection(tab.id)"/>
        </section>
        <div v-for="(id,index) in visibleTabIds.slice(0,-1)" :key="'separator-'+id" class="terminal-split-separator" :style="{top:separatorTop(index)}" role="separator" aria-orientation="horizontal" :aria-label="'调整第 '+(index+1)+' 与 '+(index+2)+' 个终端高度'" :aria-controls="'terminal-pane-'+id+' terminal-pane-'+visibleTabIds[index+1]" :aria-valuenow="Math.round((activeSplit?.weights[index]||0)*100)" aria-valuemin="0" aria-valuemax="100" tabindex="0" @pointerdown="startSplitResize($event,index)" @keydown="splitKey($event,index)"/>
       </div>
@@ -856,7 +884,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
       </template>
       <KeepAlive v-if="!securityState.locked && (libraryPage==='keys' || libraryPage==='firewall-templates')" :key="libraryPage">
         <FirewallTemplates v-if="!active && page==='firewall-templates'" :templates="workspace.firewallTemplates??[]" :commit="commitFirewallTemplate"/>
-        <VaultManager v-else-if="!active && page==='keys'" :revision="vaultRevision" @change="vaultRevision++"/>
+        <VaultManager v-else-if="!active && page==='keys'" v-model:received-keys="receivedPublicKeys" :hosts="workspace.hosts" :revision="vaultRevision" @change="vaultRevision++"/>
       </KeepAlive>
 
       <section v-else-if="!active && page==='settings'" class="secondary-page settings-page"><h1>设置</h1><SecuritySettings/><AppearanceSettings/><div class="setting-card"><div><h2>关于 TermDesk</h2><p>{{ appVersion }} · SSH、SFTP、RDP、串口与加密凭据库。</p></div><Terminal /></div></section>

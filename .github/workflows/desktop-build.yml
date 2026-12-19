@@ -19,10 +19,10 @@ jobs:
         include:
           - platform: macOS ARM64
             runner: macos-15
-            archive: release/mac/*/TermDesk-*-mac-arm64.zip
+            archive: release/mac/TermDesk-*-mac-arm64.zip
           - platform: Windows x64
             runner: windows-2022
-            archive: windows-stage.tar
+            archive: release/win/TermDesk-*-windows-x64.zip
 
     steps:
       - uses: actions/checkout@v4
@@ -51,20 +51,19 @@ jobs:
             [[ "$GITHUB_REF_NAME" == "v$version" ]] || exit 1
           fi
 
-      # Only the renderer and build tools run under Node. No Electron download
-      # or native Node addons are needed for the Go binaries.
-      - run: npm ci --ignore-scripts --no-audit
+      # Apply the pinned ssh2 patches and install the Electron runtime.
+      - run: npm ci --no-audit
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - uses: actions/setup-go@v6
+      - name: Set up Go for the Windows YubiKey service
+        if: runner.os == 'Windows'
+        uses: actions/setup-go@v6
         with:
           go-version-file: native/fido2/service/go.mod
-          cache-dependency-path: |
-            prototypes/wails/go.sum
-            native/fido2/service/go.sum
+          cache-dependency-path: native/fido2/service/go.sum
 
       - name: Cache macOS RDP runtime
         if: runner.os == 'macOS'
@@ -81,50 +80,27 @@ jobs:
           python3 prototypes/rdp/native/macos/build-openssl.py
           bash prototypes/rdp/native/macos/build.sh
 
-      - name: Compile the Go desktop and verify packaged resources
-        run: node prototypes/wails/ci-build.mjs
+      - name: Build Electron for Apple Silicon
         if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          node prototypes/rdp/native/macos/build-pasteboard.mjs --arch arm64
+          npm run package:mac -- --arm64
 
-      - name: Verify and archive TermDesk for Apple Silicon
-        if: runner.os == 'macOS'
-        run: node prototypes/wails/archive.mjs mac --zip-only
-
-      - name: Compile Windows RDP components
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./prototypes/rdp/native/windows/build.ps1
-
-      - name: Check Windows RDP display and clipboard
+      - name: Check Windows RDP control selection, display and clipboard
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./prototypes/rdp/native/windows/tests/run-display-size.ps1
 
-      - name: Prepare the Windows C# toolchain and WebView2 SDK
+      - name: Build Windows x64 Electron installer ZIP
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tools = Join-Path $env:RUNNER_TEMP 'termdesk-tools'
-          $dotnet = Split-Path (Get-Command dotnet.exe).Source
-          $roslyn = Join-Path $dotnet "sdk/$(dotnet --version)/Roslyn/bincore"
-          $refs = "${env:ProgramFiles(x86)}\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
-          New-Item -ItemType Directory -Path "$tools/compiler/tasks/netcore","$tools/references/build/.NETFramework" -Force
-          New-Item -ItemType Junction -Path "$tools/dotnet" -Target $dotnet
-          New-Item -ItemType Junction -Path "$tools/compiler/tasks/netcore/bincore" -Target $roslyn
-          New-Item -ItemType Junction -Path "$tools/references/build/.NETFramework/v4.8" -Target $refs
-          Invoke-WebRequest -MaximumRetryCount 3 -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg' -OutFile "$tools/webview2.nupkg"
-          "TERMDESK_RDP_TOOLCHAIN=$tools" >> $env:GITHUB_ENV
-
-      - name: Compile the Windows desktop and verify packaged resources
-        if: runner.os == 'Windows'
-        run: node prototypes/wails/ci-build.mjs
-
-      - name: Stage the native Windows build for NSIS
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
+          npm run package:win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          $stage = "release/wails/.packages.noindex/$version"
-          tar -cf windows-stage.tar -C $stage windows-x64
+          $base = "release/win/TermDesk-$version-windows-x64"
+          Compress-Archive -LiteralPath "$base-setup.exe" -DestinationPath "$base.zip"
 
       - name: Upload platform output
         uses: actions/upload-artifact@v7
@@ -133,43 +109,9 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  installer:
-    name: Package Windows x64 with NSIS
-    needs: package
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: npm
-      - run: npm ci --ignore-scripts --no-audit
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: windows-stage.tar
-          merge-multiple: true
-          skip-decompress: true
-          path: stage
-      - name: Package the verified Windows binaries
-        shell: bash
-        run: |
-          version=$(node -p 'require("./package.json").version')
-          dir="release/wails/.packages.noindex/$version"
-          mkdir -p "$dir"
-          tar -xf stage/windows-stage.tar -C "$dir"
-          node prototypes/wails/ci-build.mjs package-windows
-          node prototypes/wails/archive.mjs win
-      - uses: actions/upload-artifact@v7
-        with:
-          path: release/win/*/TermDesk-*-windows-x64.zip
-          archive: false
-          if-no-files-found: error
-
   release:
     name: Publish GitHub Release
-    needs: installer
+    needs: package
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

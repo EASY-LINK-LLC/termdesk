@@ -870,11 +870,19 @@ func (s *service) fido(w int, ch string, p params) (any, error) {
 		}
 		raw, err := rule("rememberFido", object{"previous": latest, "entries": obj(result)["entries"]})
 		var next object
-		if err != nil || json.Unmarshal(raw, &next) != nil || s.write(fidoDoc, next) != nil {
-			if action == "create" {
-				return nil, errors.New("凭据已在钥匙上创建，数据库保存失败。请重新读取钥匙。")
+		if err == nil {
+			if json.Unmarshal(raw, &next) != nil {
+				err = invalid
+			} else {
+				err = s.write(fidoDoc, next)
 			}
-			return nil, errors.New("凭据已读取，数据库保存失败。请重新读取钥匙。")
+		}
+		if err != nil {
+			state := "凭据已读取，"
+			if action == "create" {
+				state = "凭据已在钥匙上创建，"
+			}
+			return nil, errors.New(state + ruleOr(err, errors.New("数据库保存失败")).Error() + "。请重新读取钥匙。")
 		}
 		s.notifyVaultChanged(w)
 		return nil, nil
@@ -887,6 +895,7 @@ func (s *service) fido(w int, ch string, p params) (any, error) {
 type deviceLogin struct {
 	signer  *securitySigner
 	failure error
+	signed  bool
 }
 
 func (d *deviceLogin) clearPIN() {
@@ -950,6 +959,7 @@ func (k *securitySigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) 
 	if err != nil {
 		k.login.failure = err
 	} else {
+		k.login.signed = true
 		k.touchOnly = sig.Rest[0]&4 == 0
 	}
 	return sig, err

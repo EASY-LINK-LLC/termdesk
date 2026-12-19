@@ -316,6 +316,13 @@ def manage(ctap, request, serial=None):
         return CredentialManagement(ctap, client.protocol, token)
 
     reader = manager()
+    if request["action"] == "login":
+        # Discover and use the matching resident key on this same connection.
+        entries = credential_list(reader, serial)["entries"]
+        match = next((item for item in entries if item.get("publicKey") == request["publicKey"]), None)
+        if not match:
+            raise UserError("所选 YubiKey 上没有本次登录公钥")
+        return sign_ssh(ctap, {**match, "pin": pin, "challenge": request["challenge"]})
     if request["action"] == "read":
         return credential_list(reader, serial)
     if request["action"] != "create":
@@ -375,15 +382,30 @@ def open_devices(stack, multiple=False):
     raise UserError("未检测到可用的 YubiKey，请检查连接和 FIDO2 接口")
 
 
+def card_login(stack, request):
+    if sys.platform != "win32" or set(request) != {"action", "publicKey", "application", "id", "handle", "challenge"} or request["action"] != "card-login":
+        raise UserError("智能卡登录请求无效")
+    import runpy
+    module = runpy.run_path(os.path.join(os.path.dirname(__file__), "windows_reader.py"))
+    return sign_ssh(Ctap2(module["open_redirected_card"](stack, UserError)), request)
+
+
 def main():
     try:
         request = json.loads(sys.stdin.buffer.readline())
         with ExitStack() as stack:
-            management = request["action"] in ("read", "create")
+            if sys.argv[1:] == ["--rdp-touch"]:
+                result = card_login(stack, request)
+                sys.stdout.write(json.dumps({"result": result}))
+                return
+            management = request["action"] in ("read", "create", "login")
             devices = open_devices(stack, multiple=management)
             if management:
                 ctap, serial, fields = wait_for_pin(management_devices(devices))
-                request = {**fields, "action": request["action"]}
+                if request["action"] == "login":
+                    request = {**request, "pin": fields["pin"]}
+                else:
+                    request = {**fields, "action": request["action"]}
                 print("reading", file=sys.stderr, flush=True)
             else:
                 read_serial = request["action"] == "match" and any(

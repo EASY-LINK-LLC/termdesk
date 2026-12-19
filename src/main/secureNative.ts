@@ -8,6 +8,14 @@ import { maxWorkspaceKeys, type PivChoice } from '../shared/security'
 import resources from './security-resources.json'
 const maxSnapshotBytes=128*1024*1024
 const maxDatabaseBytes=144*1024*1024
+export const workspaceChanged='工作区数据库已变更或正在使用，已停止保存。请退出其他版本后重新打开 TermDesk。'
+export function databaseVersion(file:string){
+ const stat=lstatSync(file,{bigint:true})
+ if(!stat.isFile()||stat.size<512||stat.size>maxDatabaseBytes||
+    ['-wal','-journal','-shm'].some(s=>lstatSync(file+s,{throwIfNoEntry:false})))
+   throw new Error('请选择完整且已关闭的 TermDesk 数据库')
+ return [stat.dev,stat.ino,stat.size,stat.mtimeNs].join(':')
+}
 export interface HardwareKey { serial:number; public:string }
 export type Pair=[HardwareKey,...HardwareKey[]]
 export function validKey(key:HardwareKey){
@@ -66,11 +74,10 @@ export class SecureNative {
   return result.stdout
  }
  read(file:string){
-  const st=lstatSync(file)
-  if(!st.isFile()||st.size<512||st.size>maxDatabaseBytes||['-wal','-journal','-shm'].some(s=>existsSync(file+s)))throw new Error('请选择完整且已关闭的 TermDesk 数据库')
+  databaseVersion(file)
   return this.database('read',file)
  }
- write(file:string,content:string,exclusive=false){
+ write(file:string,content:string,exclusive=false,expected?:string){
   if(Buffer.byteLength(content)>maxSnapshotBytes)throw new Error('工作区快照超过 128 MiB，未保存')
   const tmp=join(dirname(file),'.termdesk-'+randomUUID()+'.tmp')
   closeSync(openSync(tmp,'wx',0o600))
@@ -78,14 +85,26 @@ export class SecureNative {
    this.database('create',tmp,content)
    if(lstatSync(tmp).size>maxDatabaseBytes)throw new Error('工作区数据库超过 144 MiB，未保存')
    if(this.read(tmp)!==content)throw new Error('数据库写入校验失败')
+   const version=databaseVersion(tmp)
    if(exclusive){
     try{linkSync(tmp,file)}catch(error){
      const code=(error as NodeJS.ErrnoException).code
      if(code==='EEXIST')throw new Error('备份文件已存在，请使用新文件名')
      if(!['EPERM','ENOSYS','ENOTSUP','EOPNOTSUPP'].includes(code??''))throw error
      copyFileSync(tmp,file,constants.COPYFILE_EXCL)
+     return databaseVersion(file)
     }
-   }else renameSync(tmp,file)
+   }else{
+    // Wails and Electron have independent process locks. Check immediately
+    // before replacing the database, after the temporary file is verified.
+    if(expected!==undefined){
+     let current:string
+     try{current=databaseVersion(file)}catch{throw new Error(workspaceChanged)}
+     if(current!==expected)throw new Error(workspaceChanged)
+    }
+    renameSync(tmp,file)
+   }
+   return version
   }finally{if(existsSync(tmp))unlinkSync(tmp)}
  }
  async hardware(action:'pair'|'seal'|'open',signal:AbortSignal,keys?:Pair,data?:Buffer,aad?:Buffer,{previousCount,primaryVacant}:HardwareOptions={}):Promise<unknown>{

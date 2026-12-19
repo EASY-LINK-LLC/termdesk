@@ -14,8 +14,7 @@ import (
 	"io"
 	"maps"
 	"math/big"
-	"net"
-	"strconv"
+	"runtime"
 	"strings"
 	"time"
 
@@ -130,11 +129,13 @@ func (c *connection) accountVM(vm *goja.Runtime, ctx context.Context) {
 		guard(port >= 20000 && port < 60000)
 		c.migrated = port
 	})
-	vm.Set("accountProbe", func(port int, user, key string) { guard(c.checkLogin(ctx, port, user, nil, false, false, key)) })
-	vm.Set("accountLogin", func(port int, user, refs string, existing, admin bool) {
+	vm.Set("accountProbe", func(port int, user, key string) loginResult {
+		return c.checkLogin(ctx, port, user, nil, false, false, key)
+	})
+	vm.Set("accountLogin", func(port int, user, refs string, existing, admin bool) loginResult {
 		var ids []string
 		guard(json.Unmarshal([]byte(refs), &ids) == nil && len(ids) > 0)
-		guard(c.checkLogin(ctx, port, user, ids, existing, admin, ""))
+		return c.checkLogin(ctx, port, user, ids, existing, admin, "")
 	})
 	vm.Set("accountAdmin", func() { guard(c.adminSession(ctx)) })
 }
@@ -143,7 +144,7 @@ func (c *connection) adminSession(ctx context.Context) bool {
 	s.mu.Lock()
 	var candidates []*connection
 	for _, o := range s.sessions {
-		if o != c && o.w == c.w && o.mode == "terminal" && o.state == "connected" && o.host["address"] == c.host["address"] && o.host["port"] == c.host["port"] && o.host["username"] != "root" && o.hostKey != nil && bytes.Equal(o.hostKey.Marshal(), c.hostKey.Marshal()) {
+		if o != c && o.route == c.route && o.w == c.w && o.mode == "terminal" && o.state == "connected" && o.host["address"] == c.host["address"] && o.host["port"] == c.host["port"] && o.host["username"] != "root" && o.hostKey != nil && bytes.Equal(o.hostKey.Marshal(), c.hostKey.Marshal()) {
 			candidates = append(candidates, o)
 		}
 	}
@@ -178,9 +179,9 @@ func (p *publicCheck) SignWithAlgorithm(io.Reader, []byte, string) (*ssh.Signatu
 	return nil, invalid
 }
 
-func (c *connection) checkLogin(parent context.Context, port int, user string, ids []string, existing, admin bool, public string) bool {
+func (c *connection) checkLogin(parent context.Context, port int, user string, ids []string, existing, admin bool, public string) loginResult {
 	if parent.Err() != nil || c.hostKey == nil || user == "" || port < 1 || port > 65535 {
-		return false
+		return loginUnavailable
 	}
 	timeout := 120 * time.Second
 	if public != "" {
@@ -188,23 +189,29 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	addr := net.JoinHostPort(str(c.host["address"]), strconv.Itoa(port))
-	cfg := &ssh.ClientConfig{User: user, HostKeyCallback: ssh.FixedHostKey(c.hostKey)}
+	addr := sshAddress(str(c.host["address"]), port)
+	var progress loginProgress
+	var login deviceLogin
+	cfg := progress.config(user, c.hostKey)
 	s := c.s
 	var probe *publicCheck
 	var elevated *elevationAgent
 	if public != "" {
-		k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(public))
-		if err != nil {
-			return false
+		k, _, _, rest, err := ssh.ParseAuthorizedKey([]byte(public))
+		if err != nil || len(rest) != 0 {
+			return loginPublicKey
 		}
 		probe = &publicCheck{pub: k}
 		cfg.Auth = []ssh.AuthMethod{ssh.PublicKeys(probe)}
 	} else {
 		s.mu.Lock()
-		if c.approval != nil || c.verifying != nil || s.key == nil || len(ids) == 0 {
+		if c.approval != nil || c.verifying != nil {
 			s.mu.Unlock()
-			return false
+			return loginBusy
+		}
+		if s.key == nil || len(ids) == 0 {
+			s.mu.Unlock()
+			return loginUnavailable
 		}
 		host := maps.Clone(c.host)
 		if !existing {
@@ -217,7 +224,7 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 			e, err := s.credentials(c.w, host, object{"credentialId": id})
 			if err != nil {
 				s.mu.Unlock()
-				return false
+				return loginCredential
 			}
 			entries = append(entries, e)
 		}
@@ -239,13 +246,12 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 			for _, e := range entries {
 				candidates = append(candidates, obj(e)["device"])
 			}
-			var login deviceLogin
 			defer login.clearPIN()
 			cfg.Auth = []ssh.AuthMethod{login.auth(c, ctx, candidates, &elevated)}
 		case entry["kind"] == "key":
 			k, err := signer(str(entry["privateKey"]), str(entry["passphrase"]))
 			if err != nil {
-				return false
+				return loginPrivateKey
 			}
 			cfg.Auth = []ssh.AuthMethod{ssh.PublicKeys(k)}
 			s.mu.Lock()
@@ -254,12 +260,12 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 		case existing && entry["kind"] == "password":
 			cfg.Auth = []ssh.AuthMethod{ssh.Password(str(entry["password"]))}
 		default:
-			return false
+			return loginCredential
 		}
 	}
-	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	raw, err := c.dial(ctx, addr)
 	if err != nil {
-		return false
+		return networkResult(err, runtime.GOOS)
 	}
 	defer raw.Close()
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
@@ -268,17 +274,15 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 	if conn != nil {
 		defer conn.Close()
 	}
-	if probe != nil {
-		return probe.accepted && ctx.Err() == nil
+	status := progress.result(ctx, err, probe, &login, public != "" || !existing || c.host["auth"] == "key")
+	if status == loginDevice {
+		return deviceResult(login.failure)
 	}
-	if err != nil || ctx.Err() != nil {
-		return false
-	}
-	if !admin {
-		return true
+	if status != loginOK || probe != nil || !admin {
+		return status
 	}
 	if elevated == nil {
-		return false
+		return loginForward
 	}
 	client := ssh.NewClient(conn, channels, requests)
 	defer client.Close()
@@ -288,17 +292,27 @@ func (c *connection) checkLogin(parent context.Context, port int, user string, i
 	c.forward = elevated
 	s.mu.Unlock()
 	if agent.ForwardToAgent(client, elevated) != nil {
-		return false
+		return loginForward
 	}
 	shell, err := client.NewSession()
 	if err != nil {
-		return false
+		return loginForward
 	}
 	defer shell.Close()
 	if agent.RequestAgentForwarding(shell) != nil {
-		return false
+		return loginForward
 	}
 	out := &boundedOutput{limit: 64}
 	shell.Stdout = out
-	return shell.Run("sudo -k -S -p '' -- /usr/bin/id -u") == nil && strings.TrimSpace(out.String()) == "0" && ctx.Err() == nil
+	err = shell.Run("sudo -k -S -p '' -- /usr/bin/id -u")
+	if ctx.Err() == context.Canceled {
+		return loginCancelled
+	}
+	if ctx.Err() != nil {
+		return loginTimeout
+	}
+	if err != nil || strings.TrimSpace(out.String()) != "0" {
+		return loginAdmin
+	}
+	return loginOK
 }

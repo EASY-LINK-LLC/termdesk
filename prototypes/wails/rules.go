@@ -22,11 +22,63 @@ var compiledRules = sync.OnceValues(func() (*goja.Program, error) {
 	return goja.Compile("rules.js", string(data), false)
 })
 
+// Only these errors can replace a caller's generic failure. Never stringify
+// exceptions: goja can include source, credentials, or the rejected value.
+type ruleMessage string
+
+func (m ruleMessage) Error() string { return string(m) }
+
+var ruleMessages = sync.OnceValue(func() map[string]bool {
+	data, err := assets.ReadFile("assets/rule-errors.json")
+	var messages []string
+	if err != nil || json.Unmarshal(data, &messages) != nil {
+		return nil
+	}
+	known := make(map[string]bool, len(messages))
+	for _, message := range messages {
+		known[message] = true
+	}
+	return known
+})
+
+func ruleFailure(value goja.Value, fallback error) error {
+	if obj, ok := value.(*goja.Object); ok && obj.ClassName() == "Error" {
+		if text, ok := obj.Get("message").(goja.String); ok && text.Length() <= 180 {
+			if message := text.String(); ruleMessages()[message] {
+				return ruleMessage(message)
+			}
+		}
+	}
+	return fallback
+}
+
+func ruleOr(err, fallback error) error {
+	if message, ok := err.(ruleMessage); ok {
+		return message
+	}
+	return fallback
+}
+
+// Keep undefined distinct from explicit null for optional arguments (e.g.
+// retry port, expected credential binding) across the JSON boundary.
+func (p params) ruleArgs() (params, []int) {
+	args := make(params, len(p))
+	missing := []int{}
+	for i, v := range p {
+		if len(v) == 0 {
+			missing = append(missing, i)
+			v = encode(nil)
+		}
+		args[i] = v
+	}
+	return args, missing
+}
+
 func validHost(input object) (object, error) {
 	raw, err := rule("host", input)
 	var h object
 	if err != nil || json.Unmarshal(raw, &h) != nil || h == nil {
-		return nil, invalid
+		return nil, ruleOr(err, invalid)
 	}
 	return h, nil
 }
@@ -40,6 +92,7 @@ func evaluate(kind string, args any, configure func(*goja.Runtime) error) (json.
 	}
 	vm := goja.New()
 	vm.SetMaxCallStackSize(512)
+	vm.Set("knownMessage", func(text string) bool { return ruleMessages()[text] })
 	vm.Set("uuid", uniqueID)
 	vm.Set("hexBytes", func(s string) string { b, _ := base64.StdEncoding.DecodeString(s); return hex.EncodeToString(b) })
 	vm.Set("b64", func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) })
@@ -96,15 +149,22 @@ func evaluate(kind string, args any, configure func(*goja.Runtime) error) (json.
 		input = args
 	}
 	result, err := call(goja.Undefined(), vm.ToValue(string(encode(input))))
-	if err == nil && async {
+	if err != nil {
+		failure := errors.New("数据格式无效或不符合当前操作规则")
+		if ex, ok := err.(*goja.Exception); ok {
+			return nil, ruleFailure(ex.Value(), failure)
+		}
+		return nil, failure
+	}
+	if async {
 		promise, ok := result.Export().(*goja.Promise)
+		if ok && promise.State() == goja.PromiseStateRejected {
+			return nil, ruleFailure(promise.Result(), errors.New("请求未完成，请检查连接、权限和终端状态"))
+		}
 		if !ok || promise.State() != goja.PromiseStateFulfilled {
 			return nil, errors.New("请求未完成，请检查连接、权限和终端状态")
 		}
 		result = promise.Result()
-	}
-	if err != nil {
-		return nil, errors.New("数据格式无效或不符合当前操作规则")
 	}
 	raw := json.RawMessage(result.String())
 	if !json.Valid(raw) {

@@ -28,6 +28,7 @@ const props = withDefaults(defineProps<{
   secure: boolean
   canSave: boolean
   initialCredentialId?: string
+  jump?: boolean
   sftpOnly?: boolean
   groups?: GroupRow[]
 }>(), { message: '', credentialsLoading: false, initialCredentialId: '', sftpOnly: false, groups: () => [] })
@@ -36,7 +37,7 @@ const copyHost = (host: Host): Host => ({ ...host, tags: [...host.tags] })
 const draft = reactive(copyHost(props.host))
 const selectedProtocol=ref<'ssh'|'rdp'>('ssh'),rdpPort=ref(3389),rdpDomain=ref('')
 const rdpPortId=`connection-rdp-port-${useId()}`
-const step = ref<'protocol' | 'identity' | 'secret'>('protocol')
+const step = ref<'protocol' | 'identity' | 'secret'>(props.jump?'identity':'protocol')
 const selectedId = defineModel<string>('credentialId', { required: true })
 const identityQuery = ref(''), password = ref(''), passphrase = ref(''), keyName = ref('')
 const fidoPin=ref(''),pinField=ref<HTMLInputElement>()
@@ -63,6 +64,15 @@ const failureSummary = computed(() => {
   if (reason.startsWith('连接超时')) return {title:'SSH 连接超时', hint:'检查网络连接和防火墙。'}
   if (reason.startsWith('无法解析主机地址')) return {title:'无法解析主机地址', hint:'检查主机名与 DNS 设置。'}
   if (reason.startsWith('服务器未接受 YubiKey 公钥')) return {title:'服务器未接受 YubiKey 公钥', hint:'检查登录账号和服务器已授权的公钥。'}
+  if (reason.startsWith('SSH 服务未确认 YubiKey 公钥')) return {title:'YubiKey 公钥未确认', hint:'核对目标账号和已授权的公钥。'}
+  if (reason.startsWith('YubiKey 已签名')) return {title:'YubiKey 已签名，登录未通过', hint:'检查服务器的认证策略。'}
+  if (reason.startsWith('当前 SSH 登录步骤不支持公钥认证')) return {title:'当前登录步骤不支持公钥认证', hint:'核对目标账号和登录策略。'}
+  if (reason.startsWith('SSH 服务器要求额外认证')) return {title:'SSH 还需要额外认证', hint:'当前登录尚未完成。'}
+  if (reason.startsWith('SSH 算法协商失败')) return {title:'SSH 算法协商失败', hint:'核对客户端和服务器支持的算法。'}
+  if (reason.startsWith('SSH 连接已中断')) return {title:'SSH 连接已中断', hint:'检查服务器状态。'}
+  if (reason.startsWith('SSH 认证超时')) return {title:'SSH 认证超时', hint:'检查服务器响应和授权状态。'}
+  if (reason.startsWith('无法到达 SSH 服务器')) return {title:'无法到达 SSH 服务器', hint:'检查网络和路由。'}
+  if (reason.startsWith('等待 YubiKey 确认超时') || reason.startsWith('等待服务器身份确认超时')) return {title:reason, hint:''}
   if (reason.startsWith('认证失败')) return {title:'SSH 认证失败', hint:'检查用户名和所选登录凭据。'}
   if (reason === '已取消服务器身份确认') return {title:reason, hint:''}
   return {title:'SSH 连接失败', hint:''}
@@ -126,7 +136,7 @@ async function chooseKey() {
 }
 function restart() {
   if (connecting.value) return
-  clearSecrets(); saveChoice.value = undefined; step.value = 'protocol'; showLogs.value = false; drawerOpen.value = false
+  clearSecrets(); saveChoice.value = undefined; step.value = props.jump?'identity':'protocol'; showLogs.value = false; drawerOpen.value = false
   emit('restart')
 }
 function edit() {
@@ -232,6 +242,7 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
 
         <form v-else-if="step === 'identity'" class="setup-identity-form" @submit.prevent="submit()">
           <label class="setup-floating-field" :for="usernameId"><span>用户名</span><input :id="usernameId" ref="usernameField" v-model="draft.username" autocomplete="username" required maxlength="256" @input="changeUsername" @keydown.enter="enter($event, () => submit())" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
+          <label v-if="jump && !selectedId">认证方式<Select v-model="draft.auth" label="认证方式" :options="authOptions"/></label>
           <div class="setup-identity-search"><Search aria-hidden="true"/><input v-model="identityQuery" aria-label="搜索已保存凭据" placeholder="搜索已保存凭据" maxlength="256" autocorrect="off" autocapitalize="off" spellcheck="false"/><Keyboard aria-hidden="true"/></div>
           <div class="setup-identities" aria-label="已保存凭据">
             <button v-for="item in identities" :key="item.id" type="button" class="setup-identity-card" :class="{ selected: selectedId === item.id }" :disabled="!credentialUsable(item)" :aria-pressed="selectedId === item.id" :title="credentialUsable(item) ? item.name || item.username : '请先在密钥管理补充账号'" @click="chooseIdentity(item)">
@@ -241,7 +252,7 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
             <p v-else-if="!identities.length&&identityQuery" class="setup-hint">没有匹配的凭据</p>
             <Button v-if="!credentialsLoading" variant="ghost" class="setup-retry-credentials" @click="emit('retry-credentials')">刷新凭据</Button>
           </div>
-          <footer class="setup-footer"><Button variant="ghost" class="setup-secondary" @click="emit('close')">关闭</Button><Button variant="ghost" class="setup-secondary setup-edit-action" @click="edit">编辑</Button><div class="setup-split-button"><Button variant="primary" class="setup-primary" type="submit" :disabled="!hasIdentity || credentialsLoading">{{ primaryLabel }}</Button><DropdownMenu :items="splitActions" @select="submitAction"><Button variant="primary" class="setup-primary setup-menu-button" aria-label="选择连接和保存方式" :disabled="!hasIdentity || credentialsLoading"><ChevronDown/></Button></DropdownMenu></div></footer>
+          <footer class="setup-footer"><Button variant="ghost" class="setup-secondary" @click="emit('close')">关闭</Button><Button variant="ghost" v-if="!jump" class="setup-secondary setup-edit-action" @click="edit">编辑</Button><div class="setup-split-button"><Button variant="primary" class="setup-primary" type="submit" :disabled="!hasIdentity || credentialsLoading">{{ primaryLabel }}</Button><DropdownMenu :items="splitActions" @select="submitAction"><Button variant="primary" class="setup-primary setup-menu-button" aria-label="选择连接和保存方式" :disabled="!hasIdentity || credentialsLoading"><ChevronDown/></Button></DropdownMenu></div></footer>
         </form>
 
         <form v-else class="setup-secret-form" @submit.prevent="submit()">

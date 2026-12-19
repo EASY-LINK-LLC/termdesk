@@ -32,7 +32,7 @@ async function rawTrust(filename) { try { return await fsp.readFile(filename, 'u
 
 async function bridge(t, base, settings = {}) {
   const handlers = new Map(), events = [], children = [], timers = new Set(), dialogs = [], approvalCalls = [], checkCalls = [], startupErrors = [], paths = new Map([['appData', join(base, 'app-data')]])
-  let window, focused = true, startupExit = null, gate = settings.checkGate
+  let window, runtime, focused = true, startupExit = null, gate = settings.checkGate
   class FakeWindow extends EventEmitter {
     constructor() {
       super(); window = this
@@ -89,7 +89,7 @@ async function bridge(t, base, settings = {}) {
     if(name!=='./runtime.cjs')return fixtureRequire(name)
     const runtimeModule={exports:{}}
     vm.runInNewContext(require('node:fs').readFileSync(join(root,'runtime.cjs'),'utf8'),{...sandbox,module:runtimeModule},{filename:'rdp-shared-runtime-fixture.cjs'})
-    return runtimeModule.exports
+    return { createRdpRuntime: options => (runtime = runtimeModule.exports.createRdpRuntime(options)) }
   }
   vm.runInNewContext(fs.readFileSync(join(root, 'main.cjs'), 'utf8'), sandbox, { filename: 'rdp-certificate-flow-fixture.cjs' })
   await settle()
@@ -103,8 +103,133 @@ async function bridge(t, base, settings = {}) {
   function certificate(connection, value = fingerprint, changed = false) { native(connection.child, { type: 'certificate', fingerprint: value, changed }) }
   function decision(connection) { return connection.child.writes.find(packet => packet.type === 'certificate-decision') }
   t.after(async () => { focused = false; for (const dialog of dialogs) dialog.resolve({ response: 0 }); for (const child of children) child.kill(); timers.clear(); await settle() })
-  return { call, connect, certificate, decision, dialogs, events, approvalCalls, checkCalls, paths, window, focus(value) { focused = value; window.emit(value ? 'focus' : 'blur') } }
+  return { call, connect, native, runtime, certificate, decision, dialogs, events, timers, approvalCalls, checkCalls, paths, window, focus(value) { focused = value; window.emit(value ? 'focus' : 'blur') } }
 }
+
+test('public key requests notify once, require consent and bind to the live foreground session', async t => {
+  const mock = await bridge(t, await temporary(t))
+  const { id, child } = await mock.connect()
+  mock.native(child, { type:'state', state:'connected' })
+  const request = token => mock.native(child, { type:'public-key-request', packet:'get:'+token })
+  const offer = () => mock.runtime.invoke('public-key-offer',id)
+  const responses = () => child.writes.filter(p=>p.type==='public-key-response')
+  request('bad')
+  assert.throws(offer)
+  request('a'.repeat(32))
+  assert.equal(mock.dialogs.length,0)
+  assert.equal(responses().length,0)
+  assert.deepEqual(mock.events.at(-1), {id,type:'public-key-request'})
+  request('a'.repeat(32))
+  assert.equal(mock.events.filter(e=>e.type==='public-key-request').length,1)
+  const first = offer()
+  assert.throws(()=>first.submit(['test']))
+  const late = first.authorize(first.signal)
+  request('b'.repeat(32))
+  assert.equal(first.signal.aborted,true)
+  mock.dialogs[0].resolve({response:1})
+  assert.equal(await late,false)
+  assert.throws(()=>first.submit(['test']))
+  const second = offer()
+  const consent = second.authorize(second.signal)
+  assert.equal(mock.dialogs[1].options.defaultId,0)
+  assert.match(mock.dialogs[1].options.message,/192[.]0[.]2[.]1:3389/)
+  mock.dialogs[1].resolve({response:1})
+  assert.equal(await consent,true)
+  mock.focus(false)
+  assert.throws(()=>second.submit(['test']))
+  mock.focus(true)
+  second.submit(['public'])
+  assert.equal(responses()[0].packet,'b'.repeat(32)+':["public"]')
+  assert.throws(()=>second.submit(['again']))
+  request('c'.repeat(32))
+  const third = offer()
+  mock.runtime.setSuspended(true)
+  mock.runtime.setSuspended(false)
+  assert.throws(()=>third.submit(['test']))
+  request('d'.repeat(32))
+  const fourth = offer()
+  await mock.connect()
+  assert.throws(()=>fourth.submit(['test']))
+  assert.equal(responses().length,1)
+})
+
+test('cancel on Mac notifies only the requesting Windows session and never starts sharing', async t => {
+  const mock = await bridge(t, await temporary(t))
+  const {id,child} = await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  const token = 'a'.repeat(32)
+  mock.native(child,{type:'public-key-request',packet:'get:'+token})
+  const offer = mock.runtime.invoke('public-key-offer',id)
+  const consent = offer.authorize(offer.signal)
+  mock.dialogs[0].resolve({response:0})
+  assert.equal(await consent,false)
+  offer.cancel()
+  assert.throws(()=>offer.submit(['test']))
+  assert.equal(child.writes.at(-1).packet,token+':cancel')
+  assert.equal(child.writes.some(p=>p.type==='smartcard-share'),false)
+  mock.focus(false)
+  mock.native(child,{type:'public-key-request',packet:'get:'+'b'.repeat(32)})
+  assert.equal(mock.events.filter(e=>e.type==='public-key-request').length,1)
+})
+
+test('sharing requires local consent, waits for Windows and revokes on lock without reconnecting', async t => {
+  const mock = await bridge(t, await temporary(t))
+  const {id,child} = await mock.connect()
+  mock.native(child,{type:'ready',smartcardHotplug:true})
+  mock.native(child,{type:'state',state:'connected'})
+  const action = on=>mock.call('command',{id,action:on?'smartcard-on':'smartcard-off'})
+  const replies = ()=>mock.events.filter(e=>e.type==='smartcard').map(e=>e.status)
+  const writes = ()=>child.writes.filter(p=>p.type==='smartcard-share').map(p=>p.enabled)
+  const result = (attach,success=true)=>mock.native(child,{type:'smartcard-result',attach,success})
+  const denied = action(true)
+  assert.deepEqual(writes(),[])
+  mock.dialogs[0].resolve({response:0})
+  await denied
+  assert.deepEqual(writes(),[])
+  const accepted = action(true)
+  mock.dialogs[1].resolve({response:1})
+  await accepted
+  assert.deepEqual(writes(),[true])
+  assert.deepEqual(replies(),['starting'])
+  result(true)
+  await action(false)
+  result(false)
+  assert.deepEqual(replies(),['starting','on','stopping','off'])
+  const pending = action(true)
+  mock.dialogs[2].resolve({response:1})
+  await pending
+  mock.runtime.setSuspended(true)
+  result(true)
+  assert.equal(replies().at(-1),'stopping')
+  result(false)
+  mock.runtime.setSuspended(false)
+  assert.deepEqual(writes(),[true,false,true,false])
+  assert.equal(replies().at(-1),'off')
+  assert.equal(child.writes.filter(p=>p.type==='connect').length,1)
+  assert.equal(child.writes.some(p=>p.type==='disconnect'),false)
+})
+
+test('a late consent cannot attach to a hidden session and an unconfirmed removal stops the helper', async t => {
+  const mock = await bridge(t, await temporary(t))
+  const {id,child} = await mock.connect()
+  mock.native(child,{type:'ready',smartcardHotplug:true})
+  mock.native(child,{type:'state',state:'connected'})
+  const action = ()=>mock.call('command',{id,action:'smartcard-on'})
+  const late = action()
+  mock.runtime.setSuspended(true)
+  mock.runtime.setSuspended(false)
+  mock.dialogs[0].resolve({response:1})
+  await late
+  assert.equal(child.writes.some(p=>p.type==='smartcard-share'),false)
+  const start = action()
+  mock.dialogs[1].resolve({response:1})
+  await start
+  ;[...mock.timers].at(-1).callback()
+  assert.equal(child.writes.at(-1).enabled,false)
+  ;[...mock.timers].at(-1).callback()
+  assert.equal(child.exitCode,0)
+  assert.ok(mock.events.some(e=>e.code==='smartcard-stop-failed'))
+})
 
 test('Mac connect and visible bounds follow the display density when moving a window', async t => {
   const settings = { scaleFactor: 2 }
@@ -243,4 +368,65 @@ test('a corrupt persistent trust file fails closed without an approval dialog or
   assert.equal(mock.approvalCalls.length, 0)
   assert.equal(connection.child.writes.some(packet => packet.type === 'certificate-decision' && packet.accept), false)
   assert.equal(await rawTrust(filename), '{broken-fixture-json')
+})
+
+test('login channel binds one approval to the foreground session and rejects late touches', async t => {
+  const mock=await bridge(t,await temporary(t))
+  const {id,child}=await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  const nonce='a'.repeat(32)
+  const request=(payload='YWJj')=>mock.native(child,{type:'login-request',packet:nonce+':'+payload})
+  const claim=()=>mock.runtime.invoke('login-offer',id)
+  const replies=()=>child.writes.filter(p=>p.type==='login-response')
+  request('not a frame')
+  assert.throws(claim)
+  request()
+  request()
+  assert.deepEqual(mock.events.filter(e=>e.type==='login-request'),[{id,type:'login-request'}])
+  const ticket=claim()
+  assert.throws(claim)
+  assert.throws(()=>ticket.allowCard('QQ=='))
+  assert.throws(()=>ticket.submit(Buffer.alloc(69,1)))
+  assert.equal(replies().length,0)
+  await mock.call('activate',null)
+  assert.equal(ticket.signal.aborted,true)
+  assert.throws(()=>ticket.submit(Buffer.alloc(69,5)))
+  assert.equal(replies()[0].packet,nonce+':cancel')
+})
+
+for(const action of ['approve','cancel','lock'])test('remote login ticket '+action,async t=>{
+  const mock=await bridge(t,await temporary(t))
+  const {id,child}=await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  const prefix='b'.repeat(32)+':'
+  const send=data=>mock.native(child,{type:'login-request',packet:prefix+data})
+  send('YQ==')
+  const ticket=mock.runtime.invoke('login-offer',id)
+  const sig=Buffer.alloc(69,5)
+  if(action==='approve')ticket.submit(sig)
+  else if(action==='cancel')send('cancel')
+  else mock.runtime.setSuspended(true)
+  assert.throws(()=>ticket.submit(sig))
+  assert.equal(ticket.signal.aborted,action!=='approve')
+  const replies=child.writes.filter(p=>p.type==='login-response')
+  assert.equal(replies.length,1)
+  assert.equal(replies[0].packet,prefix+(action==='approve'?sig.toString('base64'):'cancel'))
+})
+
+test('card ID is released separately and only while the confirmed reader is shared',async t=>{
+  const mock=await bridge(t,await temporary(t))
+  const {id,child}=await mock.connect()
+  mock.native(child,{type:'ready',smartcardHotplug:true})
+  mock.native(child,{type:'state',state:'connected'})
+  const enable=mock.call('command',{id,action:'smartcard-on'})
+  mock.dialogs[0].resolve({response:1})
+  await enable
+  const prefix='c'.repeat(32)+':'
+  mock.native(child,{type:'login-request',packet:prefix+'YQ=='})
+  const ticket=mock.runtime.invoke('login-offer',id)
+  assert.throws(()=>ticket.allowCard('QQ=='))
+  mock.native(child,{type:'smartcard-result',attach:true,success:true})
+  ticket.allowCard('QQ==')
+  assert.throws(()=>ticket.allowCard('QQ=='))
+  assert.equal(child.writes.filter(p=>p.type==='login-response')[0].packet,prefix+'card:QQ==')
 })

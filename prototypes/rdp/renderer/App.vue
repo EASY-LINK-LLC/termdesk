@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, triggerRef, watch, useId } from 'vue'
-import { Activity, Eye, EyeOff, GripVertical, Keyboard, LockKeyhole, Maximize, Minimize, Monitor, Pin, PanelRightClose, PanelRightOpen, Plus, Power, RefreshCw, X } from '@lucide/vue'
+import { Activity, CreditCard, Eye, EyeOff, GripVertical, Keyboard, LockKeyhole, Maximize, Minimize, Monitor, Pin, PanelRightClose, PanelRightOpen, Plus, Power, RefreshCw, X } from '@lucide/vue'
 import Button from '../../../src/renderer/src/components/ui/Button.vue'
 import PasswordVisibilityButton from '../../../src/renderer/src/components/ui/PasswordVisibilityButton.vue'
 import Input from '../../../src/renderer/src/components/ui/Input.vue'
@@ -130,14 +130,16 @@ const diagnosticRows = computed(() => {
   const rows: [string, string][] = [['平台', info?.platform || '—'], ['后端', info?.backend || '—'], ['绘制', info ? info.rendering === 'frames' ? 'Canvas RGBA 脏区（软件）' : '原生视图' : '—']]
   if (info?.versions) rows.push(...Object.entries(info.versions).map(([key, value]) => [key, value] as [string, string]))
   if (tab) {
-    const { nativeClipboard, clipboardActive, clipboardPause, clipboardProgress, desktopCursorChanged, ownedDesktop, ...other } = tab.metrics
+    const { nativeClipboard, clipboardActive, clipboardPause, clipboardProgress, desktopCursorChanged, ownedDesktop, rdpControlVersion, requestedDesktopScale, logicalSizeFallback, ...other } = tab.metrics
     rows.push(['状态', stateNames[tab.state]], ['远程地址', `${tab.host}:${tab.port}`])
     if (info?.platform === 'win32') {
+      if (rdpControlVersion) rows.push(['RDP 控件', 'MsRdpClient' + rdpControlVersion])
+      if (requestedDesktopScale) rows.push(['请求桌面缩放', logicalSizeFallback ? '100%（本地放大）' : requestedDesktopScale + '%'])
       rows.push(['桌面宿主', ownedDesktop === true ? '独立原生窗口' : '等待系统确认'])
       rows.push(['桌面指针', desktopCursorChanged === true ? '已检测到指针变化' : desktopCursorChanged === false ? '尚未检测到指针变化' : '等待鼠标移入远程桌面'])
       rows.push(['Windows 剪贴板', nativeClipboard === false ? '无法安全切换，已禁用' : clipboardActive ? '自动同步已开启' : clipboardPause ? '已暂停（' + clipboardPause + '）' : '已暂停'])
       rows.push(['最近同步', typeof clipboardProgress === 'string' ? clipboardProgress : '暂无主动同步记录'])
-    }
+    } else if (typeof clipboardProgress === 'string') rows.push(['最近自动同步异常', clipboardProgress])
     rows.push(...Object.entries(other).map(([key, value]) => [key, value === null ? '—' : String(value)] as [string, string]))
   }
   const frame = tab?.id ? localFrames.get(tab.id) : undefined
@@ -270,7 +272,7 @@ function toggleToolbar() {
   model.toggleToolbar()
 }
 function toggleDiagnostics() { leaveViewport(); model.toggleDiagnostics() }
-async function command(action: 'ctrl-alt-del' | 'fullscreen') {
+async function command(action: 'ctrl-alt-del' | 'fullscreen' | 'smartcard-on' | 'smartcard-off') {
   const tab = active.value
   if (!api || !tab?.id || !canCommand.value) return
   const id = tab.id; leaveViewport()
@@ -297,7 +299,12 @@ function keyboardFor(tab: PrototypeTab) {
 function keyEvent(tab: PrototypeTab, event: KeyboardEvent, down: boolean) {
   if (!inputReady(tab)) return
   event.stopPropagation()
-  if (keyboardFor(tab).key(event, down)) event.preventDefault()
+  const keyboard = keyboardFor(tab), wasComposing = keyboard.isComposing()
+  if (keyboard.key(event, down)) event.preventDefault()
+  if (wasComposing && !keyboard.isComposing()) {
+    const host = inputHosts.get(tab.key)
+    if (host) host.value = ''
+  }
 }
 function compositionStart(tab: PrototypeTab) { if (inputReady(tab)) keyboardFor(tab).compositionStart() }
 function compositionEnd(tab: PrototypeTab, event: CompositionEvent) { if (inputReady(tab)) keyboardFor(tab).compositionEnd(event.data); const host = inputHosts.get(tab.key); if (host) host.value = '' }
@@ -489,6 +496,11 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
             <nav v-observe-overlay v-if="fullscreen ? toolbarOpen : tab.toolbarVisible" @pointerenter="fullscreen && revealToolbar()" @pointerleave="fullscreen && hideToolbarSoon()" @focusout="fullscreen && hideToolbarSoon()" @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)" class="rdp-session-toolbar" aria-label="远程桌面工具栏" @pointerdown.capture="leaveViewport">
               <span class="rdp-toolbar-address"><Monitor/>{{tab.host}}:{{tab.port}}</span><span class="rdp-toolbar-space"/><span class="rdp-fit-label"><Maximize/>适应窗口</span>
               <Button variant="ghost" :disabled="!canCommand" @click="command('ctrl-alt-del')"><Keyboard/>Ctrl + Alt + Del</Button><Button variant="ghost" :disabled="!canCommand" @click="command('fullscreen')"><Minimize v-if="fullscreen"/><Maximize v-else/>{{fullscreen ? '退出全屏' : '全屏'}}</Button>
+              <Button v-if="state.info?.platform === 'darwin'" variant="ghost" class="rdp-smartcard"
+                :aria-pressed="tab.cardStatus === 'on'" :disabled="!canCommand || tab.cardStatus === 'stopping'"
+                @click="command(tab.cardStatus === 'on' || tab.cardStatus === 'starting' ? 'smartcard-off' : 'smartcard-on')">
+                <CreditCard/>{{ tab.cardStatus === 'on' ? '关闭共享' : tab.cardStatus === 'starting' ? '取消共享' : tab.cardStatus === 'stopping' ? '正在关闭' : '共享智能卡' }}
+              </Button>
               <slot name="access-tools" :ready="canCommand"/>
               <Button variant="ghost" :aria-expanded="tab.diagnosticsVisible" @click="toggleDiagnostics"><Activity/>诊断</Button><Button variant="ghost" @click="closeTab(tab.key)"><Power/>断开</Button>
               <Button v-if="fullscreen" class="rdp-pin" variant="ghost" size="icon-sm" :title="pinned ? '取消固定工具栏' : '固定工具栏'" :aria-label="pinned ? '取消固定工具栏' : '固定工具栏'" :aria-pressed="pinned" @click="togglePin"><Pin/></Button>
@@ -516,6 +528,7 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
 .rdp-overlays.is-fullscreen .rdp-session-toolbar{position:relative;align-self:center}
 .rdp-overlays>*{pointer-events:auto;max-width:100%;overflow:auto;overscroll-behavior:contain;border:1px solid var(--border);border-radius:10px;background:var(--surface);box-shadow:var(--popover-shadow)}
 .rdp-overlays .rdp-diagnostics{flex:0 1 auto}
+.rdp-session-toolbar .rdp-smartcard[aria-pressed="true"]{background:var(--accent);color:var(--accent-foreground)}
 .rdp-session-toolbar{max-height:50%;flex-direction:row;flex-wrap:wrap;height:auto;min-height:42px;padding-block:6px}.rdp-session-toolbar>.button{width:auto}
 .rdp-file-drag{cursor:grab;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 9px;border:1px dashed var(--border);border-radius:6px;font-size:11px;white-space:nowrap}.rdp-file-drag>svg{width:15px;height:15px;flex-shrink:0}
 .is-rdp-fullscreen .rdp-session-body{padding:0}

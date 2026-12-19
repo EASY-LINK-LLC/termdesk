@@ -6,7 +6,7 @@ import Input from './ui/Input.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import YubiKeyIcon from './YubiKeyIcon.vue'
 
-const props=defineProps<{promptId:string; action:'read'|'create'; serials:number[]}>()
+const props=defineProps<{promptId:string; login?:boolean; action:'read'|'create'; serials:number[]}>()
 const emit=defineEmits<{cancel:[]}>()
 const panel=ref<HTMLElement>()
 const selected=ref<number|undefined>(props.serials.length===1?props.serials[0]:undefined)
@@ -92,7 +92,7 @@ async function submit(){
       </div>
       <div class="actions">
         <Button @click="emit('cancel')">取消</Button>
-        <Button variant="primary" type="submit" :disabled="busy||!pin||(action==='create'&&!username.trim())">{{action==='create'?'创建密钥':'读取凭据'}}</Button>
+        <Button variant="primary" type="submit" :disabled="busy||!pin||(action==='create'&&!username.trim())">{{login?'确认并签名':action==='create'?'创建密钥':'读取凭据'}}</Button>
       </div>
     </form>
     <div v-if="errorMessage" role="alert">{{ errorMessage }}</div>

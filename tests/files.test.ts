@@ -180,3 +180,15 @@ it('rejects chmod on special remote objects before asking for confirmation',asyn
  const restricted=new FileService(async()=>special,()=>{},confirmation,folder);await expect(restricted.chmod('memory-only','/device',0o600)).rejects.toThrow('普通文件或目录')
  expect(confirmation).not.toHaveBeenCalled();expect(special.chmod).not.toHaveBeenCalled()
 })
+
+it('rejects a file replaced by a directory during chmod confirmation',async()=>{
+ const target=join(remote,'changed')
+ await writeFile(target,'test')
+ confirmation.mockImplementationOnce(async()=>{await unlink(target);await mkdir(target);return true})
+ await expect(service.chmod('memory-only','/changed',0o600)).rejects.toThrow('目标类型已变化')
+})
+it.each([6,7,'EPIPE'])('explains a dropped SFTP channel during file operations (%s)',async code=>{
+ const sftp={lstat:(_path:string,cb:any)=>cb(Object.assign(Error('private fixture'),{code}))} as unknown as SFTPWrapper
+ const offline=new FileService(async()=>sftp,()=>{},confirmation,folder)
+ await expect(offline.chmod('memory-only','/file',0o600)).rejects.toThrow(/^SFTP 连接已断开，请重新连接$/)
+})

@@ -63,6 +63,57 @@ test('composition cancellation and blur reset discard unfinished and late compos
   assert.deepEqual(sent, [{ kind: 'text', text: '新的提交' }])
 })
 
+test('switching away from a Chinese IME with no compositionend recovers on the next ordinary key', () => {
+  const { keyboard, sent } = fixture()
+  keyboard.compositionStart()
+  keyboard.input('zh', true)
+  keyboard.key(stroke('KeyO', 'Process', { keyCode: 229 }), true)
+  assert.equal(keyboard.isComposing(), true)
+  assert.equal(keyboard.key(stroke('KeyA', 'a', { isComposing: false }), true), false)
+  assert.equal(keyboard.beforeInput('a', 'insertText'), true)
+  keyboard.compositionEnd('迟到')
+  keyboard.key(stroke('Backspace', 'Backspace'), true)
+  keyboard.key(stroke('Backspace', 'Backspace'), false)
+  assert.deepEqual(sent, [
+    { kind: 'text', text: 'a' },
+    { kind: 'key', scanCode: 14, extended: false, down: true },
+    { kind: 'key', scanCode: 14, extended: false, down: false }
+  ])
+})
+
+test('the first Ctrl+A after a lost compositionend includes the modifier', () => {
+  const { keyboard, sent } = fixture()
+  keyboard.compositionStart()
+  const ctrl = stroke('ControlLeft', 'Control', { isComposing: false, ctrlKey: true })
+  const a = stroke('KeyA', 'a', { isComposing: false, ctrlKey: true })
+  for (const key of [ctrl, a]) keyboard.key(key, true)
+  for (const key of [a, ctrl]) keyboard.key(key, false)
+  assert.deepEqual(sent.map(k => [k.scanCode, k.down]), [[29, true], [30, true], [30, false], [29, false]])
+})
+
+test('recovering from a lost compositionend cannot submit or dismiss a remote dialog', () => {
+  for (const code of ['Enter', 'Escape']) {
+    const { keyboard, sent } = fixture()
+    keyboard.compositionStart()
+    const key = stroke(code, code, { isComposing: false })
+    assert.equal(keyboard.key(key, true), true)
+    keyboard.key(key, false)
+    assert.equal(keyboard.isComposing(), false)
+    assert.deepEqual(sent, [])
+  }
+})
+
+test('IME candidate keys stay local and the next composition commits once', () => {
+  const { keyboard, sent } = fixture()
+  keyboard.compositionStart()
+  for (const code of ['Space', 'Enter', 'Escape', 'Backspace']) {
+    assert.equal(keyboard.key(stroke(code, code, { isComposing: true }), true), false)
+  }
+  keyboard.compositionEnd('中')
+  keyboard.beforeInput('中', 'insertText')
+  assert.deepEqual(sent, [{ kind: 'text', text: '中' }])
+})
+
 test('dead-key text is committed as Unicode rather than a duplicate physical quote', () => {
   const { keyboard, sent } = fixture()
   assert.equal(keyboard.key(stroke('Quote', 'Dead'), true), false)

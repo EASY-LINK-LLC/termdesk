@@ -44,7 +44,15 @@ function createClipboardController(options) {
     try { if (entry.retired || disposed || send(entry.session, packet) === false) throw failure('clipboard-native-unavailable') }
     catch { throw failure('clipboard-native-unavailable') }
   }
-  function report(entry, code) { if (!entry.retired && !disposed) emit({ id: entry.session.id, type: 'clipboard-error', code: errorCodes.has(code) ? code : 'clipboard-transfer-failed' }) }
+  function report(entry, code, background = false) {
+    if (entry.retired || disposed) return
+    const safe = errorCodes.has(code) ? code : 'clipboard-transfer-failed'
+    if (background && platform === 'darwin') {
+      if (entry.lastDiagnostic === safe) return
+      entry.lastDiagnostic = safe
+      emit({ id: entry.session.id, type: 'clipboard-diagnostic', code: safe })
+    } else emit({ id: entry.session.id, type: 'clipboard-error', code: safe })
+  }
   function status(entry, state, details = {}) { if (!entry.retired && !disposed) emit({ id: entry.session.id, type: 'clipboard-status', state, ...details }) }
   function clearCopyIntent(entry) {
     if (entry.copyIntent) clearTimeout(entry.copyIntent.timer)
@@ -409,6 +417,7 @@ function createClipboardController(options) {
     }
     let entry
     try { entry = record(session) } catch { return true }
+    const passive = !entry.copyIntent && !event.requestId && !event.request
     try {
       if (event.type === 'clipboard-published') {
         if (!validGeneration(event.generation)) throw failure('clipboard-invalid-data')
@@ -448,14 +457,28 @@ function createClipboardController(options) {
           if (!entry.retired && entry.pending.get(key) === item) complete(entry, key, null, files.map(file => file.path))
         } catch (error) { complete(entry, key, failure(error.code || 'clipboard-invalid-files')) }
       } else if (event.type === 'clipboard-error') {
-        const code = errorCodes.has(event.code) ? event.code : 'clipboard-transfer-failed'
+        // A format read has no publish ID. It must not reject an unrelated
+        // paste or file transfer when macOS restores the window's focus.
+        const readFailure = !event.requestId && !event.request && !validGeneration(event.generation) &&
+          ['clipboard-read-failed', 'clipboard-read-timeout', 'clipboard-invalid-text', 'clipboard-invalid-files'].includes(event.code)
+        const code = event.code === 'clipboard-invalid-text' ? 'clipboard-invalid-data'
+          : event.code === 'clipboard-read-timeout' ? 'clipboard-timeout'
+          : errorCodes.has(event.code) ? event.code : 'clipboard-transfer-failed'
+        if (platform === 'darwin' && readFailure) {
+          if (entry.copyIntent) clearCopyIntent(entry)
+          report(entry, code, passive)
+          return true
+        }
         if (typeof event.requestId === 'string') complete(entry, event.requestId, failure(code))
         else if (typeof event.request === 'string') complete(entry, event.request, failure(code))
         else if (validGeneration(event.generation)) complete(entry, 'publish:' + event.generation, failure(code))
-        else for (const key of entry.pending.keys()) complete(entry, key, failure(code))
-        report(entry, code)
+        else for (const [key, item] of entry.pending) {
+          // The Mac bridge always identifies failed downloads by requestId.
+          if (platform !== 'darwin' || item.type === 'publish') complete(entry, key, failure(code))
+        }
+        report(entry, code, passive)
       }
-    } catch (error) { report(entry, error.code) }
+    } catch (error) { report(entry, error.code, passive) }
     return true
   }
   async function poll() {
@@ -467,7 +490,7 @@ function createClipboardController(options) {
       if (entry.copyIntent || entry.copyJob) return
       polling = true
       await publishLocal(entry, revision, undefined, true)
-    } catch (error) { if (permitted(entry)) report(entry, error.code) }
+    } catch (error) { if (permitted(entry)) report(entry, error.code, true) }
     finally { polling = false }
   }
   function activate(session) {

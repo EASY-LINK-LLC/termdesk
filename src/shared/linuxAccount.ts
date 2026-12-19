@@ -57,7 +57,8 @@ export interface LinuxAccountResult {
   sudo: boolean
   credentialId?: string
   credentialIds: string[]
-  pendingStep?: 'keys' | 'sudo' | 'port' | 'verify' | 'root' | 'save' | 'savePort' | 'finish' | 'policy'
+  allowUsers?: 'added' | 'source' | 'unchanged'
+  pendingStep?: 'keys' | 'sudo' | 'port' | 'allowUsers' | 'verify' | 'root' | 'save' | 'savePort' | 'finish' | 'policy'
   keyStatus: 'skipped' | 'installed' | 'retry'
 }
 

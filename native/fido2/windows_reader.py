@@ -190,6 +190,16 @@ def _card_message(failure):
     return f"YubiKey 智能卡{failure.stage}失败{code}。{reason}"
 
 
+def open_redirected_card(stack, error):
+    # Never silently substitute a local USB HID authenticator.
+    readers = [reader for reader in System.readers() if _matches(reader.name)]
+    if len(readers) != 1:
+        raise error("请只共享一把支持 FIDO2 的 YubiKey")
+    device = _open_reader(readers[0])
+    stack.callback(_close_reader, device)
+    return device
+
+
 def open_windows_devices(stack, progress, error, multiple=False):
     deadline = time.monotonic() + 40
     first_seen = None

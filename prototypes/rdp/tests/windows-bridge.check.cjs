@@ -92,7 +92,7 @@ async function bridge() {
 
 test('Windows bridge preserves controlled initialization, authentication and numeric failure codes', async () => {
   const mock = await bridge()
-  for (const code of ['unavailable-com-interface', 'unavailable-dpi-context', 'authentication-failed', 'certificate-required', 'rdp-disconnected-2825', 'activex-fatal-7']) {
+  for (const code of ['unavailable-activex-versions', 'unavailable-com-interface', 'unavailable-dpi-context', 'authentication-failed', 'certificate-required', 'rdp-disconnected-2825', 'activex-fatal-7']) {
     const { id, child } = await mock.connect()
     mock.native(child, { type: 'state', state: 'error', code, message: 'untrusted-password=never-display' })
     const error = mock.events.find(event => event.id === id && event.state === 'error')
@@ -101,6 +101,29 @@ test('Windows bridge preserves controlled initialization, authentication and num
     assert.doesNotMatch(error.message, /untrusted|password|never-display/)
     assert.ok(child.writes.some(packet => packet.type === 'disconnect'))
   }
+})
+
+test('Windows reports only a recognized native control version to diagnostics', async () => {
+  const mock = await bridge(), { id, child } = await mock.connect()
+  for (const version of [10, 9, 8, 7, '10', 'untrusted']) {
+    mock.native(child, { type: 'metrics', rdpControlVersion: version })
+    const event = mock.events.at(-1)
+    assert.equal(event.id, id)
+    assert.deepEqual(event.metrics, [10, 9, 8].includes(version) ? { rdpControlVersion: version } : {})
+  }
+})
+
+test('Windows diagnostics validate requested DPI and logical fallback', async () => {
+  const mock = await bridge(), { id, child } = await mock.connect()
+  for (const requestedDesktopScale of [100, 125, 150, 200, 500]) {
+    mock.native(child, { type: 'metrics', requestedDesktopScale, logicalSizeFallback: false })
+    assert.deepEqual(mock.events.at(-1).metrics, { requestedDesktopScale, logicalSizeFallback: false })
+  }
+  for (const requestedDesktopScale of [0, 99, 100.5, 501, '200']) {
+    mock.native(child, { type: 'metrics', requestedDesktopScale, logicalSizeFallback: 'yes' })
+    assert.deepEqual(mock.events.at(-1).metrics, {})
+  }
+  await mock.call('close', id)
 })
 
 test('repeated SSH/RDP switches preserve the session and never route hidden native input', async () => {
@@ -528,6 +551,8 @@ test('the connecting overlay covers the full physical viewport without blocking 
     assert.equal(layout().visible, true)
     assert.equal(layout().focused, true)
     assert.equal(layout().startupCovered, true)
+    assert.equal(layout().displayScale, Math.round(scale * 100))
+    assert.equal(layout().displayWidth, Math.round(rect.width * scale))
     assert.equal(layout().overlays, undefined)
   }
   mock.native(child, { type: 'state', state: 'connecting', code: 'authenticating' })
@@ -654,6 +679,7 @@ test('a missing popup never clips a connected desktop and only a logical resize 
   const layouts = child.writes.slice(start)
   assert.deepEqual(layouts.map(p=>[p.rect.width,p.rect.height]),[[1000,750],[1125,800]])
   assert.deepEqual(layouts.map(p=>[p.displayWidth,p.displayHeight]),[[800,600],[1125,800]])
+  assert.deepEqual(layouts.map(p=>p.displayScale),[100,125])
   await mock.call('close',id)
 })
 

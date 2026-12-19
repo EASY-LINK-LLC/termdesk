@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch, onDeactivated, onBeforeUnmount } from 'vue'
-import { ChevronDown, Info, Fingerprint, KeyRound, LockKeyhole, Plus, Upload, Download, Copy, Pencil, Trash2, ShieldCheck, Search, X, LayoutGrid, List, RotateCw } from '@lucide/vue'
+import { ChevronDown, Info, Server, Fingerprint, KeyRound, LockKeyhole, Plus, Upload, Download, Copy, Pencil, Trash2, ShieldCheck, Search, X, LayoutGrid, List, RotateCw } from '@lucide/vue'
+import { PopoverArrow, PopoverClose, PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
+import type { Host } from '../../../shared/model'
 import CredentialExportDialog from './CredentialExportDialog.vue'
 import { isPresentedKeyError } from '../../../shared/security'
-import type { ResidentCredential } from '../../../shared/fido'
-import { isFidoKey, type CredentialMeta } from '../../../shared/vault'
+import type { PublicKeyPreview, ResidentCredential } from '../../../shared/fido'
+import { isFidoKey, isFidoReference, type CredentialMeta } from '../../../shared/vault'
 import Button from './ui/Button.vue'
 import Input from './ui/Input.vue'
 import Textarea from './ui/Textarea.vue'
@@ -14,7 +16,7 @@ import Select from './ui/Select.vue'
 import { notify } from '../tips'
 import { shortcutLabel } from '../platform'
 import { securityState } from '../security'
-const props=defineProps<{revision?:number}>()
+const props=defineProps<{revision?:number;hosts:Host[]}>()
 const emit=defineEmits<{change:[]}>()
 const api=window.termdesk?.vault
 const supported=typeof api?.update==='function',restartMessage='请重启 TermDesk 调试模式以启用凭据编辑'
@@ -26,46 +28,81 @@ const cards=new Map<string,HTMLElement>()
 let editorTarget=''
 const kindOptions=[{value:'all',label:'全部类型'},{value:'password',label:'仅密码'},{value:'fido2',label:'仅 YubiKey'},{value:'key',label:'仅密钥'}]
 const sortOptions=[{value:'name-asc',label:'名称 A → Z'},{value:'name-desc',label:'名称 Z → A'}]
-type Card = CredentialMeta | ResidentCredential
-const isResident=(item:Card):item is ResidentCredential=>'application' in item
+type HardwareCard = ResidentCredential & Pick<CredentialMeta,'hosts'>
+type ReceivedCard = PublicKeyPreview & {source:'mac';id:string;name:string;username:'';hosts:[]}
+type Card = CredentialMeta | HardwareCard | ReceivedCard
+const isReceived=(item:Card):item is ReceivedCard=>'source' in item && item.source==='mac'
+const isHardwareCard=(item:Card):item is HardwareCard|ReceivedCard=>'application' in item
 const isPasswordCard=(item:Card):item is CredentialMeta & {kind:'password'}=>'kind' in item && item.kind==='password'
 const missingKey='请重新读取 YubiKey 以获取公钥'
 function canCopyPublicKey(item:Card){
  return !disposed&&!securityState.locked&&!busy.value&&!loading.value&&available.value&&
-  (isResident(item)?Boolean(item.publicKey):item.kind==='key'&&typeof api?.publicKey==='function')
+  (isHardwareCard(item)?Boolean(item.publicKey):item.kind==='key'&&typeof api?.publicKey==='function')
 }
 function contextItems(item:Card){
  const disabled=busy.value||loading.value||!available.value
  const password=isPasswordCard(item)
  return [
   {id:'open',label:password?'编辑凭据':'查看详情',icon:password?Pencil:Info,disabled},
-  ...(!password?[{id:'copy-public-key',label:'复制公钥',icon:Copy,disabled:!canCopyPublicKey(item),reason:isResident(item)&&!item.publicKey?missingKey:'当前无法复制公钥'}]:[]),
+  ...(!isReceived(item)?[{id:'hosts',label:'查看关联主机',icon:Server,disabled}]:[]),
+  ...(!password?[{id:'copy-public-key',label:'复制公钥',icon:Copy,disabled:!canCopyPublicKey(item),reason:isHardwareCard(item)&&!item.publicKey?missingKey:'当前无法复制公钥'}]:[]),
   ...(sectionKind(item)!=='fido2'?[{id:'export',label:password?'导出密码…':'导出私钥…',icon:Download,disabled:disabled||Boolean(exportItem.value)||!api?.exportCredential}]:[]),
-  {id:'remove',label:sectionKind(item)==='fido2'?'从 TermDesk 移除':'删除凭据',icon:Trash2,danger:true,disabled},
+  {id:'remove',label:isReceived(item)?'移除临时公钥':sectionKind(item)==='fido2'?'从 TermDesk 移除':'删除凭据',icon:Trash2,danger:true,disabled},
  ]
 }
 const exportItem=ref<CredentialMeta>()
 const modal=ref(false),mode=ref<'password'|'import'|'generate'|'edit'>('password'),name=ref(''),username=ref(''),password=ref(''),passphrase=ref(''),keyName=ref(''),selected=ref<CredentialMeta|null>(null)
 const keySource=ref<'file'|'content'>('file'),privateKey=ref('')
 let keyToken='',disposed=false,refreshRevision=0,formRevision=0
-const label=(item:Card)=>item.name.trim()||item.username||(isResident(item)?item.application:'未命名凭据')
+const label=(item:Card)=>item.name.trim()||item.username||(isHardwareCard(item)?item.application:'未命名凭据')
 function sectionKind(item:Card){
- return isResident(item)||isFidoKey(item) ? 'fido2' : item.kind
+ return isHardwareCard(item)||isFidoKey(item) ? 'fido2' : item.kind
 }
 function fidoSubtitle(username?:string){
  const account=username?.trim()
  return account ? `FIDO2 · ${account}` : 'FIDO2'
 }
 function typeLabel(item:Card){
- if(isResident(item)||isFidoKey(item))return fidoSubtitle(item.username)
+ if(isReceived(item))return '来自 Mac · 仅公钥'
+ if(isHardwareCard(item)&&item.remote)return item.remote==='mac'?'Mac 授权 · PIN 和触摸':'共享智能卡 · 仅触摸'
+ if(isHardwareCard(item)||isFidoKey(item))return fidoSubtitle(item.username)
  if(item.kind==='password')return '密码'
  return ({'ssh-rsa':'RSA','ssh-ed25519':'Ed25519','ssh-dss':'DSA'} as Record<string,string>)[item.algorithm||''] || (item.algorithm?.startsWith('ecdsa-')?'ECDSA':item.algorithm||'SSH 密钥')
 }
 const nameOrder=new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'})
 const hasFilters=computed(()=>Boolean(query.value.trim())||kind.value!=='all')
-const savedFido=ref<ResidentCredential[]>([])
-const library=computed<Card[]>(()=>[...items.value,...savedFido.value])
+const savedFido=ref<HardwareCard[]>([])
+const receivedKeys=defineModel<PublicKeyPreview[]>('receivedKeys',{default:()=>[]})
+const receivedCards=computed<ReceivedCard[]>(()=>receivedKeys.value.map(key=>({
+ ...key,source:'mac',id:'mac-public:'+key.fingerprint,name:key.application,username:'',hosts:[]
+})))
+const library=computed<Card[]>(()=>[...items.value,...savedFido.value,...receivedCards.value])
 const fidoAction=ref<'read'|'create'>()
+const remoteKeys=ref<PublicKeyPreview[]>([])
+const loginUser=ref('')
+watch(remoteKeys,()=>{loginUser.value=''})
+async function saveLogin(key:PublicKeyPreview,route:'mac'|'smartcard'){
+ const user=loginUser.value.trim()
+ if(!user||busy.value||disposed||securityState.locked||!remoteKeys.value.includes(key)||!window.termdesk?.fido)return
+ busy.value=true
+ try{
+  await window.termdesk.fido.saveLogin(key.publicKey,user,route)
+  if(disposed||securityState.locked)return
+  receivedKeys.value=receivedKeys.value.filter(item=>item.fingerprint!==key.fingerprint)
+  remoteKeys.value=remoteKeys.value.filter(item=>item.fingerprint!==key.fingerprint)
+  await refresh()
+  emit('change')
+  notify('已保存登录公钥，可在 SSH 主机中选择')
+ }catch(e){if(!disposed&&!securityState.locked)notify(message(e),'error')}
+ finally{busy.value=false}
+}
+async function copyReceivedKey(key:PublicKeyPreview){
+ if(disposed||securityState.locked||!remoteKeys.value.includes(key))return
+ try{await navigator.clipboard.writeText(key.publicKey);notify('公钥已复制')}
+ catch{notify('复制失败，请检查剪贴板权限','error')}
+}
+watch([()=>securityState.locked,()=>securityState.lockEpoch],()=>{remoteKeys.value=[];receivedKeys.value=[]},{flush:'sync'})
+onDeactivated(()=>{remoteKeys.value=[]})
 const fidoAvailable=Boolean(window.termdesk?.fido)
 const localActions = [
  {id:'password',label:'新增密码',icon:LockKeyhole,run:()=>open('password')},
@@ -74,10 +111,18 @@ const localActions = [
 ]
 async function manageFido(action:'read'|'create'){
  if(fidoAction.value||!window.termdesk?.fido||securityState.locked)return
+ const epoch=securityState.lockEpoch
  fidoAction.value=action
  try{
-  await window.termdesk.fido.manage(action)
-  if(!disposed&&!securityState.locked)await refresh()
+  const result=await window.termdesk.fido.manage(action)
+  if(disposed||securityState.locked||securityState.lockEpoch!==epoch)return
+  if(result){
+   const keys=[...new Map(result.map(key=>[key.fingerprint,key])).values()]
+   receivedKeys.value=keys
+   remoteKeys.value=keys
+   if(kind.value!=='all')kind.value='fido2'
+   query.value=''
+  }else await refresh()
  }catch(error){
   if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(message(error),'error')
  }finally{fidoAction.value=undefined}
@@ -96,7 +141,7 @@ const filtered=computed(()=>{
  const search=query.value.trim().toLowerCase()
  return library.value.filter(item=>{
   if(kind.value!=='all'&&sectionKind(item)!==kind.value)return false
-  const fields=isResident(item)?[item.application,'FIDO2']:[item.fingerprint,item.algorithm]
+  const fields=isReceived(item)?[item.application,item.fingerprint,typeLabel(item),'YubiKey','FIDO2']:isHardwareCard(item)?[item.application,'FIDO2']:[item.fingerprint,item.algorithm]
   return [item.name,item.username,...fields].join(' ').toLowerCase().includes(search)
  }).sort((a,b)=>(sortOrder.value==='name-desc'?-1:1)*(nameOrder.compare(label(a),label(b))||a.id.localeCompare(b.id)))
 })
@@ -115,12 +160,14 @@ const detail=computed(()=>library.value.find(item=>item.id===detailId.value))
 const detailKey=ref('')
 const detailKeyError=ref('')
 function getPublicKey(item:Card){
- return isResident(item)?item.publicKey:api?.publicKey(item.id)
+ return isHardwareCard(item)?item.publicKey:api?.publicKey(item.id)
 }
 function activate(item:Card){
  if(busy.value||securityState.locked||!available.value)return
  if(isPasswordCard(item)){open('edit',item);return}
- editorTarget=item.id;chosen.value=item.id;detailId.value=item.id
+ editorTarget=item.id;chosen.value=item.id
+ if(isReceived(item)){remoteKeys.value=[item];return}
+ detailId.value=item.id
 }
 watch(detail,async (item,_previous,onCleanup)=>{
  detailKey.value='';detailKeyError.value=''
@@ -131,7 +178,7 @@ watch(detail,async (item,_previous,onCleanup)=>{
   const key=await getPublicKey(item)
   if(!active||securityState.locked)return
   detailKey.value=key||''
-  if(!key)detailKeyError.value=isResident(item)?missingKey:'该记录没有公钥'
+  if(!key)detailKeyError.value=isHardwareCard(item)?missingKey:'该记录没有公钥'
  }catch(e){if(active)detailKeyError.value=message(e)}
 })
 const storageStatus=computed(()=>loading.value?'正在检查本地安全存储…':available.value?'主密码加密存储已启用':'本地安全存储不可用，不能保存凭据')
@@ -142,15 +189,44 @@ function resetFilters(){query.value='';kind.value='all'}
 function setKind(value:string){if(value==='all'||value==='key'||value==='password'||value==='fido2')kind.value=value}
 function registerCard(id:string,value:unknown){if(value instanceof HTMLElement)cards.set(id,value);else cards.delete(id)}
 function focusCard(id:string){const target=cards.get(id)||cards.get(sections.value.find(section=>section.items.length)?.items[0]?.id||'')||pageElement.value;target?.focus({preventScroll:true})}
-function openMenu(id:string,value:boolean){if(value&&library.value.some(item=>item.id===id)){menuId.value=id;menuTarget.value=id;menuOutside.value=false;skipMenuFocus.value=false;chosen.value=id}else if(menuId.value===id)menuId.value=''}
+function openMenu(id:string,value:boolean){if(value&&library.value.some(item=>item.id===id)){linkedId.value='';menuId.value=id;menuTarget.value=id;menuOutside.value=false;skipMenuFocus.value=false;chosen.value=id}else if(menuId.value===id)menuId.value=''}
 function interactOutside(event:Event){if(!event.defaultPrevented)menuOutside.value=true}
 function closeMenu(id:string,event:Event){if(event.defaultPrevented)return;event.preventDefault();if(id!==menuTarget.value||menuOutside.value||skipMenuFocus.value)return;void nextTick(()=>{if(!menuId.value&&id===menuTarget.value&&!menuOutside.value&&!skipMenuFocus.value&&!modal.value)focusCard(id)})}
-function menuAction(id:string,action:string){const item=library.value.find(value=>value.id===id);if(id!==menuTarget.value||!item)return;const entry=contextItems(item).find(value=>value.id===action);if(!entry||entry.disabled)return;if(action==='open'){skipMenuFocus.value=true;void activate(item)}else if(action==='export'&&!isResident(item)&&!isFidoKey(item)){skipMenuFocus.value=true;editorTarget=item.id;exportItem.value=item}else if(action==='copy-public-key')void copyPublicKey(item);else if(action==='remove')void remove(item)}
+function menuAction(id:string,action:string){
+ const item=library.value.find(value=>value.id===id)
+ if(id!==menuTarget.value||!item)return
+ const entry=contextItems(item).find(value=>value.id===action)
+ if(!entry||entry.disabled)return
+ if(action==='hosts'){skipMenuFocus.value=true;toggleHosts(id,true)}
+ else if(action==='open'){skipMenuFocus.value=true;void activate(item)}
+ else if(action==='export'&&!isHardwareCard(item)&&!isFidoKey(item)){skipMenuFocus.value=true;editorTarget=item.id;exportItem.value=item}
+ else if(action==='copy-public-key')void copyPublicKey(item)
+ else if(action==='remove')void remove(item)
+}
 function restoreEditorFocus(event:Event){if(event.defaultPrevented||!editorTarget)return;event.preventDefault();const id=editorTarget;void nextTick(()=>{if(!modal.value)focusCard(id)})}
 function shortcut(event:KeyboardEvent){if(!pageElement.value?.isConnected||event.defaultPrevented||modal.value||event.target instanceof Element&&event.target.closest('[role="dialog"]'))return;if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='f'){event.preventDefault();focusSearch()}}
 async function reload(){if(loading.value||refreshing.value||busy.value)return;refreshing.value=true;try{await refresh()}finally{refreshing.value=false}}
 function cardKey(event:KeyboardEvent,item:Card){if(event.target!==event.currentTarget||event.metaKey||event.ctrlKey||event.altKey)return;if(event.key==='Enter'||(isPasswordCard(item)&&event.key.toLowerCase()==='e')){event.preventDefault();if(!event.repeat)void activate(item)}else if(event.key===' '){event.preventDefault();chosen.value=item.id}}
-function details(item:Card){if(isResident(item))return [item.application,item.username].filter(Boolean).join(' · ');return[label(item),item.username||'未设置账号',item.kind==='key'?(item.algorithm||'SSH 私钥'):'登录密码',item.fingerprint,item.hasPassphrase?'含加密口令':''].filter(Boolean).join('\n')}
+const hostsById=computed(()=>new Map(props.hosts.map(host=>[host.id,host])))
+const linkedId=ref('')
+watch([layout,query,kind,sortOrder,modal,detailId,exportItem,()=>securityState.locked],()=>{linkedId.value=''})
+function toggleHosts(id:string,open:boolean){
+ if(open&&!securityState.locked&&pageElement.value?.isConnected){
+  chosen.value=id
+  linkedId.value=id
+ }else if(linkedId.value===id)linkedId.value=''
+}
+const linkedHosts=computed(()=>{
+ const item=library.value.find(entry=>entry.id===linkedId.value)
+ const rows:{id:string;name:string;endpoint:string}[]=[]
+ for(const binding of item?.hosts??[]){
+  const host=hostsById.value.get(binding.id)
+  if(!host||host.protocol==='serial'||host.address.toLowerCase()!==binding.address.toLowerCase())continue
+  const address=host.address.includes(':')&&!host.address.startsWith('[')?'['+host.address+']':host.address
+  rows.push({id:host.id,name:host.name,endpoint:address+':'+host.port})
+ }
+ return rows
+})
 const isPassword=computed(()=>mode.value==='password'||mode.value==='edit')
 const isImport=computed(()=>mode.value==='import')
 const hasImportKey=computed(()=>keySource.value==='file'?Boolean(keyName.value):Boolean(privateKey.value.trim()))
@@ -163,9 +239,12 @@ async function refresh(){
  const revision=++refreshRevision
  try{
   const secure=Boolean(await api?.available())
-  const [list,fido]=secure?await Promise.all([api!.list(),window.termdesk?.fido?.list()??[]]):[[],[]]
+  const [list,fido]=secure?await Promise.all([api!.list(true),window.termdesk?.fido?.list()??[]]):[[],[]]
   if(!disposed&&revision===refreshRevision){
-   available.value=secure;items.value=list;savedFido.value=fido
+   const hardware=new Map(list.filter(item=>isFidoReference(item.id)).map(item=>[item.id,item.hosts]))
+   available.value=secure
+   items.value=list.filter(item=>!isFidoReference(item.id))
+   savedFido.value=fido.map(item=>({...item,hosts:hardware.get('fido:'+item.id)??[]}))
    if(secure&&!supported)notify(restartMessage,'info')
   }
  }
@@ -206,11 +285,16 @@ async function save(){
  finally{if(!disposed)busy.value=false}
 }
 async function remove(item:Card){
+ if(isReceived(item)){
+  receivedKeys.value=receivedKeys.value.filter(key=>key.fingerprint!==item.fingerprint)
+  if(chosen.value===item.id)chosen.value=''
+  return
+ }
  if(!api||busy.value)return
  if(!supported){notify(restartMessage,'info');return}
  busy.value=true
  try{
-  if(isResident(item)){
+  if(isHardwareCard(item)){
    if(!await window.termdesk?.fido?.removeLocal(item.id))return
   }else await api.remove(item.id,item.revision??0)
   await refresh();if(!disposed)emit('change')}
@@ -233,8 +317,8 @@ watch(()=>props.revision,()=>{if(!securityState.locked)void refresh()})
 watch(modal,value=>{if(!value){formRevision++;clearSecrets()}})
 watch(()=>securityState.locked,locked=>{if(locked){detailId.value='';detailKey.value='';savedFido.value=[];fidoAction.value=undefined;formRevision++;refreshRevision++;modal.value=false;clearSecrets();menuId.value=''}else void refresh()})
 watch(accountChanged,value=>{if(value&&modal.value)notify('更改账号后，下次连接需重新输入凭据。','info')})
-watch(()=>filtered.value.map(item=>item.id),ids=>{if(menuTarget.value&&!ids.includes(menuTarget.value))void nextTick(()=>{if(document.activeElement===document.body)focusCard(menuTarget.value)})})
-onDeactivated(()=>{modal.value=false;exportItem.value=undefined;menuId.value='';formRevision++;clearSecrets()})
+watch(()=>filtered.value.map(item=>item.id),ids=>{if(linkedId.value&&!ids.includes(linkedId.value))linkedId.value='';if(menuTarget.value&&!ids.includes(menuTarget.value))void nextTick(()=>{if(document.activeElement===document.body)focusCard(menuTarget.value)})})
+onDeactivated(()=>{linkedId.value='';modal.value=false;exportItem.value=undefined;menuId.value='';formRevision++;clearSecrets()})
 onBeforeUnmount(()=>{disposed=true;refreshRevision++;formRevision++;clearSecrets()})
 onBeforeUnmount(()=>document.removeEventListener('keydown',shortcut))
 onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})
@@ -267,24 +351,60 @@ onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})
    </h2>
    <div class="keychain-tiles" :class="{'keychain-list':layout==='list'}" role="list">
     <DropdownMenu v-for="item in section.items" :key="item.id" context appearance="hosts" :items="contextItems(item)" @select="menuAction(item.id,$event)" @open-change="openMenu(item.id,$event)" @interact-outside="interactOutside" @close-auto-focus="closeMenu(item.id,$event)">
-    <article :ref="value=>registerCard(item.id,value)" class="keychain-tile" :class="{'device-credential':isResident(item),chosen:chosen===item.id,'menu-open':menuId===item.id}" role="listitem" tabindex="0" :aria-label="`${label(item)}，${item.username||'未设置账号'}，${typeLabel(item)}`" :aria-description="isPasswordCard(item)?'双击或按 Enter 编辑':'双击或按 Enter 查看详情'" aria-keyshortcuts="Enter Shift+F10" :title="details(item)" @click="chosen=item.id" @contextmenu="chosen=item.id" @dblclick="activate(item)" @keydown="cardKey($event,item)">
+    <article :ref="value=>registerCard(item.id,value)" class="keychain-tile" :class="{'device-credential':isHardwareCard(item),chosen:chosen===item.id,'menu-open':menuId===item.id,'hosts-open':linkedId===item.id}" role="listitem" tabindex="0" :aria-label="`${label(item)}，${item.username||'未设置账号'}，${typeLabel(item)}`" :aria-description="isPasswordCard(item)?'双击或按 Enter 编辑':'双击或按 Enter 查看详情'" aria-keyshortcuts="Enter Shift+F10" @click="chosen=item.id" @contextmenu="chosen=item.id" @dblclick="activate(item)" @keydown="cardKey($event,item)">
      <div class="keychain-icon"><Fingerprint v-if="section.kind==='fido2'"/><KeyRound v-else-if="!isPasswordCard(item)"/><LockKeyhole v-else/></div>
      <div class="keychain-identity"><h3>{{label(item)}}</h3><p>{{typeLabel(item)}}</p></div>
-     <code v-if="!isResident(item)&&item.fingerprint" class="keychain-fingerprint" :title="item.fingerprint">{{item.fingerprint}}</code>
-     <div class="keychain-card-actions"><Button v-if="!isPasswordCard(item)" variant="ghost" size="icon-sm" :disabled="!canCopyPublicKey(item)" :aria-label="`复制 ${label(item)} 公钥`" :title="isResident(item)&&!item.publicKey?missingKey:'复制公钥'" @click.stop="copyPublicKey(item)" @dblclick.stop @keydown.stop><Copy/></Button><Button v-if="isPasswordCard(item)" variant="ghost" size="icon-sm" :disabled="busy||!available||!supported" :aria-label="`编辑 ${label(item)}`" title="编辑" @click.stop="open('edit',item)" @dblclick.stop @keydown.stop><Pencil/></Button><Button variant="ghost" size="icon-sm" :disabled="busy||!available||!supported" :aria-label="`删除 ${label(item)}`" :title="section.kind==='fido2'?'从 TermDesk 移除':'删除'" @click.stop="remove(item)" @dblclick.stop @keydown.stop><Trash2/></Button></div>
+     <code v-if="(isReceived(item)||!isHardwareCard(item))&&item.fingerprint" class="keychain-fingerprint">{{item.fingerprint}}</code>
+     <div class="keychain-card-actions">
+      <PopoverRoot v-if="!isReceived(item)" :open="linkedId===item.id" @update:open="toggleHosts(item.id,$event)">
+       <PopoverTrigger as-child>
+        <Button variant="ghost" size="icon-sm" class="keychain-host-button" :disabled="busy||!available" :aria-label="`查看 ${label(item)} 的关联主机`" @click.stop @dblclick.stop><Server/></Button>
+       </PopoverTrigger>
+       <PopoverPortal v-if="linkedId===item.id && !securityState.locked">
+        <PopoverContent class="keychain-host-popover" side="bottom" :side-offset="5" :collision-padding="10" hide-when-detached>
+         <div class="linked-heading">关联主机<PopoverClose as-child><Button variant="ghost" size="icon-sm" aria-label="关闭关联主机"><X/></Button></PopoverClose></div>
+         <div class="linked-list">
+          <div v-for="host in linkedHosts" :key="host.id" class="linked-row">
+           <span>{{host.name}}</span><code>{{host.endpoint}}</code>
+          </div>
+          <div v-if="!linkedHosts.length" class="linked-row">未关联主机</div>
+         </div>
+         <PopoverArrow :width="14" :height="7" class="linked-arrow"/>
+        </PopoverContent>
+       </PopoverPortal>
+      </PopoverRoot>
+      <Button v-if="!isPasswordCard(item)" variant="ghost" size="icon-sm" :disabled="!canCopyPublicKey(item)" :aria-label="`复制 ${label(item)} 公钥`" :title="isHardwareCard(item)&&!item.publicKey?missingKey:'复制公钥'" @click.stop="copyPublicKey(item)" @dblclick.stop @keydown.stop><Copy/></Button>
+      <Button v-if="isPasswordCard(item)" variant="ghost" size="icon-sm" :disabled="busy||!available||!supported" :aria-label="`编辑 ${label(item)}`" title="编辑" @click.stop="open('edit',item)" @dblclick.stop @keydown.stop><Pencil/></Button>
+      <Button variant="ghost" size="icon-sm" :disabled="busy||!available||!supported" :aria-label="isReceived(item)?`移除临时公钥 ${label(item)}`:`删除 ${label(item)}`" :title="isReceived(item)?'移除临时公钥':section.kind==='fido2'?'从 TermDesk 移除':'删除'" @click.stop="remove(item)" @dblclick.stop @keydown.stop><Trash2/></Button>
+     </div>
     </article>
     </DropdownMenu>
    </div>
   </section>
  </div>
+ <Dialog :open="remoteKeys.length>0" title="来自 Mac 的 SSH 公钥" @update:open="!$event && (remoteKeys=[])">
+  <p>填写 SSH 账号并选择登录方式，可将公钥保存到本地工作区。未保存的公钥在锁屏时清除。</p>
+  <label>SSH 登录账号<Input v-model="loginUser" label="SSH 登录账号" placeholder="例如 root" maxlength="256" :disabled="busy"/></label>
+  <p>推荐 Mac 授权，在 Mac 输入 PIN 并触摸。智能卡模式需开启共享，向 Windows 提供凭据 ID，仅适用于允许触摸登录的钥匙和服务器。</p>
+  <dl v-for="key in remoteKeys" :key="key.fingerprint" class="key-details">
+   <dt>应用</dt><dd>{{key.application}}</dd>
+   <dt>指纹</dt><dd><code>{{key.fingerprint}}</code></dd>
+   <dt>公钥</dt><dd><code>{{key.publicKey}}</code></dd>
+   <dt>操作</dt><dd class="remote-login-actions">
+    <Button size="sm" variant="outline" @click="copyReceivedKey(key)"><Copy/>复制公钥</Button>
+    <Button size="sm" variant="primary" :disabled="busy||!loginUser.trim()" @click="saveLogin(key,'mac')">保存为 Mac 授权登录</Button>
+    <Button size="sm" variant="outline" :disabled="busy||!loginUser.trim()" @click="saveLogin(key,'smartcard')">保存为智能卡触摸登录</Button>
+   </dd>
+  </dl>
+ </Dialog>
  <Dialog :open="Boolean(detail)" title="密钥详情" @update:open="!$event && (detailId='')" @close-auto-focus="restoreEditorFocus">
   <dl v-if="detail" class="key-details">
    <dt>名称</dt><dd>{{detail.name||'未设置'}}</dd>
    <dt>用户名</dt><dd>{{detail.username||'未设置'}}</dd>
    <dt>类型</dt><dd>{{sectionKind(detail)==='fido2'?'FIDO2':typeLabel(detail)}}</dd>
-   <template v-if="isResident(detail)"><dt>RP ID</dt><dd>{{detail.application}}</dd></template>
+   <template v-if="isHardwareCard(detail)"><dt>RP ID</dt><dd>{{detail.application}}</dd></template>
    <template v-else-if="detail.fingerprint"><dt>指纹</dt><dd>{{detail.fingerprint}}</dd></template>
-   <template v-if="isResident(detail)"><dt>凭据 ID 摘要</dt><dd>{{detail.id}}</dd></template>
+   <template v-if="isHardwareCard(detail)"><dt>凭据 ID 摘要</dt><dd>{{detail.id}}</dd></template>
    <dt>{{detailKey.startsWith('-----BEGIN')?'公钥（PEM）':'公钥'}}</dt>
    <dd><code v-if="detailKey">{{detailKey}}</code><span v-else>{{detailKeyError||'正在读取…'}}</span></dd>
   </dl>
@@ -307,6 +427,20 @@ onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})
 </section>
 </template>
 <style scoped>
+.remote-login-actions{display:flex;flex-wrap:wrap;gap:8px}
+:global(.keychain-host-popover){
+ z-index:110;width:min(296px,calc(100vw - 20px));padding:0 14px 5px;
+ border:1px solid var(--popover-border,var(--border));border-radius:13px;
+ background:var(--popover,var(--card));color:var(--popover-foreground,var(--foreground));
+ box-shadow:var(--popover-shadow,0 9px 26px rgb(0 0 0 / 18%));font-size:13px;line-height:19px;
+}
+.linked-arrow{fill:var(--popover,var(--card))}
+.linked-heading,.linked-row{display:flex;align-items:center;justify-content:space-between}
+.linked-heading{min-height:42px;font-weight:600;margin-right:-6px}
+.linked-heading .button{color:var(--muted-foreground)}
+.linked-list{max-height:min(360px,calc(var(--reka-popover-content-available-height) - 50px));overflow:auto;overscroll-behavior:contain}
+.linked-row{min-height:39px;border-top:1px solid var(--border);padding:8px 0;flex-wrap:wrap;gap:3px 12px;overflow-wrap:anywhere;user-select:text}
+.linked-row code{font:12px/18px 'Source Code Pro',monospace;color:var(--muted-foreground)}
 .key-details{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px 16px;margin:0;font-size:13px;line-height:1.5}.key-details dt{color:var(--muted-foreground)}.key-details dd{margin:0;overflow-wrap:anywhere;user-select:text}.key-details code{white-space:pre-wrap}
 .keychain-page.secondary-page{display:flex;flex-direction:column;min-height:0;min-width:0;padding:0;overflow:hidden}
 .keychain-page{container:keychain / inline-size}
@@ -328,9 +462,10 @@ onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})
 .keychain-icon{display:grid;place-items:center;flex-shrink:0;width:40px;height:40px;border-radius:12px;background:var(--primary-soft);color:var(--primary)}.keychain-icon>svg{width:20px;height:20px}
 .keychain-identity{flex:1;min-width:0}.keychain-identity h3{margin:0;font-size:13px;font-weight:500;line-height:19px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.keychain-identity p{margin:0;font-size:11px;line-height:15px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .keychain-card-actions{display:flex;gap:2px;flex-shrink:0;opacity:0;pointer-events:none;transition:opacity 150ms}.keychain-card-actions>.button{height:28px;width:28px;min-height:28px;padding:0;color:var(--muted-foreground)}.keychain-card-actions svg{width:15px;height:15px}.keychain-card-actions>.button:hover{color:var(--foreground)}
-.keychain-tile:hover>.keychain-card-actions,.keychain-tile:focus-within>.keychain-card-actions{opacity:1;pointer-events:auto}
+.keychain-card-actions>.keychain-host-button[aria-expanded=true]{color:var(--primary);background:var(--primary-soft)}
+.keychain-tile.hosts-open>.keychain-card-actions,.keychain-tile:hover>.keychain-card-actions,.keychain-tile:focus-within>.keychain-card-actions{opacity:1;pointer-events:auto}
 .keychain-fingerprint{display:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--muted-foreground)}
-.keychain-list{grid-template-columns:minmax(0,1fr);gap:6px}.keychain-list>.keychain-tile{height:54px;border-radius:8px;padding-block:7px}.keychain-list .keychain-icon{width:32px;height:32px;border-radius:8px}.keychain-list .keychain-identity{flex:1}.keychain-list .keychain-fingerprint{display:block;flex:0 1 260px;max-width:35%}
+.keychain-list{grid-template-columns:minmax(0,1fr);gap:6px}.keychain-list .keychain-tile{height:54px;border-radius:8px;padding-block:7px}.keychain-list .keychain-icon{width:32px;height:32px;border-radius:8px}.keychain-list .keychain-identity{flex:1}.keychain-list .keychain-fingerprint{display:block;flex:0 1 260px;max-width:35%}
 .keychain-empty{padding-block:48px}
 .host-form>.form-hint{margin-top:-8px;line-height:1.5}
 .key-import-field{display:grid;gap:16px;min-width:0}.key-import-field>label{display:grid;gap:7px;min-width:0}

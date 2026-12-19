@@ -3,6 +3,8 @@
 所有窗口的主机和分组变更共用主进程保存队列。每次写入根据上一笔成功保存的主机库计算，持久化成功后再更新界面；写入失败保留原数据，后续操作可继续。
 
 
+Electron 和历史 Wails 版本共用 `termdesk.db`。主进程记录加载时的文件标识、大小和修改时间，在临时数据库回读校验完成后、替换原文件前再次核对。检测到外部修改、文件缺失或 SQLite 日志时停止写入。首次创建使用独占写入。两个客户端的单实例锁相互独立，仍需避免同时运行。
+
 ## 技术选择
 
 TermDesk 使用 Electron、Vue 3、TypeScript 和 Vite。主进程管理连接与本地数据，渲染进程负责界面。项目内维护基于 Reka UI 的[基础组件](../src/renderer/src/components/ui/)，图标使用 Lucide。Electron 版本固定在[项目清单](../package.json)。
@@ -13,7 +15,7 @@ TermDesk 使用 Electron、Vue 3、TypeScript 和 Vite。主进程管理连接�
 
 串口主机将系统设备名和通信参数随工作区保存，打开终端时由主进程重新枚举本机设备，再使用 Node SerialPort 原生驱动独占打开匹配的设备。串口会话归创建窗口所有，锁屏保留已打开的连接并禁止输入，关闭标签、窗口或重载页面会释放设备。串口终端直接收发设备数据，无需凭据。
 
-SSH 使用 `ssh2`，终端使用 `@xterm/xterm` 与 `@xterm/addon-fit`。SFTP 已复用 SSH 连接层，主进程 FileService 管理本地目录授权、远程操作、临时文件和传输队列。PTY 由远程 SSH 服务分配。硬件认证使用仅供当前会话使用的 ssh2 agent，沿用相同的主机指纹检查、终端和文件通道。固定版本 ssh2 的客户端补丁仅扩展安全密钥公钥解析和签名字段编码，安装、开发和构建时自动应用。升级 ssh2 时需复核 [OpenSSH 安全密钥协议](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.u2f) 和对应的协议测试。
+SSH 使用 `ssh2`，终端使用 `@xterm/xterm` 与 `@xterm/addon-fit`。SFTP 已复用 SSH 连接层，主进程 FileService 管理本地目录授权、远程操作、临时文件和传输队列。PTY 由远程 SSH 服务分配。硬件认证使用仅供当前会话使用的 ssh2 agent，沿用相同的主机指纹检查、终端和文件通道。固定版本 ssh2 的客户端补丁处理安全密钥公钥解析、签名字段编码和登录凭据清理，并将服务器返回的剩余认证方式和部分成功状态传给身份验证回调，安装、开发和构建时自动应用。升级 ssh2 时需复核 [OpenSSH 安全密钥协议](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.u2f) 和对应的协议测试。
 
 
 ## 进程边界

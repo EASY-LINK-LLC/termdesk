@@ -2,9 +2,24 @@ package main
 
 import (
 	"context"
+	"io"
+	"os"
 	"testing"
 	"time"
 )
+
+func TestFileDiagnostics(t *testing.T) {
+	for err, want := range map[error]string{
+		os.ErrPermission: "没有权限", os.ErrNotExist: "文件或目录不存在", io.EOF: "SFTP 连接已断开，请重新连接",
+	} {
+		if got := fileFailure(err).Error(); got != want {
+			t.Errorf("want %q, got %q", want, got)
+		}
+	}
+	if _, err := localList(t.TempDir(), "missing"); err == nil || err.Error() != "文件或目录不存在" {
+		t.Errorf("missing directory: %v", err)
+	}
+}
 
 func TestTransferQueue(t *testing.T) {
 	s := &service{event: func(packet, []byte) {}, windows: map[int]*workspaceWindow{1: newWindow()}, transfers: map[string]*transfer{}}

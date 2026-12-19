@@ -4,6 +4,7 @@ import {Client,utils,type ConnectConfig} from 'ssh2'
 import {expect,it,vi} from 'vitest'
 import {LinuxAccountOperations} from '../src/main/linuxAccount'
 import {Duplex} from 'node:stream'
+import {allowNewAccount,rootLoginPolicy} from '../src/main/rootLoginPolicy'
 import {SshSessions} from '../src/main/ssh'
 import {existingAccountScript} from '../src/main/terminalAccount'
 
@@ -27,12 +28,18 @@ function runIsolated(script:string) {
 
 it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE)('creates a separate login with and without elevation, preserving root and SSH settings',async()=>{
   const unexpected=():never=>{throw Error('unexpected change to the host login or root password')}
-  const lines=['set -eu','before=$(getent shadow root | sha256sum)','config=$(sha256sum /etc/ssh/sshd_config)','useradd -m tdlogin']
+  const lines=['set -eu','mkdir -p /run/sshd; ssh-keygen -A >/dev/null','export SSH_CONNECTION="192.0.2.1 50000 192.0.2.2 22"','before=$(getent shadow root | sha256sum)','config=$(sha256sum /etc/ssh/sshd_config)','useradd -m tdlogin']
   for (const sudo of [false,true]) {
     const username=sudo?'tdadmin':'tduser'
     const ops=new LinuxAccountOperations(unexpected,{current:22,probe:async()=>{},login:unexpected},{save:unexpected,read:unexpected,clear:unexpected})
     const account={mode:'terminal' as const,username,sudo,credentialId:'00000000-0000-4000-a000-000000000001'}
     await ops.create({} as Client,account,[a],namespace,async script=>{
+      if(script.includes('policy=allowUsers')){
+        lines.push(`(
+${script.replace('uid=1002','uid=$(id -u '+username+')')}
+)`)
+        return {code:0,output:'unchanged'}
+      }
       lines.push(`cat > /tmp/create.sh <<'END_SCRIPT'
 ${script}
 END_SCRIPT
@@ -137,7 +144,8 @@ for tool in ufw firewall-cmd; do
 done
 mkdir -p /run/sshd
 ssh-keygen -A >/dev/null
-printf 'Port 22222\\nHostKey /etc/ssh/ssh_host_ed25519_key\\nPidFile /run/sshd.pid\\nUsePAM yes\\n' >/etc/ssh/sshd_config
+printf 'Port 22222\\nHostKey /etc/ssh/ssh_host_ed25519_key\\nPidFile /run/sshd.pid\\nUsePAM yes\\nInclude /etc/ssh/td-allow.conf\\n' >/etc/ssh/sshd_config
+printf 'AllowUsers root tdlogin\\n' >/etc/ssh/td-allow.conf
 useradd -m -s /bin/bash -p '*' tdlogin
 install -d -m 700 -o ${username} ${home}/.ssh
 printf '%s\\n' '${login.public}' >${home}/.ssh/authorized_keys
@@ -201,6 +209,9 @@ ${restart}`)
     const account={...(verifyPolicy?{mode:'initialize' as const,rootPolicy:'no' as const}:{}),username:'devops',port:25222,sudo:true,credentialId:'00000000-0000-4000-a000-000000000001',rootPassword:password}
     const result=await sessions.createAccount(sid,account,[next.public.split(' ').slice(0,2).join(' ')])
     expect(result.pendingStep,result.detail).toBeUndefined()
+    expect(result.allowUsers).toBe('added')
+    expect(exec('cat /etc/ssh/td-allow.conf')).toBe('AllowUsers root tdlogin')
+    expect(exec('sshd -T | grep ^allowusers')).toBe('allowusers devops\nallowusers root\nallowusers tdlogin')
     expect(await sessions.initializationUsed(sid)).toBe(true)
     expect(await sessions.terminalAccountRoot(sid)).toBe(true)
     await expect(sessions.createAccount(sid,{...account,username:'seconduser'},[next.public.split(' ').slice(0,2).join(' ')])).rejects.toThrow('已执行过')
@@ -240,4 +251,72 @@ ${restart}`)
     proxy.mockRestore()
     spawnSync('docker',['stop','-t','1',id])
   }
+},65000)
+
+it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE)('preserves existing AllowUsers, Match scopes and source limits with real sshd parsing',async()=>{
+  let script='',readRoot='',writeRoot=''
+  await rootLoginPolicy(async body=>{readRoot=body;return {code:0,output:'no'}})
+  await rootLoginPolicy(async body=>{writeRoot=body;return {code:0,output:'no'}},'no')
+  await allowNewAccount(async body=>{script=body;return {code:0,output:'added'}},'devops','19812')
+  runIsolated(`set -eu
+mkdir -p /run/sshd /run/systemd/system
+ssh-keygen -A >/dev/null
+useradd -u 19812 -m devops
+export SSH_CONNECTION='192.0.2.1 50000 192.0.2.2 22'
+config=/etc/ssh/sshd_config
+cat > /tmp/control.sh <<'END_SCRIPT'
+systemctl() {
+  if [ "$1" = reload ]; then
+    echo reload >>/tmp/reloads
+    if [ -e /tmp/fail ]; then rm /tmp/fail; return 1; fi
+  fi
+  return 0
+}
+END_SCRIPT
+cat > /tmp/allow.sh <<'END_SCRIPT'
+. /tmp/control.sh
+${script}
+END_SCRIPT
+check() {
+  printf '%s\\n' "$1" > "$config"
+  cp "$config" /tmp/original
+  rc=0
+  answer=$(sh /tmp/allow.sh) || rc=$?
+  [ "$rc:$answer" = "$2" ] || { echo "unexpected whitelist result: $rc:$answer" >&2; exit 1; }
+  if [ "$#" = 3 ]; then
+    [ "$({ echo "AllowUsers $3"; cat /tmp/original; } | sha256sum)" = "$(sha256sum < "$config")" ]
+    [ "$(sh /tmp/allow.sh)" = unchanged ]
+  else
+    [ "$(sha256sum </tmp/original)" = "$(sha256sum < "$config")" ]
+  fi
+}
+check '# AllowUsers disabled' 0:unchanged
+check 'AllowUsers root devops' 0:unchanged
+check 'AllowUsers dev*' 0:unchanged
+check 'AllowUsers devops@192.0.2.2' 0:unchanged
+check 'Match Address 192.0.2.1
+  AllowUsers root' 66:
+check 'AllowUsers root
+Match User devops
+  AllowUsers other' 66:
+[ ! -e /tmp/reloads ]
+check 'AllowUsers root other # preserve
+AllowUsers operator
+Match User other
+  AllowUsers other' 0:added devops
+check 'AllowUsers root@192.0.2.0/24' 0:source devops@192.0.2.1
+touch /tmp/fail
+check 'AllowUsers root' 64:
+[ "$(wc -l </tmp/reloads)" = 4 ]
+cat > /tmp/root.sh <<'END_SCRIPT'
+. /tmp/control.sh
+${writeRoot}
+END_SCRIPT
+cat > /tmp/read.sh <<'END_SCRIPT'
+${readRoot}
+END_SCRIPT
+[ "$(sh /tmp/root.sh)" = no ]
+[ "$(sh /tmp/read.sh)" = no ]
+[ "$(sshd -T | grep ^allowusers)" = "allowusers root" ]
+`)
 },65000)

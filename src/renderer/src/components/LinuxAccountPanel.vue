@@ -345,6 +345,7 @@ function back() {
               <input v-model="saveLogin" type="checkbox" role="switch" :disabled="busy || !canEdit"/>
             </label>
           </div>
+          <p v-if="creating" class="hint">已启用 SSH 白名单（AllowUsers）时，自动加入新账号，保留原有规则。</p>
           <p v-if="requiresAdmin" class="field-error">禁止 root 登录前，需要为运维账号开启 sudo 和 su。</p>
           <p v-if="initializing" class="hint">验证通过后，主机库将使用新账号和所选密钥登录。</p>
           <p v-if="existingMode" class="hint">输入其他用户名可创建运维账号。</p>
@@ -411,12 +412,14 @@ function back() {
         <span>{{ result.sudo ? (result.pendingStep === 'sudo' || result.pendingStep === 'keys' ? 'sudo 和 su 待配置' : '已配置 sudo 和 su') : '未授予 sudo 权限' }}</span>
         <span>{{ result.keyStatus === 'installed' ? '已登记 '+result.credentialIds.length+' 把 SSH 公钥' : 'SSH 公钥待登记' }}</span>
       </template>
+      <span v-if="result.allowUsers==='added'">已将 {{ result.username }} 加入 SSH 白名单</span>
+      <span v-else-if="result.allowUsers==='source'">已将 {{ result.username }} 加入 SSH 白名单，仅限当前来源 IP</span>
       <strong v-if="result.portSaved || (result.portOnly && !result.pendingStep)">SSH 端口已更新</strong>
       <strong v-if="result.rootPolicy">root 登录策略已更新为{{ policyLabels[result.rootPolicy] }}</strong>
       <strong v-if="result.passwordSaved">root 密码已更新并加密保存</strong>
       <label v-if="retryPort" class="group row"><span>新 SSH 端口</span><Input v-model="proposedPort" label="新 SSH 端口" inputmode="numeric" autocomplete="off" :aria-invalid="!portValid" :disabled="busy || !canEdit"/></label>
       <p v-if="retryPort && !portValid" class="field-error" role="alert">请输入 20000–59999 的整数。</p>
-      <span v-if="result.pendingStep" role="alert">{{ {keys:'公钥登记未完成',sudo:'sudo 配置未完成',port:'新 SSH 监听尚未就绪',verify:'SSH 登录入口待验证',savePort:'新端口已验证，主机库端口尚未更新，请保留当前会话重试',finish:'新端口已验证，旧端口迁移待完成',root:'未确认 root 密码更新结果',policy:'root 登录策略未完成',save:rotate?'服务器 root 密码已更新，本地保存失败。请保留本会话，解锁后重试保存。':'主机登录信息未保存，请保留本会话重试。'}[result.pendingStep] }} {{ result.detail }}</span>
+      <span v-if="result.pendingStep" role="alert">{{ {keys:'公钥登记未完成',sudo:'sudo 配置未完成',port:'新 SSH 监听尚未就绪',allowUsers:'SSH 白名单（AllowUsers）待处理',verify:'SSH 登录入口待验证',savePort:'新端口已验证，主机库端口尚未更新，请保留当前会话重试',finish:'新端口已验证，旧端口迁移待完成',root:'未确认 root 密码更新结果',policy:'root 登录策略未完成',save:rotate?'服务器 root 密码已更新，本地保存失败。请保留本会话，解锁后重试保存。':'主机登录信息未保存，请保留本会话重试。'}[result.pendingStep] }} {{ result.detail }}</span>
       <template v-if="initializing && result.pendingStep">
         <p v-if="result.recoveryTool">请返回常用功能，在「{{ accountToolNames[result.recoveryTool] }}」中处理。其余未执行项目请单独操作。</p>
         <Button @click="back">返回常用功能</Button>

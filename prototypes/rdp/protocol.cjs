@@ -120,6 +120,9 @@ class JsonLineDecoder {
 }
 function cleanMetrics(source) {
   const result = {}
+  if ([10, 9, 8].includes(source?.rdpControlVersion)) result.rdpControlVersion = source.rdpControlVersion
+  if (Number.isInteger(source?.requestedDesktopScale) && source.requestedDesktopScale >= 100 && source.requestedDesktopScale <= 500) result.requestedDesktopScale = source.requestedDesktopScale
+  if (typeof source?.logicalSizeFallback === 'boolean') result.logicalSizeFallback = source.logicalSizeFallback
   if (typeof source?.ownedDesktop === 'boolean') result.ownedDesktop = source.ownedDesktop
   if (typeof source?.desktopCursorChanged === 'boolean') result.desktopCursorChanged = source.desktopCursorChanged
   const allowed = ['fps', 'frames', 'frameMs', 'renderMs', 'rttMs', 'bandwidthKbps', 'bytesReceived', 'bytesSent', 'queueDepth', 'coalescedUpdates', 'cpuPercent', 'memoryMB', 'transport', 'decoder', 'backendVersion', 'rendererKind', 'udpNegotiated', 'engine', 'udp', 'qualityLevel', 'rttRaw', 'bandwidthRaw', 'urcpRequested', 'hardwareDecodeRequested', 'desktopWidth', 'desktopHeight', 'viewportWidth', 'viewportHeight', 'requestedDesktopWidth', 'requestedDesktopHeight', 'displayUpdateAccepted']

@@ -104,3 +104,102 @@ it('sends the original create action and user fields only after device selection
   expect(frames).toEqual([{action: 'create'}, selected])
   expect(launch).toHaveBeenCalledOnce()
 })
+
+function publicFixture(app='ssh:fixture') {
+  const kind='sk-ssh-ed25519@openssh.com'
+  const fields=[Buffer.from(kind),Buffer.alloc(32,7),Buffer.from(app)]
+  return kind+' '+Buffer.concat(fields.flatMap(field=>{
+    const size=Buffer.alloc(4)
+    size.writeUInt32BE(field.length)
+    return [size,field]
+  })).toString('base64')
+}
+
+it('accepts remote public previews only for read and never prompts for a remote PIN',async()=>{
+  const key=publicFixture(), pin=vi.fn()
+  const frames=child([{result:{remoteKeys:[key]}}])
+  const result=await manageFido('read',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),pin)
+  expect(result).toEqual({remoteKeys:[{application:'ssh:fixture',fingerprint:expect.stringMatching(/^SHA256:/),publicKey:key}]})
+  expect(frames).toEqual([{action:'read'}])
+  expect(pin).not.toHaveBeenCalled()
+  child([{result:{remoteKeys:[key]}}])
+  await expect(manageFido('create',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),pin)).rejects.toThrow('公钥列表无效')
+  child([{error:'rdp-local-only'}])
+  await expect(waitForFido(root,'runtime',new AbortController().signal)).rejects.toThrow('仅支持接收 SSH 公钥')
+  child([{error:'rdp-public-unavailable'}])
+  await expect(manageFido('read',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),pin)).rejects.toThrow('公钥通道')
+  child([{error:'rdp-public-cancelled'}])
+  await expect(manageFido('read',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),pin)).rejects.toThrow('Mac 已取消')
+  expect(pin).not.toHaveBeenCalled()
+})
+
+it('only exports SSH public material and rejects malformed or unrelated payloads',async()=>{
+  const {outgoingPublicKeys,publicKeyPreview}=await import('../src/main/rdpPublicKeys')
+  const key=publicFixture()
+  const keys=outgoingPublicKeys([{...entry,publicKey:key},{...entry,application:'example.com',publicKey:'ignored'}])
+  expect(keys.map(k=>k.publicKey)).toEqual([key])
+  expect(Object.keys(keys[0]).sort()).toEqual(['application','fingerprint','publicKey'])
+  for(const value of [key+' extra',key+'\n',key+'AA',entry,publicFixture('example.org'),publicFixture('ssh:bad\nline'),key.replace('ed25519','rsa')])
+    expect(()=>publicKeyPreview(value)).toThrow()
+})
+
+it('keeps a saved RDP login public-only and rejects route changes or local device fields',async()=>{
+ const {remoteCredential,parseFidoCredentials,rememberFidoCredentials}=await import('../src/main/fidoCredentials')
+ const key=publicFixture()
+ const first=remoteCredential(key,'fixture','mac')
+ const second=remoteCredential(key,'fixture','smartcard')
+ let document:string|undefined
+ const store={read:()=>document,write:(_name:string,value:string)=>{document=value}}
+ rememberFidoCredentials(store,[first,second])
+ rememberFidoCredentials(store,[first])
+ const saved=parseFidoCredentials(document!)
+ expect(saved).toEqual([first,second])
+ expect(first.id).not.toBe(second.id)
+ expect(document).not.toMatch(/handle|deviceSerial|pin/i)
+ for(const change of [{remote:'smartcard'},{handle:'AA=='},{deviceSerial:123},{username:'other'}])
+  expect(()=>parseFidoCredentials(JSON.stringify({version:1,entries:[{...first,...change}]}))).toThrow()
+})
+
+it('requires a local PIN plus verified touch for the Mac approval operation',async()=>{
+ Object.defineProperty(process,'platform',{value:'darwin'})
+ const {approveMacLogin}=await import('../src/main/fido')
+ for(const flags of [1,5]){
+  const frames=child([{serials:[17]},{result:{signature:Buffer.alloc(69,flags).toString('base64')}}])
+  const result=approveMacLogin(publicFixture(),'fixture',root,'runtime',new AbortController().signal,vi.fn(),
+    (serials,submit)=>submit({action:'read',serial:serials[0],pin:'test-only'}))
+  if(flags===1)await expect(result).rejects.toThrow('验证')
+  else expect((await result).length).toBe(69)
+  expect(frames[0]).toEqual({action:'login',publicKey:publicFixture(),challenge:'fixture'})
+  expect(frames[1]).toEqual({action:'read',serial:17,pin:'test-only'})
+ }
+})
+
+it.each(['mac','smartcard'] as const)('routes %s login without collecting a Windows PIN or changing routes',async route=>{
+ const {utils}=await import('ssh2')
+ const {windowsLogin}=await import('../src/main/fido')
+ const {verifyLogin}=await import('../src/main/rdpLogin')
+ const host=utils.parseKey(utils.generateKeyPairSync('ed25519').private)
+ if(host instanceof Error)throw host
+ const session=Buffer.alloc(32,9)
+ const proof=host.sign(session)
+ if(proof instanceof Error)throw proof
+ const request={route,address:'fixture.invalid',username:'user',port:22,mode:'sftp' as const,
+  publicKey:publicFixture(),session:session.toString('base64'),hostKey:host.getPublicSSH().toString('base64'),
+  signature:proof.toString('base64'),algorithm:host.type}
+ const {data}=verifyLogin(request,{})
+ const signal=new AbortController().signal
+ await expect(windowsLogin(request,Buffer.alloc(1),route,root,'runtime',signal)).rejects.toThrow('会话不匹配')
+ expect(launch).not.toHaveBeenCalled()
+ const signature=Buffer.alloc(69,route==='mac'?5:1)
+ const frames=child([{result:route==='mac'?{signature:signature.toString('base64')}:{cardId:'QQ=='}}])
+ const card=route==='smartcard'?child([{result:{signature:signature.toString('base64')}}]):[]
+ expect(await windowsLogin(request,data,route,root,'runtime',signal)).toEqual(signature)
+ expect(launch.mock.calls[0][1]).toEqual(['--rdp-login'])
+ expect(frames).toEqual([{payload:Buffer.from(JSON.stringify(request)).toString('base64')}])
+ expect(launch).toHaveBeenCalledTimes(route==='mac'?1:2)
+ if(route==='smartcard'){
+  expect(launch.mock.calls[1][1]).toContain('--rdp-touch')
+  expect(card[0]).not.toHaveProperty('pin')
+  expect(card[0].action).toBe('card-login')
+ }
+})

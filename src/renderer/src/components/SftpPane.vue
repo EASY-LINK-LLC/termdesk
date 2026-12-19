@@ -29,7 +29,7 @@ const dialog=ref(false),action=ref<'mkdir'|'rename'>('mkdir'),name=ref(''),remot
 const permissionsDialog=ref(false),permissionsMode=ref(''),permissionItems=ref<FileItem[]>([])
 let disposed=false,localVersion=0,remoteVersion=0,localSelectionRevision=0,mutationRevision=0,connectionRevision=0,localLoaded=false
 const selectedSession=computed(()=>props.sessions.find(value=>value.id===session.value))
-const remoteHost=computed(()=>({name:selectedSession.value?.name||'远程主机',address:selectedSession.value?.address||'',port:selectedSession.value?.port||22,tags:selectedSession.value?.tags||[]}))
+const remoteHost=computed(()=>({id:selectedSession.value?.hostId,name:selectedSession.value?.name||'远程主机',address:selectedSession.value?.address||'',port:selectedSession.value?.port||22,tags:selectedSession.value?.tags||[]}))
 const pickerVisible=computed(()=>hostPicker.value)
 const nameFormId=computed(()=>'sftp-name-form-'+props.side),permissionsFormId=computed(()=>'sftp-permissions-form-'+props.side)
 const rdpListing=ref<RdpListing|null>(null),rdpHistory=ref<string[]>([]),rdpCursor=ref(-1)

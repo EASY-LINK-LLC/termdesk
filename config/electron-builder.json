@@ -82,7 +82,8 @@
     "perMachine": true,
     "allowToChangeInstallationDirectory": false,
     "deleteAppDataOnUninstall": false,
-    "include": "build/installer.nsh",
+    "include": "build/windows-upgrade.nsh",
+    "createDesktopShortcut": "always",
     "artifactName": "TermDesk-${version}-windows-${arch}-setup.${ext}"
   },
   "toolsets": {
@@ -90,5 +91,5 @@
   },
   "afterAllArtifactBuild": "scripts/cleanup-mac-stage.cjs",
   "afterPack": "scripts/verify-desktop-package.cjs",
-  "beforePack": "scripts/check-rdp-package.cjs"
+  "beforePack": "scripts/prepare-desktop-package.cjs"
 }

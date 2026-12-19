@@ -13,7 +13,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-//go:embed assets/dist assets/rules.js assets/rdp.json assets/security-resources.json
+//go:embed assets/dist assets/rules.js assets/rule-errors.json assets/rdp.json assets/security-resources.json
 var assets embed.FS
 
 // Same personal directory as Electron on macOS and Windows.
@@ -73,6 +73,10 @@ func run(mode, profile string) int {
 		cache = filepath.Join(local, "TermDesk")
 	}
 	d.setupApp(ui, filepath.Join(cache, "WebView2"))
+	if !desktopRuntimeReady(d.app, mode == "") {
+		fmt.Fprintln(os.Stderr, "TermDesk: WebView2 Runtime unavailable")
+		return 1
+	}
 	w := d.open(1, "TermDesk")
 	done := make(chan bool, 1)
 	if desktopChecks && mode != "" {

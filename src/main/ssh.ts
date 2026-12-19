@@ -1,3 +1,6 @@
+import type {HostProof} from './rdpLogin'
+import { SshLogin } from './sshLogin'
+import { childRoute, forwardSocket, jumpEndpoint } from './sshJump'
 import { accountLoginKeys, isFidoReference } from '../shared/vault'
 import { atFirewallShellPrompt, readTerminalFirewall, runTerminalCommand, type FirewallTerminalCapture } from './terminalFirewall'
 import { applyInRootTerminal, confirmFirewallConnection, sshConnectionEnvironment } from './firewallActivation'
@@ -28,15 +31,16 @@ import { readRemoteSystem } from './remoteSystem'
 export class HostTrust {
   private queue = Promise.resolve()
   constructor(private file: string, private confirm: (address: string, fingerprint: string, previous?: string) => Promise<boolean>, private database?:DocumentStore) {}
-  async verify(host: Host, key: Buffer): Promise<boolean> {
+  async verify(host: Host, key: Buffer, via=''): Promise<boolean> {
     const fingerprint = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
-    const address = `[${host.address.toLowerCase()}]:${host.port}`
+    const address = `[${host.address.toLowerCase()}]:${host.port}`+via
     let accepted = false
     const operation = this.queue.then(async () => {
       let known: Record<string,string> = {}
       try { const value: unknown = JSON.parse(this.database?(this.database.read('known-hosts-v1.json')??'{}'):await readFile(this.file,'utf8')); if (!value || Array.isArray(value) || typeof value !== 'object' || !Object.values(value).every(v => typeof v === 'string')) throw Error(); known = value as Record<string,string> } catch(error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('信任记录读取失败，已阻止连接') }
       if (Object.hasOwn(known,address) && known[address] === fingerprint) { accepted = true; return }
-      if (!await this.confirm(address, fingerprint, known[address])) return
+      const label=via?address.replace(/ \([a-f0-9]{64}\)$/,''):address
+      if (!await this.confirm(label, fingerprint, known[address])) return
       if(this.database){
         const latest:Record<string,string>=JSON.parse(this.database.read('known-hosts-v1.json')??'{}')
         if(latest[address]!==known[address] && latest[address]!==fingerprint)return
@@ -55,13 +59,46 @@ export class HostTrust {
   }
 }
 interface Session {
+  parent?:Session
+  route?:string
   logFollow?:{token:string;controller:AbortController}
   supervisorLogs?:Map<string,NonNullable<SupervisorRow['logs']>>
   migratedPort?:number; firewallCapture?:FirewallTerminalCapture; editingInput?:boolean; inputRevision?:number; promptLine?:string; operations?:Map<OpsKind,AbortController>; portLogin?:{agent?:FidoAgent;sudo?:SudoAgent|SoftwareSudoAgent;target:Host;cancel:()=>void}; clearAuth?:()=>void; shellRootVerified?:boolean; terminalAccount?:AbortController; hostKey?:Buffer; sudoAgent?:SudoAgent|SoftwareSudoAgent; accounts?: LinuxAccountOperations; hardware?:FidoAgent; host: Host; mode: SessionMode; client?: Client; channel?: ClientChannel; state: SessionState; cols: number; rows: number; pending: number; inputBytes: number; sftp?: Promise<SFTPWrapper>; systemProbed?: boolean; systemProbe?: AbortController; fail?: (message:string)=>void }
 export class SshSessions {
   private sessions = new Map<string,Session>()
-  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string|undefined,login?:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[])=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}|{password:string}>, private elevationKeys?:ElevationKeys, private saveSshPort?:(host:Host,port:number)=>Promise<void>) {}
-  create(host: Host, mode: SessionMode = 'terminal') { if (this.sessions.size >= 32) throw new Error('最多同时打开 32 个 SSH 会话'); const id = randomUUID(); this.sessions.set(id,{host,mode,state:'idle',cols:100,rows:30,pending:0,inputBytes:0}); return id }
+  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer,via?:string) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string|undefined,login?:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[])=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}|{password:string}>, private elevationKeys?:ElevationKeys, private saveSshPort?:(host:Host,port:number)=>Promise<void>) {}
+  create(host: Host, mode: SessionMode = 'terminal',via?:string) {
+    if(this.sessions.size>=32)throw new Error('最多同时打开 32 个 SSH 会话')
+    const parent=via===undefined?undefined:this.get(via)
+    const hostId=host.id.replace(/^quick-/,'')
+    let route:string|undefined
+    if(parent){
+      if(!parent.client||!parent.hostKey||parent.state!=='connected'||parent.mode!=='terminal'||mode!=='terminal')throw new Error('上一跳 SSH 会话不可用')
+      route=childRoute(parent.host,parent.hostKey,parent.route)
+      if(!hostId.startsWith('jump-'+route+'-'))throw new Error('SSH 跳转路径已变化，请从上一台主机重新连接')
+    }else if(hostId.startsWith('jump-'))throw new Error('该主机需要通过原跳板连接，请先登录上一台服务器')
+    const id=randomUUID()
+    this.sessions.set(id,{host,mode,parent,route,state:'idle',cols:100,rows:30,pending:0,inputBytes:0})
+    return id
+  }
+  async prepareJump(id:string){
+    const session=this.get(id),revision=session.inputRevision
+    if(!session.client||!session.channel||!session.hostKey||session.state!=='connected')throw new Error('请先连接 SSH 终端')
+    const uid=await foregroundShellUid(session.client).catch(()=>null)
+    if(session.inputRevision!==revision||this.sessions.get(id)!==session||session.state!=='connected')throw new Error('终端状态已变化，请重新输入跳转命令')
+    if(!uid||uid==='busy')return ''
+    if(session.terminalAccount||session.portLogin||session.firewallCapture||session.operations?.has('apply')||session.operations?.has('softwareInstall'))throw new Error('请等待当前运维操作完成后再跳转')
+    this.write(id,'\x03')
+    return childRoute(session.host,session.hostKey,session.route)
+  }
+  async connectThrough(id:string,credentials:Credentials,key:Buffer|undefined,hardware:HardwareIdentity|undefined,check:()=>void){
+    const s=this.get(id)
+    const sock=s.parent?await forwardSocket(s.parent.client!,s.host.address,s.host.port):undefined
+    try{
+      check()
+      this.connect(id,credentials,key,hardware,sock)
+    }catch(error){sock?.destroy();throw error}
+  }
   private get(id: string) { const session=this.sessions.get(id); if (!session) throw new Error('会话不存在或已关闭'); return session }
   private state(id:string,state:SessionState,message:string) {
     const session=this.sessions.get(id)
@@ -74,6 +111,7 @@ export class SshSessions {
       session.hardware=undefined
     }
     this.emit({id,type:'state',state,message})
+    if(state==='closed'||state==='error')for(const [childId,child] of this.sessions)if(child.parent===session)this.close(childId)
   }
   private releaseLogin(session:Session) {
     session.clearAuth?.()
@@ -87,22 +125,29 @@ export class SshSessions {
       if(system&&!probe.signal.aborted&&this.sessions.get(id)===session&&session.state==='connected')this.emit({id,type:'system',system})
     }).finally(()=>{if(session.systemProbe===probe)session.systemProbe=undefined}).catch(()=>{/* System metadata must not affect an established connection. */})
   }
-  connect(id: string, credentials: Credentials, privateKey?: Buffer, hardware?:HardwareIdentity) {
+  connect(id: string, credentials: Credentials, privateKey?: Buffer, hardware?:HardwareIdentity,sock?:ClientChannel) {
     const s=this.get(id)
+    if (s.parent && !sock) throw new Error('上一跳 SSH 会话不可用')
     if (s.client) throw new Error('会话已开始，请创建新会话重连')
     if (s.host.auth === 'key' && !privateKey && !hardware) throw new Error('请选择私钥文件')
     const client = new Client(); s.client=client
     const fail=(message: string) => { if (!this.sessions.has(id) || s.state === 'error' || s.state === 'closed') return; this.state(id,'error',message); client.destroy() }
     s.fail=fail
+    let proof:HostProof|undefined
     if(hardware)s.hardware=new FidoAgent(hardware,()=>{
       this.state(id,'authenticating','请输入 YubiKey 的 FIDO2 PIN')
       this.emit({id,type:'fido-pin'})
-    },()=>this.state(id,'authenticating',yubikeyTouchPrompt),()=>this.state(id,'authenticating',yubikeyInsertPrompt))
+    },()=>this.state(id,'authenticating',yubikeyTouchPrompt),()=>this.state(id,'authenticating',hardware?.remoteMessage||yubikeyInsertPrompt))
+    if(s.hardware && hardware?.remoteLogin){
+      const {remoteLogin,publicKey,remoteRoute}=hardware
+      s.hardware.login=(data,signal)=>{
+        if(!proof||!s.hostKey?.equals(Buffer.from(proof.hostKey,'base64')))throw new Error('无法验证 SSH 握手')
+        return remoteLogin({...proof,route:remoteRoute!,username:s.host.username,address:s.host.address,port:s.host.port,mode:s.mode,publicKey},data,signal)
+      }
+    }
     this.state(id,'connecting','正在连接服务器')
-    client.on('error',(error: Error & {level?: string; code?: string}) => {
-      const message = hardware && error.level==='agent' ? error.message : hardware && error.level==='client-authentication' ? '服务器未接受 YubiKey 公钥，请检查登录账号和 authorized_keys' : error.level === 'client-authentication' ? '认证失败，请检查用户名、密码或私钥' : error.code === 'ECONNREFUSED' ? '连接被拒绝，请检查地址、端口和 SSH 服务' : error.code === 'ENOTFOUND' ? '无法解析主机地址' : error.level === 'client-timeout' || error.code === 'ETIMEDOUT' ? '连接超时，请检查网络和防火墙' : 'SSH 连接失败，请检查网络、认证信息或私钥格式'
-      fail(message)
-    })
+    const login=new SshLogin(s.hardware?'agent':s.host.auth==='key'?'publickey':'password',s.hardware)
+    client.on('error',error=>fail(login.failure(error,s.state)))
     client.on('end',()=>{if(s.state!=='error'&&s.state!=='closed'){this.state(id,'closed','服务器已结束连接，请重新连接');client.destroy()}})
     client.on('close',() => { if (s.state !== 'error' && s.state !== 'closed') this.state(id,'closed','连接已断开') })
     client.on('ready',() => {
@@ -150,13 +195,16 @@ export class SshSessions {
           requestId=>this.emit({id,type:'software-elevation',requestId}))
         s.sudoAgent=software
       }
-      const options:ConnectConfig & {registerAuthCleanup(clear:()=>void):void} = {
-        registerAuthCleanup:clear=>{s.clearAuth=clear},
-        host:s.host.address,port:s.host.port,username:s.host.username, ...(s.hardware ? {agent:s.hardware,authHandler:(methods,partial)=>s.hardware?.nextAuthentication(methods,partial)??false} : s.host.auth==='key' ? {privateKey,passphrase:credentials.passphrase,...(software ? {agent:software,authHandler:['publickey' as const]} : {})} : {password:credentials.password}), readyTimeout:120000,keepaliveInterval:15000,keepaliveCountMax:3,
+      const options:ConnectConfig & {registerAuthCleanup(clear:()=>void):void;onTermDeskHostProof(value:HostProof):void} = {
+        onTermDeskHostProof:value=>{proof??=value},
+        sock,registerAuthCleanup:clear=>{s.clearAuth=clear},
+        host:s.host.address,port:s.host.port,username:s.host.username,authHandler:login.next,
+        ...(s.hardware ? {agent:s.hardware} : s.host.auth==='key' ? {privateKey,passphrase:credentials.passphrase,agent:software} : {password:credentials.password}),
+        readyTimeout:120000,keepaliveInterval:15000,keepaliveCountMax:3,
         hostVerifier: (key: Buffer, callback: (valid: boolean) => void) => {
           if(this.sessions.get(id)!==s||s.state==='closed'||s.state==='error'){callback(false);return}
           this.state(id,'verifying','正在校验服务器指纹')
-          void this.verify(s.host,key).then(ok=>{if(!this.sessions.has(id)||s.state==='closed'||s.state==='error'){callback(false);return}if(!ok){fail('已取消服务器身份确认');callback(false);return}s.hostKey=Buffer.from(key);this.state(id,'authenticating','正在进行身份验证');callback(true)}).catch(error=>{fail(error instanceof Error ? error.message : '服务器身份验证失败');callback(false)})
+          void this.verify(s.host,key,s.parent?` via ${jumpEndpoint(s.parent.host)} (${s.route})`:undefined).then(ok=>{if(!this.sessions.has(id)||s.state==='closed'||s.state==='error'){callback(false);return}if(!ok){fail('已取消服务器身份确认');callback(false);return}s.hostKey=Buffer.from(key);this.state(id,'authenticating','正在进行身份验证');callback(true)}).catch(error=>{fail(error instanceof Error ? error.message : '服务器身份验证失败');callback(false)})
         }
       }
       try { client.connect(options) }
@@ -257,7 +305,7 @@ export class SshSessions {
           }
           verification.sudo=sudo
         }
-      }:undefined)
+      }:undefined,session.parent?.client)
     } finally {
       sudo?.close()
       session.portLogin=undefined
@@ -286,7 +334,7 @@ export class SshSessions {
     const saveRoot = this.saveRotatedRoot
     if (!saveRoot || !this.rootDraft) throw new Error('主机凭据库不可用')
     session.accounts ??= new LinuxAccountOperations((password,login) => saveRoot(session.host,password,login), {
-      current:session.host.port,probe:(port,username,key)=>probeSshPort(session.host,port,username,key,session.hostKey!),
+      current:session.host.port,probe:(port,username,key)=>probeSshPort(session.host,port,username,key,session.hostKey!,session.parent?.client),
       login:(port,username,ids,existing,admin)=>this.verifyPortLogin(id,session,port,username,ids,existing,admin),
       verifyAdminSession:()=>this.verifyAdminSession(session),
       migrated:port=>{session.migratedPort=port;session.host={...session.host,port}},
@@ -550,7 +598,7 @@ export class SshSessions {
           result=await runOperation(session.client,'apply',payload,controller.signal)
         }
         if (token && !result.error)
-          await confirmFirewallConnection(session.client,session.host,session.hostKey!,token,controller.signal)
+          await confirmFirewallConnection(session.client,session.host,session.hostKey!,token,controller.signal,session.parent?.client)
         return result
       }
       if (kind === 'directories') {
@@ -637,7 +685,7 @@ export class SshSessions {
   private async verifyAdminSession(target:Session) {
     for(const other of this.sessions.values()){
       if(!other.client || other.mode!=='terminal' || other.state!=='connected' || !other.hostKey?.equals(target.hostKey!) ||
-        other.host.address!==target.host.address || other.host.port!==target.host.port || other.host.username==='root')continue
+        other.route!==target.route || other.host.address!==target.host.address || other.host.port!==target.host.port || other.host.username==='root')continue
       if(!await isRootSession(other.client) && await this.checkOperationTarget(other)==='0')return
     }
     throw new Error('请先在本窗口用普通账号登录同一主机并提权到 root，保留该会话后再限制 root 登录')

@@ -4,6 +4,7 @@ import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto'
 import { Client, Server, utils, type ConnectConfig } from 'ssh2'
 import type { Socket } from 'node:net'
 import { authenticateSshPort, probeSshPort } from '../src/main/sshPortMigration'
+import {verifyLogin,parseLogin} from '../src/main/rdpLogin'
 import { FidoAgent, type HardwareIdentity } from '../src/main/fidoAgent'
 import { SshSessions } from '../src/main/ssh'
 import { readGatewayFingerprint } from '../src/main/rdpGateway'
@@ -103,11 +104,13 @@ it('keeps an idle SSH connection usable and reports a silently blackholed transp
  }finally{sessions.closeAll();spy.mockRestore();clientSocket.destroy();serverSocket.destroy();server.close()}
 },10000)
 
-it.each([['terminal',false],['sftp',false],['terminal',true],['sftp',true]] as const)('authenticates %s with touch and respects server verify-required=%s',async(mode,requireUV)=>{
+it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'local'],['sftp',true,'local'],
+ ['terminal',true,'mac'],['sftp',true,'mac'],['terminal',false,'smartcard'],['sftp',false,'smartcard']] as const)('authenticates %s with verify-required=%s via %s',async(mode,requireUV,route)=>{
  const [local,remote]=pair()
  const rp='ssh:integration-test', algorithm='sk-ssh-ed25519@openssh.com'
  const user=generateKeyPairSync('ed25519')
- const hostKey=utils.generateKeyPairSync('ed25519').private
+ const hostKey=route==='smartcard'&&mode==='sftp'?utils.generateKeyPairSync('ecdsa',{bits:256}).private:
+  route==='mac'&&mode==='sftp'?utils.generateKeyPairSync('rsa',{bits:2048}).private:utils.generateKeyPairSync('ed25519').private
  const field=(value:Buffer)=>{const length=Buffer.alloc(4);length.writeUInt32BE(value.length);return Buffer.concat([length,value])}
  const blob=Buffer.concat([field(Buffer.from(algorithm)),field(Buffer.from(user.publicKey.export({format:'jwk'}).x!,'base64url')),field(Buffer.from(rp))])
  const hash=(data:string|Buffer)=>createHash('sha256').update(data).digest()
@@ -145,6 +148,29 @@ it.each([['terminal',false],['sftp',false],['terminal',true],['sftp',true]] as c
    return Buffer.concat([sign(null,Buffer.concat([hash(rp),flagsCounter,Buffer.from(challenge,'base64')]),user.privateKey),flagsCounter])
   }}
   const match=vi.fn(async()=>{expect(trusted).toBe(true);return selected})
+  if(route!=='local'){
+   sessions.connect(id,{},undefined,{
+    publicKey:selected.publicKey,remoteRoute:route,remoteMessage:'远程授权',sign:async()=>{throw Error('local signing forbidden')},
+    remoteLogin:async(request,data,signal)=>{
+     expect(request.route).toBe(route)
+     expect(request.mode).toBe(mode)
+     const packet=Buffer.from(JSON.stringify(request)).toString('base64')
+     const checked=verifyLogin(parseLogin(packet),{})
+     expect(checked.data.equals(data)).toBe(true)
+     expect(verifyLogin(request,{[checked.endpoint]:checked.fingerprint}).trusted).toBe(true)
+     expect(()=>verifyLogin(request,{[checked.endpoint]:'changed'})).toThrow()
+     expect(()=>verifyLogin({...request,session:Buffer.alloc(32).toString('base64')},{})).toThrow()
+     expect(()=>verifyLogin({...request,username:'bad\nname'},{})).toThrow()
+     return await selected.sign(requireUV?'test-pin':undefined,checked.challenge,signal,()=>{})
+    }
+   })
+   await vi.waitFor(()=>expect(['error','connected']).toContain(events.filter(e=>e.type==='state').at(-1)?.state))
+   expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'connected'})
+   expect(events.some(e=>e.type==='fido-pin')).toBe(false)
+   expect(accepted).toBe(true)
+   if(mode==='sftp')expect(await sessions.getSftp(id)).toBeTruthy()
+   return
+  }
   sessions.connect(id,{},undefined,{publicKey:'placeholder AAAA',select:match,sign:async()=>{throw Error('absent key')}})
   await vi.waitFor(()=>expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'connected'}),{timeout:2500})
   expect(match).toHaveBeenCalledTimes(1)
@@ -158,7 +184,7 @@ it.each([['terminal',false],['sftp',false],['terminal',true],['sftp',true]] as c
  }finally{sessions.closeAll();spy.mockRestore();local.destroy();remote.destroy();server.close()}
 })
 
-it.each(['accepted','wrong-host','wrong-account','signed-login','software-login','password-login','signature-denied'])('checks the new SSH port before cutover: %s',async(mode)=>{
+it.each(['accepted','wrong-host','wrong-account','signed-login','software-login','password-login','signature-denied','partial','key-disabled','pin','untrusted'])('checks the new SSH port before cutover: %s',async(mode)=>{
  const [local,remote]=pair()
  const hostKey=utils.generateKeyPairSync('ed25519')
  const parsed=utils.parseKey(hostKey.public)
@@ -170,7 +196,9 @@ it.each(['accepted','wrong-host','wrong-account','signed-login','software-login'
   connection.on('authentication',ctx=>{
    if (mode==='password-login' && ctx.method==='password' && ctx.username==='devops' && ctx.password==='test-only') return ctx.accept()
    if (ctx.method==='publickey' && ctx.username==='devops') {
+    if(mode==='key-disabled')return ctx.reject(['password'])
     signed=Boolean(ctx.signature)
+    if(signed && mode==='partial')return ctx.reject(['password'],true)
     if (signed && mode==='signature-denied') ctx.reject(['publickey'])
     else ctx.accept()
    } else ctx.reject(['publickey'])
@@ -193,17 +221,24 @@ it.each(['accepted','wrong-host','wrong-account','signed-login','software-login'
     expect(signed).toBe(true)
     return
   }
-  if(mode==='signed-login'||mode==='signature-denied'){
-    const agent=new FidoAgent({publicKey:userKey.public,touchOnly:true,sign:async()=>Buffer.alloc(64,5)},()=>{},()=>{})
+  if(['signed-login','signature-denied','partial','pin','untrusted'].includes(mode)){
+    const agent=new FidoAgent({publicKey:userKey.public,touchOnly:true,sign:async()=>{
+      if(mode==='pin')throw new Error('FIDO2 PIN 错误')
+      if(mode==='untrusted')throw new Error('private fixture text')
+      return Buffer.alloc(64,5)
+    }},()=>{},()=>{})
     const login=authenticateSshPort(host,32222,'devops',parsed.getPublicSSH(),agent,new AbortController().signal)
     if(mode==='signed-login')await expect(login).resolves.toBeUndefined()
-    else await expect(login).rejects.toThrow('新端口登录失败')
-    expect(signed).toBe(true)
+    else if(mode==='partial')await expect(login).rejects.toThrow('额外认证')
+    else if(mode==='pin')await expect(login).rejects.toThrow('FIDO2 PIN 错误')
+    else if(mode==='untrusted')await expect(login).rejects.toThrow(/^YubiKey 验证未完成，请检查设备和授权状态$/)
+    else await expect(login).rejects.toThrow('YubiKey 已签名')
+    expect(signed).toBe(!['pin','untrusted'].includes(mode))
     return
   }
   const result=probeSshPort(host,32222,mode==='wrong-account'?'other':'devops',userKey.public,mode==='wrong-host'?Buffer.from('other'):parsed.getPublicSSH())
   if (mode==='accepted') await expect(result).resolves.toBeUndefined()
-  else await expect(result).rejects.toThrow('新端口')
+  else await expect(result).rejects.toThrow(mode==='wrong-host'?'指纹':mode==='key-disabled'?'不支持公钥':'未确认公钥')
   expect(signed).toBe(false)
  } finally {spy.mockRestore();local.destroy();remote.destroy();server.close()}
 })

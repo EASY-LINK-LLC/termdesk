@@ -90,6 +90,25 @@ void textValidation(){
  NSDictionary* observed=f.eventsOf(@"clipboard-text").lastObject;assert([observed[@"text"] isEqual:@"fresh"]&&[observed[@"generation"] intValue]==3);
  f.remoteList(false);f.bridge.setEnabled(false);f.remoteText(@"hidden");assert(f.eventsOf(@"clipboard-text").count==1);
 }
+void focusAfterLocalPrompt(){
+ Fixture f;
+ f.setText(@"local",1);f.ack();
+ f.remoteList(false);f.remoteText(@"remote");
+ const auto offers=f.formats.size(), reads=f.dataRequests.size();
+ f.bridge.setEnabled(false);f.bridge.setEnabled(true);
+ assert(f.formats.size()==offers);
+ assert(f.dataRequests.size()==reads);
+ f.bridge.setEnabled(false);f.remoteList(false);
+ f.bridge.setEnabled(true);assert(f.dataRequests.size()==reads+1);
+ f.remoteText(@"updated");
+ assert(f.eventsOf(@"clipboard-text").count==2);
+ f.remoteList(false);f.remoteData({1});
+ assert(f.eventsOf(@"clipboard-error").count==1);
+ f.bridge.setEnabled(false);f.bridge.setEnabled(true);
+ assert(f.dataRequests.size()==reads+2);
+ f.remoteList(false);f.remoteText(@"recovered");
+ assert(f.eventsOf(@"clipboard-text").count==3);
+}
 void copyIntent(){
  Fixture f;f.bridge.command(@{@"type":@"clipboard-copy-intent"});f.bridge.setEnabled(false);
  f.remoteList(false);assert(f.dataRequests.size()==1);f.remoteText(@"explicit copy");
@@ -228,4 +247,4 @@ void cancelledDownloads(){
  f.bridge.command(@{@"type":@"clipboard-files-request",@"requestId":@"stale",@"generation":@2,@"directory":ns(path)});assert(f.requests.empty());assert([f.eventsOf(@"clipboard-error").lastObject[@"code"] isEqual:@"clipboard-stale"]);clean(path);
 }
 }
-int main(){@autoreleasepool{publication();textValidation();copyIntent();localFiles();lockedLocalSnapshot();download();downloadAfterLeaving();cancelTransaction();transferBudgets();cancelledDownloads();std::cout<<"CLIPRDR in-memory bridge checks passed\n";}}
+int main(){@autoreleasepool{publication();textValidation();focusAfterLocalPrompt();copyIntent();localFiles();lockedLocalSnapshot();download();downloadAfterLeaving();cancelTransaction();transferBudgets();cancelledDownloads();std::cout<<"CLIPRDR in-memory bridge checks passed\n";}}

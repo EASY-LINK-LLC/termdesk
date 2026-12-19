@@ -135,8 +135,10 @@ func run() error {
 		return err
 	}
 	switch os.Args[1] {
+	case "--rdp-login":
+		return remoteLogin()
 	case "--client":
-		return client()
+		return runClient()
 	case "--install":
 		if !validRuntime(paths.workerDir) {
 			return invalid

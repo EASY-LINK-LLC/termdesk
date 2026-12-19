@@ -107,7 +107,7 @@ def loopback(mode):
         key.chmod(0o600)
         password = secrets.token_urlsafe(32)
         config = directory/'fixture.json'
-        config.write_text(json.dumps(dict(password=password, key=str(key), cert=str(cert), directory=str(directory))))
+        config.write_text(json.dumps(dict(password=password, key=str(key), cert=str(cert), directory=str(directory), files=mode=='success')))
         config.chmod(0o600)
         stderr = tempfile.TemporaryFile()
         server = subprocess.Popen([str(BASE/'.cache/fixture-server'), str(config)],
@@ -151,6 +151,21 @@ def loopback(mode):
             assert certificate_seen
             if mode == 'success':
                 assert connected and fixture_pixels, 'NLA or GDI bitmap roundtrip failed'
+                # Confirm all three static channels coexist and stay separate.
+                for channel, expected, value in [('file-response', 'file-channel', 'fixture'),
+                                                  ('public-key-request', 'public-key-request', 'get:' + 'a'*32),
+                                                  ('login-request', 'login-request', 'c'*32+':'+'A'*3100)]:
+                    server.stdin.write((json.dumps(dict(type=channel, packet=value))+'\n').encode())
+                    for _ in range(20):
+                        header, _ = helper.read()
+                        if header['type']=='frame':
+                            helper.send(dict(type='frame-ack', seq=header['seq']))
+                        if header['type']==expected:
+                            assert header['packet']==value
+                            break
+                    else: raise AssertionError('channel not received: '+expected)
+                helper.send(dict(type='login-response',packet='c'*32+':'+'B'*100))
+                helper.send(dict(type='public-key-response',packet='a'*32+':'+ 'b'*3000))
                 server.stdin.write(b'{"type":"rtt"}\n{"type":"update","seq":7}\n')
                 for _ in range(10):
                     message, payload = helper.read()
@@ -168,6 +183,8 @@ def loopback(mode):
             server.wait(timeout=5)
             events = [json.loads(line) for line in server.stdout.read().splitlines() if line.startswith(b'{')]
             if mode == 'success':
+                assert any(x['type']=='login-response' and x['packet']=='c'*32+':'+'B'*100 for x in events)
+                assert any(x['type']=='public-key-response' and x['packet']=='a'*32+':'+ 'b'*3000 for x in events)
                 assert any(x['type']=='authenticated' for x in events)
                 assert any(x['type']=='rtt-sent' and x['ok'] for x in events)
                 assert any(x['type']=='update-sent' and x['seq']==7 and x['ok'] for x in events)

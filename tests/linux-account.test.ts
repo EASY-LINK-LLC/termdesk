@@ -14,15 +14,18 @@ const ns = 'termdesk-sudo-'+'a'.repeat(64)
 const publicKey = 'sk-ssh-ed25519@openssh.com AQID'
 function remote(...replies: {code:number; output?:string}[]) {
   const commands: string[] = [], inputs: string[] = [], portCodes:number[]=[]
+  const allowInputs:string[]=[], allowReplies:{code:number;output?:string}[]=[]
   const client = Object.assign(new EventEmitter(), {
     exec(command: string, callback: (error: null, stream: ClientChannel) => void) {
-      commands.push(command)
-      const reply = command.startsWith('new=') ? {code:portCodes.shift() ?? 0} : replies.shift()
-      if (!reply) throw Error('unexpected remote operation')
       const stream = Object.assign(new EventEmitter(), {
         stderr: new PassThrough(),
         end(bytes: Buffer) {
-          inputs.push(bytes.toString())
+          const allow=command==='exec /bin/sh -s' && bytes.toString().includes('policy=allowUsers')
+          if(allow)allowInputs.push(bytes.toString())
+          else {commands.push(command);inputs.push(bytes.toString())}
+          const reply = allow ? allowReplies.shift() ?? {code:0,output:'unchanged'}
+            : command.startsWith('new=') ? {code:portCodes.shift() ?? 0} : replies.shift()
+          if (!reply) throw Error('unexpected remote operation')
           queueMicrotask(() => {
             if (reply.output) stream.emit('data',Buffer.from(reply.output))
             stream.emit('close',reply.code)
@@ -32,7 +35,7 @@ function remote(...replies: {code:number; output?:string}[]) {
       callback(null,stream as unknown as ClientChannel)
     }
   })
-  return {client:client as unknown as Client, commands, inputs, portCodes}
+  return {client:client as unknown as Client, commands, inputs, portCodes, allowInputs, allowReplies}
 }
 
 function accountOperations(...args: [ConstructorParameters<typeof LinuxAccountOperations>[0], ConstructorParameters<typeof LinuxAccountOperations>[1]]) {
@@ -154,6 +157,24 @@ sh probe
     expect(ssh.commands.filter(c=>c.includes('useradd -p'))).toHaveLength(1)
   })
 
+  it('retries only the whitelist update before the first probe and saving the new login',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:0})
+    const save=vi.fn(),probe=vi.fn()
+    const ops=accountOperations(save,{...portAccess,probe})
+    ssh.allowReplies.push({code:66,output:'untrusted'},{code:0,output:'source'})
+    const result=await ops.initializeOnce(async()=>({code:0,output:'available'}),()=>ops.create(ssh.client,{
+      mode:'initialize',username:'devops',port:22,rotateRoot:false,credentialId:input.credentialId,sudo:false
+    },[publicKey],ns))
+    expect(result).toMatchObject({pendingStep:'allowUsers',recoveryTool:'accounts',detail:expect.stringContaining('Match')})
+    expect(probe).not.toHaveBeenCalled()
+    expect(save).not.toHaveBeenCalled()
+    expect(await ops.retry(ssh.client,'devops','')).toMatchObject({allowUsers:'source',keyStatus:'installed'})
+    expect(ssh.allowInputs).toEqual(Array(2).fill(expect.stringContaining('user=devops\nuid=1001')))
+    expect(ssh.commands.filter(c=>c.includes('useradd -p'))).toHaveLength(1)
+    expect(probe).toHaveBeenCalledOnce()
+    expect(save).toHaveBeenCalledOnce()
+  })
+
   it('can migrate just the root SSH port without changing the password or policy',async()=>{
     const ssh=remote(), login=vi.fn(),savePort=vi.fn(),save=vi.fn()
     const ops=accountOperations(save,{...portAccess,login,savePort})
@@ -163,6 +184,7 @@ sh probe
     expect(savePort).toHaveBeenCalledWith(25222)
     expect(save).not.toHaveBeenCalled()
     expect(ssh.commands.every(s=>s.startsWith('new=25222'))).toBe(true)
+    expect(ssh.allowInputs).toHaveLength(0)
   })
 
   it('creates through the elevated terminal without touching the root draft, login binding or port', async () => {
@@ -173,6 +195,7 @@ sh probe
     const run=vi.fn(async (script:string)=>{
       const parsed=spawnSync('sh',['-n'],{input:script,encoding:'utf8'})
       expect(parsed.status,parsed.stderr).toBe(0)
+      if(script.includes('policy=allowUsers'))return {code:0,output:'added'}
       expect(script).toContain('useradd ')
       expect(script).toContain('runuser -u fixture')
       expect(script).not.toMatch(/chpasswd|sshd_config|visudo -cf/)
@@ -184,7 +207,8 @@ sh probe
     for (const fn of [save,login,draft.save,draft.read,draft.clear]) expect(fn).not.toHaveBeenCalled()
     await expect(ops.create(client,{...account,username:'root'},[publicKey],ns,run)).rejects.toThrow('普通账户')
     await expect(ops.create(client,account,[publicKey],ns,async()=>({code:22,output:''}))).rejects.toThrow('已存在')
-    expect(run).toHaveBeenCalledOnce()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run).toHaveBeenLastCalledWith(expect.stringContaining('uid=1002'),true)
   })
 
   it('pins retries to the created UID and never repeats useradd, installed keys or completed sudo setup', async () => {
@@ -196,6 +220,7 @@ sh probe
     const run=vi.fn(async (script:string)=>{
       const parsed=spawnSync('sh',['-n'],{input:script,encoding:'utf8'})
       expect(parsed.status,parsed.stderr).toBe(0)
+      if(script.includes('policy=allowUsers'))return {code:0,output:'unchanged'}
       expect(script).toContain('visudo -cf')
       return {code:codes.shift()!,output:'TD_UID=1002'}
     })
@@ -204,7 +229,7 @@ sh probe
     expect(await ops.retry(client,input.username,'',run)).toMatchObject({pendingStep:'sudo'})
     expect(await ops.retry(client,input.username,'',run)).toMatchObject({pendingStep:'verify'})
     expect((await ops.retry(client,input.username,'',run)).pendingStep).toBeUndefined()
-    expect(run).toHaveBeenCalledTimes(3)
+    expect(run).toHaveBeenCalledTimes(4)
     for (const [script] of run.mock.calls.slice(1)) {
       expect(script).not.toContain('useradd ')
       expect(script).toContain('uid=1002')
@@ -244,6 +269,7 @@ sh probe
     const scripts:string[]=[]
     const run=async (script:string)=>{
       scripts.push(script)
+      if(script.includes('policy=allowUsers'))return {code:0,output:'added'}
       return {code:script.startsWith('new=22232')?42:0,output:'TD_UID=1003'}
     }
     const account={mode:'terminal' as const,username:'operator',port:22232,credentialId:input.credentialId,sudo:false}
@@ -251,6 +277,7 @@ sh probe
     await expect(ops.retry(client,'operator','',run,1024)).rejects.toThrow('端口')
     expect(await ops.retry(client,'operator','',run,22233)).toMatchObject({port:22233,keyStatus:'installed'})
     expect(scripts.filter(s=>s.includes('useradd '))).toHaveLength(1)
+    expect(scripts.filter(s=>s.includes('policy=allowUsers'))).toEqual([expect.stringContaining('port=22233\n')])
     expect(savePort).toHaveBeenCalledWith(22233)
   })
 

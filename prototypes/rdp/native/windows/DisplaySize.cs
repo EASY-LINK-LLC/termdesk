@@ -27,11 +27,15 @@ namespace TermDesk.RdpPrototype
     internal struct DisplaySize
     {
         internal const int Maximum = 8192;
-        internal readonly int Width, Height;
-        private DisplaySize(int width, int height) { Width = width; Height = height; }
-        internal static DisplaySize FromViewport(int width, int height)
+        internal readonly int Width, Height, DesktopScale;
+        internal uint DeviceScale { get { return DesktopScale >= 180 ? 180u : DesktopScale >= 140 ? 140u : 100u; } }
+        internal uint PhysicalWidth { get { return Millimeters(Width); } }
+        internal uint PhysicalHeight { get { return Millimeters(Height); } }
+        private uint Millimeters(int pixels) { return (uint)Math.Max(10, Math.Round(pixels * 25.4 * 100 / (96 * DesktopScale))); }
+        private DisplaySize(int width, int height, int scale) { Width = width; Height = height; DesktopScale = scale; }
+        internal static DisplaySize FromViewport(int width, int height, int percent = 100)
         {
-            if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException();
+            if (width <= 0 || height <= 0 || percent < 100 || percent > 500) throw new ArgumentOutOfRangeException();
             const int minimum = 200;
             const long budget = 16777216;
             double scale = Math.Min(1.0, Math.Min((double)Maximum / width, (double)Maximum / height));
@@ -40,7 +44,27 @@ namespace TermDesk.RdpPrototype
             int resultHeight = Math.Max(minimum, (int)Math.Floor(height * scale));
             // A very thin viewport may need the minimum dimension; retain the budget.
             if ((long)resultWidth * resultHeight > budget) resultWidth = (int)(budget / resultHeight);
-            return new DisplaySize(resultWidth, resultHeight);
+            return new DisplaySize(resultWidth, resultHeight, Math.Max(100, (int)Math.Round(percent * scale)));
+        }
+
+        // Both extended settings expect VT_UI4. Older controls can reject the pair.
+        internal bool SetInitialScale(Func<string, object, bool> put)
+        {
+            if (DesktopScale == 100) return true;
+            if (!put("DeviceScaleFactor", DeviceScale)) return false;
+            if (put("DesktopScaleFactor", (uint)DesktopScale)) return true;
+            put("DeviceScaleFactor", 100u);
+            return false;
+        }
+
+        internal DisplaySize LogicalSize()
+        {
+            return FromViewport((int)Math.Round(Width * 100.0 / DesktopScale), (int)Math.Round(Height * 100.0 / DesktopScale));
+        }
+
+        internal bool SameLayout(DisplaySize other)
+        {
+            return Width == other.Width && Height == other.Height && DesktopScale == other.DesktopScale;
         }
     }
 
@@ -53,8 +77,8 @@ namespace TermDesk.RdpPrototype
         internal void Cancel() { pending = false; }
         internal void Observe(DisplaySize size, long now)
         {
-            if (size.Width == attempted.Width && size.Height == attempted.Height) { pending = false; return; }
-            if (pending && size.Width == desired.Width && size.Height == desired.Height) return;
+            if (size.SameLayout(attempted)) { pending = false; return; }
+            if (pending && size.SameLayout(desired)) return;
             desired = size; due = now + 250; pending = true;
         }
         internal bool TryTake(long now, out DisplaySize size)

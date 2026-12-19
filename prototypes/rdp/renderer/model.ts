@@ -6,7 +6,10 @@ export interface ConnectRequest { host: string; port: number; username: string; 
 export type PrototypeState = 'connecting' | 'connected' | 'closed' | 'error' | 'certificate-required'
 export interface ClipboardFile { index: number; name: string; size: number; directory: boolean }
 export type ClipboardState = 'busy' | 'ready' | 'error'
-export type SessionEvent = { id: string; type: 'fullscreen'; enabled: boolean } | { id: string; type: 'state'; state: PrototypeState; code?: string; message?: string } | { id: string; type: 'metrics'; metrics: Record<string, number | string | boolean | null> } | { id: string; type: 'activity' | 'input-released' } | { id: string; type: 'clipboard-files'; generation: number; files: ClipboardFile[] } | { id: string; type: 'clipboard-status'; state: ClipboardState; message?: string } | { id: string; type: 'frame'; frame: RdpFrame }
+export type CardStatus = 'off' | 'starting' | 'on' | 'stopping'
+export type SessionEvent = { id: string; type: 'smartcard'; status: CardStatus; message?: string }
+  | { id: string; type: 'public-key-request' | 'login-request' }
+  | { id: string; type: 'fullscreen'; enabled: boolean } | { id: string; type: 'state'; state: PrototypeState; code?: string; message?: string } | { id: string; type: 'metrics'; metrics: Record<string, number | string | boolean | null> } | { id: string; type: 'activity' | 'input-released' } | { id: string; type: 'clipboard-files'; generation: number; files: ClipboardFile[] } | { id: string; type: 'clipboard-status'; state: ClipboardState; message?: string } | { id: string; type: 'frame'; frame: RdpFrame }
 export type PrototypeEvent = SessionEvent | { type: 'lock'; locked: boolean }
 export interface ViewPresentation { id: string; rect: ViewRect; windowFrame?: { width: number; height: number; fullscreen: boolean }; overlays?: ViewRect[]; floating?: boolean; modal?: boolean; visible: boolean; focused: boolean }
 export type PrototypeInput = { id: string; kind: 'key'; scanCode: number; down: boolean; extended: boolean } | { id: string; kind: 'pointer'; x: number; y: number; flags: number } | { id: string; kind: 'text'; text: string }
@@ -16,7 +19,7 @@ export interface RdpPrototypeApi {
   activate(id: string | null): Promise<void>
   bounds(input: ViewPresentation): Promise<void>
   close(id: string): Promise<void>
-  command(input: { id: string; action: 'ctrl-alt-del' | 'fullscreen' }): Promise<void>
+  command(input: { id: string; action: 'ctrl-alt-del' | 'fullscreen' | 'smartcard-on' | 'smartcard-off' }): Promise<void>
   suspend(input: { locked: boolean }): Promise<void>
   onEvent(callback: (event: PrototypeEvent) => void): () => void
   present(input: { id: string; seq: number; renderMs: number }): Promise<void>
@@ -27,6 +30,7 @@ export interface RdpPrototypeApi {
   startFileDrag(id: string): void
 }
 export interface PrototypeTab {
+  cardStatus?: CardStatus
   key: string; id: string; host: string; port: number; username: string; domain: string
   state: PrototypeState; code: string; message: string; metrics: Record<string, number | string | boolean | null>
   fullscreen: boolean; toolbarVisible: boolean; diagnosticsVisible: boolean; activity: boolean; pending: boolean
@@ -70,11 +74,16 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
       if (tab.state === 'connecting' && event.state === 'connected') tab.toolbarVisible = true
       tab.state = event.state; tab.code = (event.code || '').slice(0, 128); tab.message = (event.message || '').slice(0, 1024)
       if (!live(tab)) {
+        tab.cardStatus = 'off'
         tab.clipboardFiles = []; tab.clipboardState = 'ready'; tab.clipboardMessage = ''
         deactivate(tab)
         if (active() === tab) activateSelected()
       } else if (state.info?.platform !== 'win32') activateSelected()
       change()
+    } else if (event.type === 'smartcard' && tab.state === 'connected') {
+      tab.cardStatus = event.status
+      if (event.message && active() === tab && !state.locked) notify(event.message)
+      else change()
     } else if (event.type === 'fullscreen') {
       tab.fullscreen = event.enabled
       change()

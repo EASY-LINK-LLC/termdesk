@@ -40,14 +40,15 @@ func runSSH(ctx context.Context, client *ssh.Client, cmd string, input []byte, l
 	session.Stdout = dst
 	session.Stderr = io.Discard
 	session.Stdin = bytes.NewReader(input)
-	if err = session.Run(cmd); err != nil || ctx.Err() != nil {
+	err = session.Run(cmd)
+	if ctx.Err() != nil {
 		return nil, invalid
 	}
-	return dst.Bytes(), nil
+	return dst.Bytes(), err
 }
 func (s *service) operation(c *connection, ch string, p params) (any, error) {
 	if c.state != "connected" {
-		return nil, invalid
+		return nil, errors.New("请先连接 SSH 会话")
 	}
 	if ch == "ssh:cancel-scan" {
 		if c.scan != nil {
@@ -57,7 +58,7 @@ func (s *service) operation(c *connection, ch string, p params) (any, error) {
 	}
 	if ch == "ssh:create-account" || ch == "ssh:retry-account-key" || ch == "ssh:operation" || ch == "ssh:terminal-account-root" || ch == "ssh:root-policy" || ch == "ssh:list-linux-users" || ch == "ssh:remove-linux-user" || ch == "ssh:configure-login-account" || ch == "ssh:enable-account-su" {
 		if c.mode != "terminal" {
-			return nil, invalid
+			return nil, errors.New("请先连接 SSH 终端")
 		}
 		return c.actions(ch, p)
 	}
@@ -124,7 +125,7 @@ func (s *service) operation(c *connection, ch string, p params) (any, error) {
 		return result, nil
 	case "ssh:is-root-session", "ssh:login-account-admin-enabled", "ssh:initialization-used", "ssh:list-authorized-account-keys":
 		if c.mode != "terminal" {
-			return nil, invalid
+			return nil, errors.New("请先连接 SSH 终端")
 		}
 		return c.readAccount(ctx, ch)
 	}
@@ -138,10 +139,15 @@ func (c *connection) readAccount(ctx context.Context, action string) (json.RawMe
 				panic(vm.NewGoError(invalid))
 			}
 			out, err := runSSH(ctx, c.client, command, []byte(input), limit, time.Duration(timeout)*time.Millisecond)
+			code := 0
 			if err != nil {
-				panic(vm.NewGoError(invalid))
+				var exit *ssh.ExitError
+				if !errors.As(err, &exit) {
+					panic(vm.NewGoError(invalid))
+				}
+				code = exit.ExitStatus()
 			}
-			return string(encode(object{"code": 0, "output": strings.TrimRight(string(out), " \r\n\t")}))
+			return string(encode(object{"code": code, "output": strings.TrimRight(string(out), " \r\n\t")}))
 		})
 	})
 }

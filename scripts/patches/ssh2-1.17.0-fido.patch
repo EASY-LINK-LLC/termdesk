@@ -97,3 +97,32 @@
 +    }
 +
      let hostVerifier;
+--- ../client.js
++++ ../client.js
+@@ -440,3 +440,6 @@
+           if (curAuth.type === 'agent') {
++            // The last agent identity also needs the server's current auth status.
++            curPartial = partialSuccess;
++            curAuthsLeft = authMethods;
+             const pos = curAuth.agentCtx.pos();
+             debug && debug(`Client: Agent key #${pos + 1} failed`);
+--- kex.js
++++ kex.js
+@@ -716,2 +716,10 @@
+         this._protocol._debug && this._protocol._debug('Verified signature');
++        // Preserve only the verified initial host proof, never the KEX secret.
++        if (!this.sessionID && !this._protocol.termdeskHostProof) {
++          this._protocol.termdeskHostProof = {
++            session: exchangeHash.toString('base64'),
++            hostKey: this._hostKey.toString('base64'),
++            algorithm: sigType, signature: sigValue.toString('base64'),
++          };
++        }
+       } else {
+--- ../client.js
++++ ../client.js
+@@ -344,2 +344,4 @@
+       onHandshakeComplete: (negotiated) => {
++        if (!ready && typeof cfg.onTermDeskHostProof === 'function')
++          cfg.onTermDeskHostProof(proto.termdeskHostProof);
+         this.emit('handshake', negotiated);

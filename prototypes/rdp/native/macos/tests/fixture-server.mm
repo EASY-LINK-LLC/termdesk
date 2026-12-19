@@ -26,16 +26,19 @@ static void event(NSDictionary* value) {
 // Optional test driver for the same static channel negotiated with Windows.
 static psPeerReceiveChannelData previousReceiver;
 static BOOL receiveFiles(freerdp_peer* peer, UINT16 id, const BYTE* data, size_t size, UINT32 flags, size_t total) {
-  if (id != WTSChannelGetId(peer,"TDFILES"))
+  const bool pub = id == WTSChannelGetId(peer,"TDPUB");
+  const bool login = id == WTSChannelGetId(peer,"TDSIGN");
+  if (!pub && !login && id != WTSChannelGetId(peer,"TDFILES"))
     return previousReceiver ? previousReceiver(peer,id,data,size,flags,total) : TRUE;
-  static std::vector<BYTE> packet;
+  static std::vector<BYTE> channels[3];
+  auto& packet = channels[login ? 2 : pub ? 1 : 0];
   if (flags & CHANNEL_FLAG_FIRST) packet.clear();
   if (total > 64000 || packet.size() + size > total) return FALSE;
   packet.insert(packet.end(),data,data+size);
   if ((flags & CHANNEL_FLAG_LAST) && total == packet.size()) {
     NSString* text=[[NSString alloc] initWithBytes:packet.data() length:total encoding:NSUTF16LittleEndianStringEncoding];
     if (!text) return FALSE;
-    event(@{@"type":@"file-request",@"packet":[text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]});
+    event(@{@"type":login ? @"login-response" : pub ? @"public-key-response" : @"file-request",@"packet":[text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]});
   }
   return TRUE;
 }
@@ -140,6 +143,14 @@ int main(int argc,char** argv) {
         NSData* bytes=[NSData dataWithBytes:commands.data() length:newline];
         id command=[NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
         commands.erase(0,newline+1);
+        if ([config[@"files"] boolValue] && [command[@"type"] isEqual:@"login-request"]) {
+          NSData* packet=[command[@"packet"] dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
+          if (!peer->SendChannelData(peer,WTSChannelGetId(peer,"TDSIGN"),(const BYTE*)packet.bytes,packet.length)) return 14;
+        }
+        if ([config[@"files"] boolValue] && [command[@"type"] isEqual:@"public-key-request"]) {
+          NSData* packet=[command[@"packet"] dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
+          if (!peer->SendChannelData(peer,WTSChannelGetId(peer,"TDPUB"),(const BYTE*)packet.bytes,packet.length)) return 14;
+        }
         if ([config[@"files"] boolValue] && [command[@"type"] isEqual:@"file-response"]) {
           NSData* packet=[command[@"packet"] dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
           if (!peer->SendChannelData(peer,WTSChannelGetId(peer,"TDFILES"),(const BYTE*)packet.bytes,packet.length)) return 14;

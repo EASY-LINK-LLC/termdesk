@@ -86,11 +86,5 @@ export async function recordRules(raw:string){
   }
   throw Error('请求无效')
  }
- try{return JSON.stringify({value:await run(),changes})}
- catch(error){
-  // Only forward the stores' fixed validation strings, never engine or
-  // parser exceptions that can contain input, file contents or credentials.
-  const message=error?.constructor===Error&&/^[\u3400-\u9fff][\u3400-\u9fffA-Za-z0-9 ·，。：；（）、「」–.\-]{0,126}$/.test(error.message)?error.message:'数据格式无效或不符合当前操作规则'
-  return JSON.stringify({error:message})
- }
+ return JSON.stringify({value:await run(),changes})
 }

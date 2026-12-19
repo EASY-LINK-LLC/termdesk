@@ -65,6 +65,8 @@ function clipboardMessage(code) {
     'clipboard-cancelled': '剪贴板操作已取消，请回到当前会话后重试。',
     'clipboard-busy': '上一次剪贴板操作还未结束，请稍后重试。',
     'clipboard-invalid-files': '无法读取所选文件，请检查文件名、路径、访问权限和符号链接。',
+    'clipboard-invalid-data': '剪贴板格式不受支持，或文本超过 4096 个字符。',
+    'clipboard-read-failed': '无法读取剪贴板内容，请重新复制。',
     'clipboard-files-unavailable': 'Windows 未能同步文件，请检查远程桌面是否允许文件和剪贴板重定向。',
     'clipboard-write-failed': '无法写入本机剪贴板，请关闭占用剪贴板的程序后重试。',
     'clipboard-interface-unavailable': 'Windows 远程桌面控件的剪贴板接口不可用，请重新连接。',
@@ -84,6 +86,7 @@ function clipboardNotice(session, code) {
   emit({ id: session.id, type: 'clipboard-status', state: 'error', message: clipboardMessage(code) })
 }
 const messages = {
+  'smartcard-stop-failed': '无法确认智能卡已停止共享，已断开本次远程桌面连接。',
   'clipboard-isolation-failed': '无法确认已暂停 Windows 剪贴板同步，已断开此会话以保护本机剪贴板。',
   'backend-unavailable': '尚未构建当前平台的原生 RDP 后端。',
   'certificate-required': '服务器证书需要验证，连接未继续。',
@@ -103,6 +106,7 @@ const messages = {
   'parent-owner-unavailable': '无法验证 Windows 窗口所属进程。',
   'parent-owner-mismatch': 'Windows 窗口与连接进程不匹配。',
   'unavailable-com-interface': '系统 RDP 控件缺少所需接口。',
+  'unavailable-activex-versions': 'Windows 无法创建 RDP 控件 10、9 或 8，请检查系统远程桌面客户端组件。',
   'unavailable-activex-window': '无法创建系统 RDP 控件窗口。',
   'unavailable-dpi-context': '无法匹配 Windows 窗口的缩放上下文。',
   'unavailable-windows-dpi-api': '当前 Windows 缺少所需的窗口缩放接口。',
@@ -139,9 +143,8 @@ function keepDrawing(session, visible) {
     contents.setBackgroundThrottling(true)
   }
 }
-function nativeRect(session) {
+function nativeRect(session, factor) {
   if (window.isDestroyed()) return session.rect
-  const factor = screen.getDisplayMatching(window.getBounds()).scaleFactor
   if (process.platform === 'darwin') return { ...session.rect, scaleFactor: factor }
   return Object.fromEntries(Object.entries(session.rect).map(([key, value]) => [key, ['width', 'height'].includes(key) ? Math.max(1, Math.round(value * factor)) : Math.round(value * factor)]))
 }
@@ -150,7 +153,8 @@ function nativeRect(session) {
 function sendBounds(session, visible, focused) {
   // Hidden renderer views use a 1x1 placeholder. Freeze the last physical
   // rectangle until a selected tab has a real viewport again, even across DPI changes.
-  const rect = controls && !visible && session.nativeRect ? session.nativeRect : nativeRect(session)
+  const factor = window.isDestroyed() ? 1 : screen.getDisplayMatching(window.getBounds()).scaleFactor
+  const rect = controls && !visible && session.nativeRect ? session.nativeRect : nativeRect(session, factor)
   const packet = { type: 'bounds', rect, visible, focused }
   if (controls) {
     if (visible) {
@@ -158,10 +162,13 @@ function sendBounds(session, visible, focused) {
       // Only the parent window's content size authorizes a new display request.
       const { width, height } = session.surface
       if (!session.viewport || session.viewport.width !== width || session.viewport.height !== height || session.state !== 'connected') {
-        session.viewport = { width, height, pixels: { width: rect.width, height: rect.height } }
+        // Freeze the scale together with the physical pixels during local-only fitting.
+        const scale = Math.max(100, Math.min(500, Math.round(factor * 100)))
+        session.viewport = { width, height, pixels: { width: rect.width, height: rect.height }, scale }
       }
       packet.displayWidth = session.viewport.pixels.width
       packet.displayHeight = session.viewport.pixels.height
+      packet.displayScale = session.viewport.scale
       if (session.state === 'connecting' && session.startupCovered) packet.startupCovered = true
     }
     const layout = JSON.stringify(packet)
@@ -184,6 +191,10 @@ function send(session, message) {
 }
 function abort(session, code) {
   if (session.closing) return
+  clearTimeout(session.cardTimer)
+  session.cardConsent?.abort()
+  finishLogin(session)
+  clearPublicRequest(session)
   keepDrawing(session, false)
   controls?.hide(session.id)
   state(session, 'error', code)
@@ -204,6 +215,7 @@ function state(session, value, code) {
   const message = messages[safeCode] ?? (safeCode?.startsWith('rdp-disconnected-') ? `RDP 连接已断开（系统代码 ${safeCode.slice('rdp-disconnected-'.length)}）。` : safeCode?.startsWith('activex-fatal-') ? `Windows RDP 控件发生错误（系统代码 ${safeCode.slice('activex-fatal-'.length)}）。` : undefined)
   if (session.id === fullscreenSession && value !== 'connected') restoreSessionWindow()
   session.state = value
+  if (value !== 'connected') { finishLogin(session); session.cardReferences = null }
   if (value !== 'connecting') clearTimeout(session.connectTimer)
   emit({ id: session.id, type: 'state', state: value, code: safeCode, message })
   refreshInputRouting()
@@ -214,6 +226,9 @@ function ack(session, seq) {
   send(session, { type: 'frame-ack', seq })
 }
 function hide(session) {
+  finishLogin(session)
+  clearPublicRequest(session)
+  session.cardConsent?.abort()
   session.dropAuthorized = false
   session.finishDropFocus?.()
   session.cancelClipboardWait?.()
@@ -229,6 +244,7 @@ function hide(session) {
 function stop(session, announce = true) {
   if (session.id === fullscreenSession) restoreSessionWindow()
   if (session.closing) return
+  clearTimeout(session.cardTimer)
   session.visible = false; session.focused = false; session.inputCaptured = false; session.dropAuthorized = false
   refreshInputRouting()
   session.files?.cancel(); session.fileSave?.abort(); clipboardController?.disposeSession(session); fileDrags?.cancelSession(session.id)
@@ -315,6 +331,51 @@ async function confirmPendingCertificate() {
     void confirmPendingCertificate().catch(() => {})
   }
 }
+function finishLogin(session, result = 'cancel') {
+  const ticket = session.loginTicket
+  if (!ticket) return
+  session.loginTicket = null
+  clearTimeout(ticket.timer)
+  clearTimeout(ticket.claimTimer)
+  if (!session.closing) send(session, { type:'login-response', packet:ticket.nonce + ':' + result })
+  if (result === 'cancel') ticket.controller.abort()
+}
+function clearPublicRequest(session) {
+  const ticket = session.publicRequest
+  session.publicRequest = null
+  if (ticket) { clearTimeout(ticket.timer); ticket.controller.abort() }
+}
+function cardStatus(session, status, message) {
+  session.cardStatus = status
+  emit({ id: session.id, type: 'smartcard', status, message })
+}
+function changeCard(session, attach) {
+  clearTimeout(session.cardTimer)
+  cardStatus(session, attach ? 'starting' : 'stopping')
+  if (!send(session, { type: 'smartcard-share', enabled: attach })) return
+  session.cardTimer = setTimeout(() => {
+    if (session.closing) return
+    if (!attach) return abort(session, 'smartcard-stop-failed')
+    session.cardTimedOut = true
+    changeCard(session, false)
+  }, 8000)
+}
+async function shareCard(session) {
+  if (session.cardConsent || session.cardStatus && session.cardStatus !== 'off') return
+  if (!session.cardSupported) return cardStatus(session, 'off', '当前 Mac 远程桌面组件不支持智能卡共享，请更新后重新连接。')
+  const controller = new AbortController()
+  session.cardConsent = controller
+  try {
+    const result = await dialog.showMessageBox(window, {
+      type: 'question', message: '向 ' + session.endpoint + ' 共享智能卡？',
+      detail: '本次连接中的 Windows 应用可访问 Mac 的智能卡读卡器，包括之后插入的卡。请只向受信任的主机共享。锁屏或断开连接后自动关闭。\n\n如果只想在 TermDesk 查看 SSH 公钥，直接在 Windows 点击「读取钥匙」即可。',
+      buttons: ['取消', '共享智能卡'], defaultId: 0, cancelId: 0, signal: controller.signal
+    })
+    if (controller.signal.aborted || result.response !== 1 || !active(session) ||
+        session.state !== 'connected' || session.closing || !window.isFocused()) return
+    changeCard(session, true)
+  } finally { session.cardConsent = null }
+}
 function nativeEvent(session, event) {
   if (!event || typeof event !== 'object' || session.closing) return
   if (controls && event.type === 'clipboard-paused') {
@@ -329,6 +390,63 @@ function nativeEvent(session, event) {
     if (!session.desktopFocused) session.inputCaptured = false
     else session.finishDropFocus?.()
     refreshInputRouting()
+    return
+  }
+  if (event.type === 'smartcard-result' && process.platform === 'darwin') {
+    if (event.attach === true && ['starting', 'on'].includes(session.cardStatus)) {
+      clearTimeout(session.cardTimer)
+      if (event.success === true) cardStatus(session, 'on')
+      else cardStatus(session, 'off', '智能卡共享未开启，请检查远端是否允许智能卡重定向和热插拔。')
+    } else if (event.attach === false && session.cardStatus === 'stopping') {
+      clearTimeout(session.cardTimer)
+      if (event.success !== true) return abort(session, 'smartcard-stop-failed')
+      cardStatus(session, 'off', session.cardTimedOut ? '远端未确认智能卡共享，已撤销。' : undefined)
+      session.cardTimedOut = false
+    }
+    return
+  }
+  // Only notify the selected foreground view. The nonce stays here. No
+  // hardware operation or reader redirection is granted by a remote packet.
+  if (event.type === 'login-request') {
+    const packet = event.packet
+    if (process.platform !== 'darwin' || typeof packet !== 'string' || packet.length > 16417 ||
+        !/^[0-9a-f]{32}:(?:cancel|[A-Za-z0-9+/]+={0,2})$/.test(packet)) return
+    const nonce = packet.slice(0, 32), payload = packet.slice(33)
+    if (session.loginTicket?.nonce === nonce) {
+      if (payload === 'cancel') finishLogin(session)
+      return
+    }
+    if (payload === 'cancel') return
+    if (session.loginTicket || session.state !== 'connected' || !active(session) || !window.isFocused() ||
+        session.cardConsent || Date.now() < (session.nextLogin || 0)) {
+      send(session, { type:'login-response', packet:nonce+':cancel' })
+      return
+    }
+    session.nextLogin = Date.now() + 1500
+    const ticket = { nonce, payload, controller:new AbortController(), expires:Date.now()+90000 }
+    session.loginTicket = ticket
+    // If the active view is busy or has gone away, reject promptly.
+    ticket.claimTimer = setTimeout(() => {
+      if (session.loginTicket === ticket && !ticket.claimed) finishLogin(session)
+    }, 3000)
+    ticket.timer = setTimeout(() => { if (session.loginTicket === ticket) finishLogin(session) }, 90000)
+    emit({ id:session.id, type:'login-request' })
+    return
+  }
+  if (event.type === 'public-key-request') {
+    if (process.platform === 'darwin' && session.state === 'connected' && active(session) &&
+        typeof event.packet === 'string' && /^get:[0-9a-f]{32}$/.test(event.packet) && event.packet.length === 36) {
+      const nonce = event.packet.slice(4)
+      if (session.publicRequest?.nonce === nonce) return
+      clearPublicRequest(session)
+      const ticket = { nonce, expires: Date.now() + 120000, controller: new AbortController() }
+      session.publicRequest = ticket
+      ticket.timer = setTimeout(() => { if (session.publicRequest === ticket) clearPublicRequest(session) }, 120000)
+      if (window.isFocused() && !session.cardConsent && Date.now() >= (session.nextPrompt || 0)) {
+        session.nextPrompt = Date.now() + 5000
+        emit({ id: session.id, type: 'public-key-request' })
+      }
+    }
     return
   }
   if (event.type === 'file-channel') { session.files?.observe(event.packet); return }
@@ -386,7 +504,10 @@ function nativeEvent(session, event) {
   } else if (event.type === 'error') fail(session, event.code)
   else if (event.type === 'metrics') emit({ id: session.id, type: 'metrics', metrics: cleanMetrics(event.metrics ?? event) })
   else if (event.type === 'transport') emit({ id: session.id, type: 'metrics', metrics: cleanMetrics({ transport: event.actual ?? 'unknown', udpNegotiated: event.udpNegotiated ?? null }) })
-  else if (event.type === 'ready') emit({ id: session.id, type: 'metrics', metrics: cleanMetrics({ backendVersion: event.version ?? 'unknown', rendererKind: event.rendererKind ?? event.rendering ?? 'unknown' }) })
+  else if (event.type === 'ready') {
+    session.cardSupported = event.smartcardHotplug === true
+    emit({ id: session.id, type: 'metrics', metrics: cleanMetrics({ backendVersion: event.version ?? 'unknown', rendererKind: event.rendererKind ?? event.rendering ?? 'unknown' }) })
+  }
   else if (event.type === 'certificate') void certificate(session, event).catch(() => {})
   else if (event.type === 'activity' && active(session) && (session.focused || session.inputCaptured) && workspaceFocused(session)) { activity(); emit({ id: session.id, type: 'activity' }) }
 }
@@ -396,6 +517,8 @@ function setSuspended(value) {
   suspended = value
   if (value && controls) refreshInputRouting()
   for (const session of sessions.values()) {
+    if (value) { finishLogin(session); session.cardReferences = null }
+    if (value && ['on', 'starting'].includes(session.cardStatus)) changeCard(session, false)
     // A hung STA (for example delayed file rendering) must not silently
     // keep its system clipboard subscription after the workspace locks.
     if (value && controls && (session.state === 'connecting' || session.state === 'connected')) {
@@ -485,6 +608,9 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
       const session = sessions.get(event.id)
       if (!session) return
       if (event.type === 'clipboard-files') { session.clipboardFiles = event.files; session.clipboardGeneration = event.generation; emit(event) }
+      else if (event.type === 'clipboard-diagnostic') {
+        emit({ id: session.id, type: 'metrics', metrics: { clipboardProgress: clipboardMessage(event.code) } })
+      }
       else if (event.type === 'clipboard-error') clipboardNotice(session, event.code)
       else if (event.type === 'clipboard-status') {
         if (Number.isSafeInteger(event.generation) && event.generation < session.clipboardGeneration) return
@@ -558,6 +684,64 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
 
   register('info', info, true)
   register('connected', id => find(id).state === 'connected')
+  // Main process only. Never expose the sender or its ticket to renderer IPC.
+  register('login-offer', id => {
+    const session = find(id), ticket = session.loginTicket
+    const valid = () => ticket && session.loginTicket === ticket && !disposed && !session.closing &&
+      sessions.get(id) === session && active(session) && session.state === 'connected' &&
+      window.isFocused() && Date.now() < ticket.expires
+    if (!valid() || ticket.claimed) throw new Error('远程登录请求已失效')
+    ticket.claimed = true
+    return {
+      payload:ticket.payload, endpoint:session.endpoint, signal:ticket.controller.signal,
+      valid, cancel() { if (ticket === session.loginTicket) finishLogin(session) },
+      get sharing() { return session.cardStatus === 'on' },
+      lookup(publicKey) { return session.cardReferences?.get(publicKey) },
+      allowCard(handle) {
+        if (!valid() || session.cardStatus !== 'on' || typeof handle !== 'string' ||
+            handle.length > 1368 || !/^[A-Za-z0-9+/]+={0,2}$/.test(handle)) throw new Error('智能卡共享已关闭或凭据已失效')
+        finishLogin(session, 'card:' + handle)
+      },
+      submit(signature) {
+        if (!valid() || !Buffer.isBuffer(signature) || signature.length < 6 || signature.length > 90 ||
+            (signature[signature.length-5] & 5) !== 5) throw new Error('远程登录请求或签名已失效')
+        finishLogin(session, signature.toString('base64'))
+      }
+    }
+  })
+  register('public-key-offer', id => {
+    const session = find(id), ticket = session.publicRequest
+    const valid = () => process.platform === 'darwin' && ticket && ticket === session.publicRequest &&
+      Date.now() < ticket.expires && !disposed && !session.closing && sessions.get(id) === session &&
+      active(session) && session.state === 'connected' && window.isFocused()
+    if (!valid()) throw new Error('请先在当前 Windows 的 TermDesk 密钥管理中点击「读取钥匙」')
+    return { endpoint: session.endpoint, signal: ticket.controller.signal,
+      async authorize(signal) {
+        if (!valid() || signal.aborted || ticket.prompted) return false
+        ticket.prompted = true
+        const result = await dialog.showMessageBox(window, {
+          type: 'question', message: session.endpoint + ' 请求读取 YubiKey 的 SSH 公钥',
+          detail: '允许后，请在 Mac 上选择钥匙并输入 FIDO2 PIN。发送前你可以核对公钥信息。本次操作不会开启智能卡共享。',
+          buttons: ['取消', '允许读取'], defaultId: 0, cancelId: 0, signal
+        })
+        ticket.authorized = result.response === 1 && !signal.aborted && valid()
+        return ticket.authorized
+      },
+      cancel() {
+        if (ticket !== session.publicRequest) return
+        if (valid()) send(session, { type:'public-key-response', packet: ticket.nonce + ':cancel' })
+        clearPublicRequest(session)
+      },
+      submit(keys, localReferences) {
+        if (!ticket.authorized || !valid()) throw new Error('远程桌面或读取请求已改变，请重新读取')
+        session.publicRequest = null
+        clearTimeout(ticket.timer)
+        const packet = ticket.nonce + ':' + JSON.stringify(keys)
+        if (packet.length > 30000 || !send(session, { type:'public-key-response', packet })) throw new Error('无法提交 SSH 公钥')
+        session.cardReferences = localReferences
+      }
+    }
+  })
   register('connected-port', id => {
     const session = find(id)
     if (session.state !== 'connected' || session.closing || !active(session)) throw new Error('请先打开已连接的远程桌面')
@@ -650,6 +834,7 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
       box.x === 0 && box.y === 0 && box.width === bounds.rect.width && box.height === bounds.rect.height)
     if (!bounds.visible && fullscreenSession === session.id && !window.isMinimized()) restoreSessionWindow()
     if (session.visible && !bounds.visible) hide(session)
+    if (!bounds.visible) { finishLogin(session); clearPublicRequest(session) }
     Object.assign(session, { rect: bounds.rect, visible: bounds.visible, focused: bounds.focused,
       startupCovered, controls: floating, modal })
     applyBounds(session)
@@ -660,7 +845,13 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
   register('suspend', value => { if (typeof value?.locked !== 'boolean') throw new Error('invalid-suspend'); setSuspended(value.locked) }, true)
   register('command', value => {
     const session = find(value?.id)
+    if (process.platform === 'darwin' && value.action === 'smartcard-off') {
+      if (['on', 'starting'].includes(session.cardStatus)) changeCard(session, false)
+      return
+    }
     if (session.inputBlocked || !active(session) || !workspaceFocused(session)) return
+    if (process.platform === 'darwin' && value.action === 'smartcard-on' && session.state === 'connected')
+      return shareCard(session)
     if (value.action === 'fullscreen') {
       const enter = !window.isFullScreen()
       if (enter) fullscreenSession = session.id

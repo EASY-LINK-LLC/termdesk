@@ -1,3 +1,4 @@
+import { forwardSocket } from './sshJump'
 import { isIP } from 'node:net'
 import { Client, type ClientChannel } from 'ssh2'
 import type { Host } from '../shared/model'
@@ -39,8 +40,9 @@ export async function applyInRootTerminal(client:Client, channel:ClientChannel, 
   return result.data
 }
 
-export async function confirmFirewallConnection(client:Client, host:Host, expectedKey:Buffer, token:string, signal:AbortSignal) {
+export async function confirmFirewallConnection(client:Client, host:Host, expectedKey:Buffer, token:string, signal:AbortSignal,parent?:Client) {
   signal.throwIfAborted()
+  const sock=parent?await forwardSocket(parent,host.address,host.port,signal):undefined
   await new Promise<void>((resolve,reject)=>{
     const probe = new Client()
     let verified = false, finished = false
@@ -58,7 +60,7 @@ export async function confirmFirewallConnection(client:Client, host:Host, expect
     signal.addEventListener('abort',cancel,{once:true})
     probe.once('handshake',()=>finish(verified))
     probe.on('error',cancel).once('close',cancel)
-    probe.connect({host:host.address,port:host.port,username:host.username,readyTimeout:10000,
+    probe.connect({sock,host:host.address,port:host.port,username:host.username,readyTimeout:10000,
       hostVerifier:(key:Buffer)=>{verified = expectedKey.equals(key);return verified}})
   })
   signal.throwIfAborted()

@@ -7,7 +7,7 @@ import { SecureNative,type HardwareKey,type Pair } from '../src/main/secureNativ
 import { WorkspaceDatabase } from '../src/main/workspaceDatabase'
 import { SecurityManager } from '../src/main/security'
 import { Vault } from '../src/main/vault'
-import { fidoDocument, listFidoCredentials, rememberFidoCredentials } from '../src/main/fidoCredentials'
+import { fidoDocument, listFidoCredentials, rememberFidoCredentials, remoteCredential } from '../src/main/fidoCredentials'
 import { Snippets } from '../src/main/snippets'
 import { createDemo } from './fixtures/workspace'
 
@@ -41,6 +41,27 @@ function workspace(directory=dir){
 beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'td-db-test-'));native=new TestNative(nativeFile)})
 afterEach(()=>rmSync(dir,{force:true,recursive:true}))
 describe('SQLCipher portable workspace',()=>{
+ it('rejects stale saves after another desktop replaces the same workspace',async()=>{
+  const a=workspace().db,b=workspace().db
+  await a.initialize();await a.setup(pass,5)
+  await b.initialize();await b.unlock(pass)
+  await b.setLockMinutes(10)
+  const disk=readFileSync(a.file)
+  await expect(a.setLockMinutes(30)).rejects.toThrow('工作区数据库已变更')
+  expect(a.status().lockMinutes).toBe(5)
+  expect(readFileSync(a.file)).toEqual(disk)
+  await b.setLockMinutes(1)
+ })
+ it('does not overwrite a workspace created after first launch or a live journal',async()=>{
+  const a=workspace().db,b=workspace().db
+  await a.initialize();await b.initialize()
+  await b.setup(pass,5)
+  const disk=readFileSync(b.file)
+  await expect(a.setup(next,5)).rejects.toThrow()
+  writeFileSync(b.file+'-wal','')
+  await expect(b.setLockMinutes(10)).rejects.toThrow('正在使用')
+  expect(readFileSync(b.file)).toEqual(disk)
+ })
  it('restores the shared Supervisor template after restart and keeps it on backup merge',async()=>{
   const {supervisorTemplate}=await import('../src/shared/supervisorConfig')
   const {db}=workspace(),source=workspace(join(dir,'incoming')).db
@@ -269,6 +290,28 @@ describe('SQLCipher portable workspace',()=>{
   await restored.initialize()
   await restored.importBackup(restored.inspectBackup(backup),next)
   expect(listFidoCredentials(restored)).toEqual(expected)
+ })
+ it('persists remote login routes with public material and no hardware handle',async()=>{
+  const {db,vault}=workspace();await db.initialize();await db.setup(pass,5)
+  const host={...createDemo().hosts[0],protocol:'ssh' as const,auth:'key' as const,username:'operator'}
+  const algorithm='sk-ssh-ed25519@openssh.com'
+  const key=algorithm+' '+Buffer.concat([Buffer.from(algorithm),Buffer.alloc(32,2),Buffer.from('ssh:fixture')].flatMap(data=>{
+   const size=Buffer.alloc(4);size.writeUInt32BE(data.length);return [size,data]
+  })).toString('base64')
+  const mac=remoteCredential(key,host.username,'mac'),card=remoteCredential(key,host.username,'smartcard')
+  rememberFidoCredentials(db,[mac,card])
+  const ref='fido:'+mac.id
+  await expect(vault.bind({...host,username:'wrong'},ref)).rejects.toThrow('账号')
+  await expect(vault.bind(host,ref,null,['fido:'+card.id])).rejects.toThrow('备用')
+  await vault.bind(host,ref,null)
+  db.lock()
+  const restored=workspace()
+  await restored.db.initialize();await restored.db.unlock(pass)
+  expect(await restored.vault.resolve(host)).toEqual({hardware:mac,backups:[]})
+  expect(await restored.vault.resolveCredential(host,'fido:'+card.id)).toEqual({hardware:card,backups:[]})
+  expect(await restored.vault.removeHardware(mac)).toBe(true)
+  expect(await restored.vault.forHost(host)).toBeNull()
+  expect(listFidoCredentials(restored.db)).toEqual([card])
  })
  it('binds only SSH resident credentials, persists the remote account and removes bindings with the local key',async()=>{
   const {db,vault}=workspace();await db.initialize();await db.setup(pass,5)

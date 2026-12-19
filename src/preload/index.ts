@@ -61,8 +61,10 @@ const api: DesktopApi = {
     }
   },
   fido:{
+    approveLogin:id=>ipcRenderer.invoke('fido:approve-login',id),
+    saveLogin:(key,user,route)=>ipcRenderer.invoke('fido:save-login',key,user,route),
     removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),
-    manage:action=>ipcRenderer.invoke('fido:manage',action),
+    manage:(action,session)=>ipcRenderer.invoke('fido:manage',action,session),
     submitPin:(id,request)=>ipcRenderer.invoke('fido:pin',id,request),
   },
   rdp:{
@@ -141,7 +143,8 @@ const api: DesktopApi = {
     onTransfer:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:Transfer)=>callback(value);ipcRenderer.on('files:event',listener);return()=>ipcRenderer.removeListener('files:event',listener)}
   },
   ssh: {
-    create: (host,mode) => ipcRenderer.invoke('ssh:create',host,mode), connect: (id,credentials) => ipcRenderer.invoke('ssh:connect',id,credentials),
+    prepareJump:id=>ipcRenderer.invoke('ssh:prepare-jump',id),
+    create: (host,mode,via) => via===undefined?ipcRenderer.invoke('ssh:create',host,mode):ipcRenderer.invoke('ssh:create',host,mode,via), connect: (id,credentials) => ipcRenderer.invoke('ssh:connect',id,credentials),
     loginAccountAdminEnabled:id=>ipcRenderer.invoke('ssh:login-account-admin-enabled',id),
     terminalAccountRoot:id=>ipcRenderer.invoke('ssh:terminal-account-root',id),
     listAuthorizedAccountKeys:id=>ipcRenderer.invoke('ssh:list-authorized-account-keys',id),

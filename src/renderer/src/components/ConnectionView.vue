@@ -35,9 +35,10 @@ import LinuxAccountPanel from './LinuxAccountPanel.vue'
 import SnippetsPanel from './SnippetsPanel.vue'
 import { saveSnippet, snippetError, snippetsSupported, snippetsUnavailableReason } from '../snippets'
 import { notify } from '../tips'
+import {jumpCredential,jumpInput,type JumpTarget} from '../../../shared/sshJump'
 import { shortcutLabel } from '../platform'
-const props = defineProps<{ firewallTemplates?:FirewallTemplate[]; host: Host; initialCredentialId?: string; active: boolean; visible?:boolean; vaultRevision?:number; connectionTarget?:HTMLElement; sftpOnly?:boolean; saveConnection?:SaveConnection; groups?:GroupRow[] }>()
-const emit = defineEmits<{ directory:[path:string]; file:[path:string]; configFile:[path:string]; initialized:[host:Host]; openAccount:[host:Host, credentialId?:string]; close: []; state: [state: SessionState]; session:[id:string]; host:[host:Host]; protocol:[host:Host]; output:[]; focus:[] }>()
+const props = defineProps<{ via?:string; manualJump?:boolean; firewallTemplates?:FirewallTemplate[]; host: Host; initialCredentialId?: string; active: boolean; visible?:boolean; vaultRevision?:number; connectionTarget?:HTMLElement; sftpOnly?:boolean; saveConnection?:SaveConnection; groups?:GroupRow[] }>()
+const emit = defineEmits<{ jump:[target:JumpTarget,route:string]; directory:[path:string]; file:[path:string]; configFile:[path:string]; initialized:[host:Host]; openAccount:[host:Host, credentialId?:string]; close: []; state: [state: SessionState,message:string]; session:[id:string]; host:[host:Host]; protocol:[host:Host]; output:[]; focus:[] }>()
 const connectionHost=ref<Host>({...props.host,tags:[...props.host.tags]})
 const paneVisible=computed(()=>props.visible??props.active)
 const activity=createTerminalActivityDetector()
@@ -105,7 +106,7 @@ const initializedHost = ref<Host>()
 function rememberInitializedLogin(username:string,port:number,finished:boolean) {
  const previous=connectionHost.value
  initializedHost.value = {...previous,id:previous.id.replace(/^quick-/,''),username,port,auth:'key'}
- if (finished && previous.port!==port) connectionHost.value={...previous,port}
+ if (finished && previous.port!==port) {connectionHost.value={...previous,port};if(props.via)emit('host',connectionHost.value)}
  emit('initialized',initializedHost.value)
 }
 function rememberSshPort(port:number,finished:boolean) {
@@ -197,7 +198,7 @@ function setState(value:SessionState,text:string){
    focusSearchPending=false
    void refreshHistory()
  }
- emit('state',value);log.value=[...log.value.slice(-49),text]
+ command.reset();emit('state',value,text);log.value=[...log.value.slice(-49),text]
 }
 const resizeScheduler=createResizeScheduler(fitTerminal)
 function fitTerminal(){
@@ -205,6 +206,29 @@ function fitTerminal(){
  try{const dimensions=fit.proposeDimensions();if(dimensions&&Number.isFinite(dimensions.cols)&&Number.isFinite(dimensions.rows)&&(term.cols!==dimensions.cols||term.rows!==dimensions.rows))term.resize(dimensions.cols,dimensions.rows)}catch{/* Hidden windows will fit when visible. */}
 }
 async function send(data:string){if(!api||!sessionId.value||state.value!=='connected')return;const id=sessionId.value,revision=connectRevision;try{for(let i=0;i<data.length;i+=16384){if(disposed||id!==sessionId.value||state.value!=='connected')return;await api.write(id,data.slice(i,i+16384))}}catch{if(!disposed&&id===sessionId.value&&revision===connectRevision&&state.value==='connected')message.value=operationError.value='终端输入发送失败，请稍后重试'}}
+const command=jumpInput()
+let jumping=false
+async function terminalInput(data:string){
+ if(disposed || state.value!=='connected' || jumping || securityState.locked)return
+ if(!api?.prepareJump || !props.active || !paneVisible.value || term.buffer.active.type!=='normal'){
+   command.reset()
+   return send(data)
+ }
+ const buffer=term.buffer.active
+ const line=buffer.getLine(buffer.baseY+buffer.cursorY)?.translateToString(true,Math.max(0,buffer.cursorX-16),buffer.cursorX)??''
+ const target=command.read(data,/[#$%❯➜>]\s*$/.test(line),connectionHost.value.username)
+ if(!target)return send(data)
+ const id=sessionId.value
+ jumping=true
+ try{
+   const route=await api.prepareJump(id)
+   if(disposed||sessionId.value!==id||state.value!=='connected'||securityState.locked)return
+   if(!route)return await send(data)
+   emit('jump',target,route)
+ }catch(error){
+   if(!disposed&&sessionId.value===id&&!securityState.locked)notify(error instanceof Error?error.message:'无法准备 SSH 跳转','error')
+ }finally{jumping=false}
+}
 let preparingLogin=false
 let pendingLogin:ConnectionSetupRequest|undefined
 function clearLogin(request?: Credentials) {
@@ -212,6 +236,7 @@ function clearLogin(request?: Credentials) {
 }
 watch(()=>securityState.locked,locked=>{
  if(!locked)return
+ command.reset()
  sudoPin.value=''
  elevationRequest.value=null
  clearLogin(pendingLogin)
@@ -246,7 +271,7 @@ async function connect(request?:ConnectionSetupRequest){
    if(!current())return
   }
   connectionHost.value={...host,tags:[...host.tags]};emit('host',connectionHost.value)
-  const id=await api.create(JSON.parse(JSON.stringify(host)),props.sftpOnly?'sftp':'terminal')
+  const id=await api.create(JSON.parse(JSON.stringify(host)),props.sftpOnly?'sftp':'terminal',props.via)
   if(!current()){await api.close(id);return}
   sessionId.value=id;emit('session',id)
   activity.reset();if(!props.sftpOnly)term.reset();addressHighlights?.refresh()
@@ -273,7 +298,12 @@ async function loadSaved(auto=false){
   credentialError.value=''
   if(auto&&terminalReady.value&&paneVisible.value&&!autoAttempted&&!submitting.value&&state.value==='idle'){
    if(props.initialCredentialId){autoAttempted=true;await connect({host,credentialId:props.initialCredentialId,save:false})}
-   else if(saved.value){autoAttempted=true;await connect()}
+   else if(!props.manualJump && saved.value){autoAttempted=true;await connect()}
+   else if(props.via && !props.manualJump){
+    const key=jumpCredential(credentials.value,host.username)
+    autoAttempted=true
+    if(key)await connect({host:{...host,auth:'key'},credentialId:key,save:false})
+   }
   }
  }catch{if(current()){secure.value=false;saved.value=null;credentials.value=[];credentialError.value='无法读取加密凭据，请检查凭据库；可使用本次输入连接'}}
  finally{if(current())credentialsLoading.value=false}
@@ -316,7 +346,7 @@ onMounted(async()=>{
  addressHighlights=createTerminalAddressHighlighter(term,selectedTheme.value.addressColor,paneVisible.value&&!windowBlocked&&document.visibilityState==='visible')
  document.addEventListener('visibilitychange',syncWindowVisibility)
  terminalElement.value!.addEventListener('paste',paste,true)
- term.onData(data=>{void send(data)})
+ term.onData(data=>{void terminalInput(data)})
  term.onResize(({cols,rows})=>{if(api&&sessionId.value)void api.resize(sessionId.value,cols,rows).catch(()=>{})})
  term.attachCustomKeyEventHandler(e=>{if(reconnectOnEnter(e))return false;if(((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='j')||(e.ctrlKey&&e.key==='Tab'))return false;if(isTerminalSearchShortcut(e)){if(e.type==='keydown')void openSearch();return false}if(e.type==='keydown'&&(e.metaKey&&e.key.toLowerCase()==='c'||e.ctrlKey&&e.shiftKey&&e.key.toLowerCase()==='c')&&term.hasSelection()){void navigator.clipboard.writeText(term.getSelection()).catch(()=>{});return false}return true})
  // xterm pauses its renderer while the connection form hides the screen. Fitting
@@ -355,7 +385,7 @@ defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
 </script>
 <template>
 <section ref="workspaceElement" class="live-session" aria-label="SSH 连接工作区" @pointerdown.capture="requestFocus" @focusin="requestFocus">
- <Teleport :to="connectionTarget" :disabled="!connectionTarget"><ConnectionSetup v-show="!opened" v-model:credential-id="selectedCredentialId" :needs-fido-pin="needsFidoPin" @pin="submitFidoPin" :host="connectionHost" :state="state" :busy="connecting" :message="message" :logs="log" :credentials="credentials" :credentials-loading="credentialsLoading" :secure="secure" :can-save="Boolean(saveConnection)" :initial-credential-id="saved?.id" :sftp-only="sftpOnly" :groups="groups" @connect="connect" @protocol="!sftpOnly&&!connecting&&emit('protocol',$event)" @restart="restartSetup" @retry-credentials="loadSaved()" @close="$emit('close')"/></Teleport>
+ <Teleport :to="connectionTarget" :disabled="!connectionTarget"><ConnectionSetup v-show="!opened" :jump="!!via" v-model:credential-id="selectedCredentialId" :needs-fido-pin="needsFidoPin" @pin="submitFidoPin" :host="connectionHost" :state="state" :busy="connecting" :message="message" :logs="log" :credentials="credentials" :credentials-loading="credentialsLoading" :secure="secure" :can-save="Boolean(saveConnection)" :initial-credential-id="saved?.id" :sftp-only="sftpOnly" :groups="groups" @connect="connect" @protocol="!sftpOnly&&!connecting&&emit('protocol',$event)" @restart="restartSetup" @retry-credentials="loadSaved()" @close="$emit('close')"/></Teleport>
  <div v-if="!sftpOnly" v-show="opened" class="live-terminal" :style="{background:selectedTheme.colors.background}">
   <Teleport to="#terminal-title-actions"><div v-show="active&&opened" class="terminal-title-buttons"><Button v-if="state!=='connected'" variant="ghost" size="icon" aria-label="重新连接" title="重新连接" @click="reconnect"><RotateCw/></Button><Button variant="ghost" size="icon" :aria-label="toolsOpen?'收起终端工具':'展开终端工具'" :title="toolsOpen?'收起终端工具':'展开终端工具'" :aria-expanded="toolsOpen" @click="toolsOpen=!toolsOpen"><PanelRightClose v-if="toolsOpen"/><PanelRightOpen v-else/></Button></div></Teleport>
   <div class="terminal-workspace">

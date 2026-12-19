@@ -59,7 +59,7 @@ func (s *service) serial(w int, ch string, p params) (any, error) {
 		}
 		v := arg[object](p, 2)
 		if _, err := rule("serial", v); err != nil {
-			return nil, invalid
+			return nil, ruleOr(err, invalid)
 		}
 		mode := &serialio.Mode{BaudRate: number(v["baudRate"]), DataBits: number(v["dataBits"])}
 		if mode.BaudRate < 1 || mode.BaudRate > 4000000 || mode.DataBits < 5 || mode.DataBits > 8 {

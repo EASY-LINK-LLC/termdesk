@@ -18,6 +18,7 @@ $arguments = @(
     '/reference:System.dll', '/reference:System.Core.dll', '/reference:Microsoft.CSharp.dll',
     '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.Web.Extensions.dll',
     (Join-Path $PSScriptRoot 'RdpHost.cs'),
+    (Join-Path $PSScriptRoot 'RdpControlVersions.cs'),
     (Join-Path $PSScriptRoot 'DisplaySize.cs'),
     (Join-Path $PSScriptRoot 'ClipboardSync.cs'),
     (Join-Path $PSScriptRoot 'ClipboardFiles.cs')

@@ -1,6 +1,6 @@
 const { extractFile, listPackage } = require('@electron/asar')
 const { join } = require('node:path')
-const { statSync } = require('node:fs')
+const { statSync, readFileSync } = require('node:fs')
 const packWindowsFido = require('./pack-windows-fido.cjs')
 
 module.exports = async function verifyDesktopPackage(context) {
@@ -14,6 +14,15 @@ module.exports = async function verifyDesktopPackage(context) {
   // ASAR splits internal directories using the build host's path separator.
   const archive = join(resources, 'app.asar')
   const main = extractFile(archive, join('out', 'main', 'index.js'))
+  // Vitest can synthesize CommonJS named exports that native ESM cannot link.
+  // Check the final main-process imports before producing either installer.
+  const ssh2 = await import('ssh2')
+  for (const [, names] of main.toString().matchAll(/\bimport\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*['"]ssh2['"]/g)) {
+    for (const binding of names.split(',')) {
+      const name = binding.trim().split(/\s+as\s+/)[0]
+      if (name && !Object.hasOwn(ssh2, name)) throw new Error('主进程引用了 ssh2 不支持的命名导出 ' + name)
+    }
+  }
   if (main.includes('openapi-la.global.test.com') || main.includes('vmrackDev = true')) {
     throw new Error('安装包包含 VMRack 测试环境，请停止开发进程并重新执行生产构建。')
   }
@@ -32,6 +41,18 @@ module.exports = async function verifyDesktopPackage(context) {
   }
   if (!windows) return
   if (!main.includes('termdesk-yubikey.exe')) throw new Error('Windows 主进程未接入 YubiKey 服务。')
+  const root = context.packager.projectDir
+  for (const [source, name] of [
+    ['native/windows/out/termdesk-rdp-host.exe', 'termdesk-rdp-host.exe'],
+    ['file-plugin/TermDeskFiles.exe', 'TermDeskFiles.exe']
+  ]) {
+    const current = readFileSync(join(root, 'prototypes/rdp', source))
+    if (!current.equals(readFileSync(join(resources, 'rdp', name)))) throw new Error('安装包中的 RDP 组件与本次编译不一致：' + name)
+  }
+  for (const name of paths.filter(p => /^\/prototypes\/rdp\/[^/]+\.cjs$/.test(p) || /^\/out\/.+\.(?:[cm]?js|css|html)$/.test(p))) {
+    const path = join(...name.slice(1).split('/'))
+    if (!extractFile(archive, path).equals(readFileSync(join(root, path)))) throw new Error('打包期间构建文件发生变化，请重新打包：' + name)
+  }
   await packWindowsFido(context)
   for (const name of ['fido2/termdesk-yubikey.exe', 'fido2/windows_reader.py', 'rdp/termdesk-rdp-host.exe']) {
     const file = statSync(join(resources, name))

@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -20,6 +20,8 @@ import (
 )
 
 type connection struct {
+	parent        *connection
+	route         string
 	hardwareLogin bool
 	sessionState
 	forward         *elevationAgent
@@ -66,6 +68,11 @@ func (s *service) closeSSH(id string) {
 		return
 	}
 	delete(s.sessions, id)
+	for childID, child := range s.sessions {
+		if child.parent == c {
+			s.closeSSH(childID)
+		}
+	}
 	c.cancel()
 	c.flow.Broadcast()
 	for _, t := range s.transfers {
@@ -80,7 +87,7 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 	if ch == "ssh:create" {
 		h, err := validHost(arg[object](p, 0))
 		if err != nil || h["protocol"] == "serial" || h["protocol"] == "rdp" {
-			return nil, errors.New("请选择 SSH 主机")
+			return nil, ruleOr(err, errors.New("请选择 SSH 主机"))
 		}
 		if len(s.sessions) >= 128 {
 			return nil, errors.New("最多同时保留 128 个 SSH 会话，请先关闭不需要的标签")
@@ -99,8 +106,17 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 			return nil, invalid
 		}
 		id = uniqueID()
-		ctx, cancel := context.WithCancel(s.ctx)
-		s.sessions[id] = &connection{s: s, w: w, id: id, host: h, mode: mode, ctx: ctx, cancel: cancel, flow: sync.NewCond(&s.mu), cols: 100, rows: 30, input: make(chan []byte, 64)}
+		if len(p) > 2 && param(p, 2) == "" {
+			return nil, invalid
+		}
+		c, err := s.newSSH(w, id, h, mode, param(p, 2))
+		if err != nil {
+			return nil, err
+		}
+		c.flow = sync.NewCond(&s.mu)
+		c.cols, c.rows = 100, 30
+		c.input = make(chan []byte, 64)
+		s.sessions[id] = c
 		return id, nil
 	}
 	c := s.sessions[id]
@@ -108,6 +124,8 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 		return nil, errors.New("会话已结束")
 	}
 	switch ch {
+	case "ssh:prepare-jump":
+		return c.prepareJump()
 	case "ssh:connect":
 		if c.state != "" {
 			return nil, invalid
@@ -209,11 +227,15 @@ func (c *connection) trust(address string, key ssh.PublicKey) error {
 	old := str(hosts[address])
 	c.status("verifying", "正在校验服务器指纹")
 	if old != fp {
-		msg := "首次连接 " + address
+		label := address
+		if c.parent != nil {
+			label = str(c.host["username"]) + "@" + sshAddress(str(c.host["address"]), number(c.host["port"])) + "（经 " + str(c.parent.host["name"]) + "）"
+		}
+		msg := "首次连接 " + label
 		detail := "服务器指纹：\n" + fp
 		accept := "信任并连接"
 		if old != "" {
-			msg = "服务器指纹发生变化：" + address
+			msg = "服务器指纹发生变化：" + label
 			accept = "更新信任并连接"
 			detail = "原指纹：\n" + old + "\n\n新指纹：\n" + fp
 		}
@@ -237,26 +259,34 @@ func (c *connection) trust(address string, key ssh.PublicKey) error {
 var errTrustCancelled = errors.New("已取消服务器身份确认")
 
 func sshDialMessage(err error) string {
-	var dns *net.DNSError
-	var network net.Error
-	switch {
-	case errors.Is(err, syscall.ECONNREFUSED):
+	switch networkResult(err, runtime.GOOS) {
+	case loginRefused:
 		return "连接被拒绝，请检查地址、端口和 SSH 服务"
-	case errors.As(err, &network) && network.Timeout():
+	case loginDialTimeout:
 		return "连接超时，请检查网络和防火墙"
-	case errors.As(err, &dns):
+	case loginDNS:
 		return "无法解析主机地址"
+	case loginUnreachable:
+		return "无法到达 SSH 服务器，请检查网络和路由"
 	}
 	return "SSH 连接失败，请检查网络、认证信息或私钥格式"
 }
+func sshAddress(host string, port int) string {
+	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
+}
+
 func (c *connection) connect(auth object) {
 	s := c.s
-	host := strings.Trim(str(c.host["address"]), "[]")
+	host := str(c.host["address"])
 	port := number(c.host["port"])
-	address := net.JoinHostPort(host, strconv.Itoa(port))
+	address := sshAddress(host, port)
 	endpoint := fmt.Sprintf("[%s]:%d", strings.ToLower(str(c.host["address"])), port)
+	if c.parent != nil {
+		endpoint += " via " + sshAddress(str(c.parent.host["address"]), number(c.parent.host["port"])) + " (" + c.route + ")"
+	}
 	var pinned []byte
-	cfg := &ssh.ClientConfig{User: str(c.host["username"]), HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
+	var progress loginProgress
+	cfg := &ssh.ClientConfig{User: str(c.host["username"]), AuthCallback: progress.observe, HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
 		if pinned != nil {
 			if bytes.Equal(pinned, k.Marshal()) {
 				return nil
@@ -292,11 +322,29 @@ func (c *connection) connect(auth object) {
 		defer clear(pass)
 	}
 	auth = nil
-	timer := time.AfterFunc(120*time.Second, func() { c.fail("连接超时，请检查网络和防火墙") })
+	timer := time.AfterFunc(120*time.Second, func() {
+		s.mu.Lock()
+		state, waiting := c.state, c.waitingForKey()
+		s.mu.Unlock()
+		switch {
+		case waiting:
+			c.fail("等待 YubiKey 确认超时，请重试")
+		case state == "authenticating":
+			c.fail("SSH 认证超时，请检查服务器响应及授权状态")
+		case state == "verifying":
+			c.fail("等待服务器身份确认超时")
+		default:
+			c.fail("连接超时，请检查网络和防火墙")
+		}
+	})
 	defer timer.Stop()
-	raw, err := (&net.Dialer{KeepAlive: 15 * time.Second}).DialContext(c.ctx, "tcp", address)
+	raw, err := c.dial(c.ctx, address)
 	if err != nil {
-		c.fail(sshDialMessage(err))
+		if c.parent != nil {
+			c.fail("上一跳无法连接目标，请检查目标地址、端口和 SSH TCP 转发权限")
+		} else {
+			c.fail(sshDialMessage(err))
+		}
 		return
 	}
 	defer raw.Close()
@@ -308,14 +356,8 @@ func (c *connection) connect(auth object) {
 	if err != nil {
 		if errors.Is(err, errTrustCancelled) {
 			c.fail(errTrustCancelled.Error())
-		} else if pinned == nil {
-			c.fail("服务器身份未确认或 SSH 协商失败")
-		} else if login.failure != nil {
-			c.fail(login.failure.Error())
-		} else if c.hardwareLogin {
-			c.fail("服务器未接受 YubiKey 公钥，请检查登录账号和 authorized_keys")
 		} else {
-			c.fail("认证失败，请检查用户名、密码或私钥")
+			c.fail(progress.connectionMessage(c.ctx, err, &login, c.hardwareLogin || c.host["auth"] == "key"))
 		}
 		return
 	}

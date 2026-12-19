@@ -12,7 +12,6 @@ import (
 	"maps"
 	"net"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -121,7 +120,7 @@ func (c *connection) actions(ch string, p params) (any, error) {
 	}
 	if kind == "account" {
 		for _, other := range s.sessions {
-			if other != c && (other.jobs["account"] != nil || len(other.accountPending) > 0) && other.host["address"] == c.host["address"] && other.host["port"] == c.host["port"] {
+			if other != c && other.route == c.route && (other.jobs["account"] != nil || len(other.accountPending) > 0) && other.host["address"] == c.host["address"] && other.host["port"] == c.host["port"] {
 				return nil, errors.New("请先完成该服务器的账户操作")
 			}
 		}
@@ -136,14 +135,15 @@ func (c *connection) actions(ch string, p params) (any, error) {
 	if c.migrated > 0 {
 		host["port"] = c.migrated
 	}
-	args := object{"action": "actions", "pending": c.accountPending, "migrated": c.migrated, "actionName": ch, "kind": kind, "host": host, "input": arg[any](p, 2), "params": p[1:], "verified": c.verified, "logs": c.logs}
+	values, missing := p[1:].ruleArgs()
+	args := object{"action": "actions", "pending": c.accountPending, "migrated": c.migrated, "actionName": ch, "kind": kind, "host": host, "input": arg[any](p, 2), "params": values, "missing": missing, "verified": c.verified, "logs": c.logs}
 	if ch == "ssh:configure-login-account" {
-		ids := arg[[]any](p, 2)
-		if len(p) < 4 || len(ids) > 512 || len(ids) == 0 && len(list(arg[object](p, 4)["remove"])) == 0 || !bytes.Equal(p[3], encode(arg[bool](p, 3))) || param(p, 1) != c.host["username"] {
-			return nil, invalid
+		ids := arg[[]string](p, 2)
+		if len(p) < 4 || ids == nil || len(ids) > 512 || len(ids) == 0 && len(list(arg[object](p, 4)["remove"])) == 0 || !bytes.Equal(p[3], encode(arg[bool](p, 3))) {
+			return nil, errors.New("请核对当前账户和所选公钥")
 		}
-		if ids == nil {
-			return nil, invalid
+		if param(p, 1) != c.host["username"] {
+			return nil, errors.New("请在当前 SSH 登录账号的终端配置已有账户")
 		}
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -163,8 +163,14 @@ func (c *connection) actions(ch string, p params) (any, error) {
 			c.scan = nil
 		}
 	}
-	if err != nil || ctx.Err() != nil {
-		return nil, errors.New("操作未能确认完成，请检查终端状态和权限后刷新")
+	if ctx.Err() != nil {
+		if c.ctx.Err() != nil {
+			return nil, errors.New("终端已断开，请重新连接")
+		}
+		return nil, errors.New("操作已取消")
+	}
+	if err != nil {
+		return nil, ruleOr(err, errors.New("操作未能确认完成，请检查终端状态和权限后刷新"))
 	}
 	var answer struct{ Result, Logs, Pending json.RawMessage }
 	if json.Unmarshal(raw, &answer) != nil {
@@ -315,8 +321,14 @@ func (w outputWriter) Write(p []byte) (int, error) {
 func (c *connection) verifyConnection(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	addr := net.JoinHostPort(str(c.host["address"]), strconv.Itoa(number(c.host["port"])))
-	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	c.s.mu.Lock()
+	port := number(c.host["port"])
+	if c.migrated > 0 {
+		port = c.migrated
+	}
+	c.s.mu.Unlock()
+	addr := sshAddress(str(c.host["address"]), port)
+	raw, err := c.dial(ctx, addr)
 	if err != nil {
 		return false
 	}

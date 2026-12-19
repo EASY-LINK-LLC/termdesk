@@ -5,6 +5,7 @@ import {resolve} from 'node:path'
 import {readFileSync,writeFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 const cwd=fileURLToPath(new URL('.',import.meta.url))
+const messages=new Set()
 await build({
  absWorkingDir:cwd,entryPoints:['rules.ts'],bundle:true,format:'iife',globalName:'rules',
  outfile:'assets/rules.js',target:'es2020',minify:true,define:{__VMRACK_DEV__:'false','import.meta.url':'""'},
@@ -31,9 +32,44 @@ await build({
   })
   b.onResolve({filter:/^(node:|\.\/rdpGateway$)/},a=>({path:resolve(cwd,'rules-api.ts')}))
   b.onResolve({filter:/\?raw$/},a=>({path:resolve(a.resolveDir,a.path.slice(0,-4)),namespace:'source'}))
-  b.onLoad({filter:/.*/,namespace:'source'},a=>({contents:readFileSync(a.path,'utf8'),loader:'text'}))
+  b.onLoad({filter:/.*/,namespace:'source'},a=>{
+   const contents=readFileSync(a.path,'utf8')
+   // Remote tools return JSON. Accept fixed errors present in our shipped
+   // Python sources, never a remote traceback or an interpolated value.
+   if(a.path.endsWith('.py')){
+    for(const [,text] of contents.matchAll(/raise ValueError\(["']([^"'\\\r\n]{1,180})["']\)/g)){
+     if(/[\u3400-\u9fff]/.test(text))messages.add(text)
+    }
+   }
+   return {contents,loader:'text'}
+  })
  }}]
 })
+
+// Allow only complete, local text literals from the shipped rules. A remote
+// response, a parser exception and a stack trace must never become UI text.
+const bundle=ts.createSourceFile('rules.js',readFileSync(resolve(cwd,'assets/rules.js'),'utf8'),ts.ScriptTarget.Latest)
+function collectMessages(node){
+ // Error constructors, shared constants and numeric exit-code tables. Nested
+ // templates and concatenated server text are not complete messages.
+ if(ts.isNewExpression(node) || (ts.isCallExpression(node) && node.expression.getText(bundle)==='Error')
+    || ts.isVariableDeclaration(node) || (ts.isPropertyAssignment(node) && ts.isNumericLiteral(node.name))){
+  const value=node.arguments?.[0]??node.initializer
+  if(value)collectLiteral(value)
+ }
+ ts.forEachChild(node,collectMessages)
+}
+function collectLiteral(value){
+ if(ts.isConditionalExpression(value)){
+  collectLiteral(value.whenTrue)
+  collectLiteral(value.whenFalse)
+ }else if(ts.isBinaryExpression(value) && [ts.SyntaxKind.BarBarToken,ts.SyntaxKind.QuestionQuestionToken].includes(value.operatorToken.kind)){
+  collectLiteral(value.right)
+ }else if(ts.isStringLiteralLike(value) && value.text.length<=180 && /[\u3400-\u9fff]/.test(value.text)
+    && !/[\x00-\x1f\x7f]/.test(value.text))messages.add(value.text)
+}
+collectMessages(bundle)
+writeFileSync(resolve(cwd,'assets/rule-errors.json'),JSON.stringify([...messages].sort()))
 
 // Extract only data literals. Keep the Electron diagnostics vocabulary without
 // importing Electron, running a second host, or passing helper text to Vue.

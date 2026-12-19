@@ -320,7 +320,7 @@ namespace TermDesk.RdpPrototype
             finally { Marshal.Release(instance); }
         }
 
-        internal bool Extended(string property, bool value)
+        internal bool Extended(string property, object value)
         {
             IntPtr instance = IntPtr.Zero, name = IntPtr.Zero, variant = IntPtr.Zero;
             try
@@ -446,7 +446,7 @@ namespace TermDesk.RdpPrototype
     {
         private ConnectionPointCookie cookie;
         internal RdpEvents Sink;
-        internal RdpControl() : base("A0C63C30-F08D-4AB4-907C-34905D770C7D") { }
+        internal RdpControl(string classId) : base(classId) { }
         internal object Ocx { get { return GetOcx(); } }
         protected override void CreateSink() { base.CreateSink(); cookie = new ConnectionPointCookie(GetOcx(), Sink, typeof(IRdpEvents)); }
         protected override void DetachSink() { if (cookie != null) { cookie.Disconnect(); cookie = null; } base.DetachSink(); }
@@ -496,9 +496,37 @@ namespace TermDesk.RdpPrototype
         private Rectangle requestedBounds;
         private bool startupCovered, shown;
         private DisplaySize requestedDisplay;
+        private bool useLogicalSize;
 
         private long lastActivity = -500;
         private readonly DisplayResize displayResize = new DisplayResize();
+
+        // Only activation may fall back. Never retry configuration, credential
+        // submission, certificate decisions or Connect with another control.
+        private RdpControl ActivateDesktop(string classId)
+        {
+            RdpControl candidate = new RdpControl(classId);
+            try
+            {
+                candidate.Dock = DockStyle.None;
+                candidate.Enabled = false;
+                candidate.ImeMode = ImeMode.NoControl;
+                candidate.Sink = new RdpEvents(this);
+                System.ComponentModel.ISupportInitialize init = candidate;
+                init.BeginInit();
+                Controls.Add(candidate);
+                init.EndInit();
+                if (candidate.Handle == IntPtr.Zero) throw new NativeFailure("unavailable-activex-window");
+                return candidate;
+            }
+            catch
+            {
+                // EndInit may fail after the child has already been attached.
+                // Dispose detaches the child and releases its ActiveX event sink.
+                candidate.Dispose();
+                throw;
+            }
+        }
 
         internal HostForm(IntPtr parent, Dictionary<string, object> packet)
         {
@@ -506,14 +534,12 @@ namespace TermDesk.RdpPrototype
             FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.FromArgb(19, 20, 29);
             ImeMode = ImeMode.NoControl;
-            desktop = new RdpControl { Dock = DockStyle.None, Enabled = false, ImeMode = ImeMode.NoControl };
-            desktop.Sink = new RdpEvents(this);
-            ((System.ComponentModel.ISupportInitialize)desktop).BeginInit();
-            Controls.Add(desktop);
-            ((System.ComponentModel.ISupportInitialize)desktop).EndInit();
+            int controlVersion;
+            desktop = RdpControlVersions.TryCreate<RdpControl>(ActivateDesktop, out controlVersion);
+            if (desktop == null) throw new NativeFailure("unavailable-activex-versions");
+            Wire.Send(new { type = "metrics", rdpControlVersion = controlVersion });
             CreateControl();
             Native.BindOwner(Handle, parentWindow);
-            if (desktop.Handle == IntPtr.Zero) throw new NativeFailure("unavailable-activex-window");
             // The viewport and owner must use the same physical pixel coordinates.
             if (!Native.AreDpiAwarenessContextsEqual(Native.GetWindowDpiAwarenessContext(Handle), Native.GetWindowDpiAwarenessContext(parent))) throw new NativeFailure("unavailable-dpi-context");
             native = new ComVtable(desktop.Ocx);
@@ -691,7 +717,9 @@ namespace TermDesk.RdpPrototype
                 {
                     requestedDisplay = DisplaySize.FromViewport(
                         value.ContainsKey("displayWidth") ? Wire.Integer(value, "displayWidth", 1, 8192) : rectangle.Width,
-                        value.ContainsKey("displayHeight") ? Wire.Integer(value, "displayHeight", 1, 8192) : rectangle.Height);
+                        value.ContainsKey("displayHeight") ? Wire.Integer(value, "displayHeight", 1, 8192) : rectangle.Height,
+                        value.ContainsKey("displayScale") ? Wire.Integer(value, "displayScale", 100, 500) : 100);
+                    if (useLogicalSize) requestedDisplay = requestedDisplay.LogicalSize();
                 }
                 if (!visible || !focus) { resumeOnFocus = false; PauseClipboard("hidden"); ReleaseInput(); }
                 if (closing) return;
@@ -1039,11 +1067,15 @@ namespace TermDesk.RdpPrototype
                 started = true; Wire.State("connecting", "starting");
                 try
                 {
+                    // If DPI negotiation is unavailable, SmartSizing can fit a
+                    // logical-sized desktop without changing the physical HWND.
+                    useLogicalSize = !requestedDisplay.SetInitialScale(native.Extended);
+                    if (useLogicalSize) requestedDisplay = requestedDisplay.LogicalSize();
                     DisplaySize size = requestedDisplay;
                     dynamic control = desktop.Ocx;
                     control.DesktopWidth = size.Width; control.DesktopHeight = size.Height;
                     displayResize.Reset(size);
-                    Wire.Send(new { type = "metrics", desktopWidth = size.Width, desktopHeight = size.Height, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height });
+                    Wire.Send(new { type = "metrics", desktopWidth = size.Width, desktopHeight = size.Height, requestedDesktopScale = size.DesktopScale, logicalSizeFallback = useLogicalSize, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height });
                     // Let the control initialize its native clipboard listener
                     // during negotiation, only with an exclusive foreground grant.
                     UpdateClipboard();
@@ -1059,13 +1091,11 @@ namespace TermDesk.RdpPrototype
             try
             {
                 dynamic control = desktop.Ocx;
-                uint physicalWidth = (uint)Math.Max(10, Math.Round(size.Width * 25.4 / 96.0));
-                uint physicalHeight = (uint)Math.Max(10, Math.Round(size.Height * 25.4 / 96.0));
-                control.UpdateSessionDisplaySettings((uint)size.Width, (uint)size.Height, physicalWidth, physicalHeight, (uint)0, (uint)100, (uint)100);
+                control.UpdateSessionDisplaySettings((uint)size.Width, (uint)size.Height, size.PhysicalWidth, size.PhysicalHeight, 0u, (uint)size.DesktopScale, size.DeviceScale);
                 accepted = true;
             }
             catch { /* Unsupported server/control: keep local fitting; never reconnect. */ }
-            Wire.Send(new { type = "metrics", requestedDesktopWidth = size.Width, requestedDesktopHeight = size.Height, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height, displayUpdateAccepted = accepted });
+            Wire.Send(new { type = "metrics", requestedDesktopWidth = size.Width, requestedDesktopHeight = size.Height, requestedDesktopScale = size.DesktopScale, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height, displayUpdateAccepted = accepted });
         }
 
         private void ReportCapture()

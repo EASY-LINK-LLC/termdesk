@@ -63,6 +63,8 @@ TermDesk 是适用于 macOS 和 Windows 的本地桌面客户端。你可以在�
 
 ## 启动
 
+从 0.2.16 起，Windows 和 macOS 桌面版使用 Electron + Node.js。Windows 自带 Chromium，无需安装 WebView2。由 0.2.14 或 0.2.15 切换时，请先备份工作区并退出旧版，使用原系统账号启动后按原方式解锁。
+
 如需从源码启动，在项目根目录运行以下命令。macOS 也可双击 `start-termdesk.command`。
 
 ```sh

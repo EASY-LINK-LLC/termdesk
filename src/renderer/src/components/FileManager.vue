@@ -204,7 +204,8 @@ function receiveTransfer(value:Transfer){
 onMounted(async()=>{if(!api)return;stop=api.onTransfer(receiveTransfer);try{const values=await api.transfers();if(!disposed){const received=new Set(transfers.value.map(task=>task.id));for(const task of values)if(!received.has(task.id))meter.observe(task);transfers.value=[...new Map([...values,...transfers.value].map(value=>[value.id,value])).values()];progressTime.value=performance.now()}}catch(error){report('right',error)}})
 onMounted(()=>{stopNative=api?.onNativeDrag?.(receiveNativeDrag)||(()=>{});nativeDragAvailable.value=api?.nativeDragAvailable?.()===true;document.addEventListener('dragend',htmlDragEnd);document.addEventListener('drop',clearDrag);document.addEventListener('keydown',cancelDragKey,true);window.addEventListener('blur',blurDrag)})
 onBeforeUnmount(()=>{disposed=true;if(progressTimer!==undefined)clearInterval(progressTimer);meter.clear();for(const token of nativeDrags.keys())api?.cancelRemoteDrag(token);nativeDrags.clear();stop();stopNative();clearDrag();document.removeEventListener('dragend',htmlDragEnd);document.removeEventListener('drop',clearDrag);document.removeEventListener('keydown',cancelDragKey,true);window.removeEventListener('blur',blurDrag)})
-defineExpose({selectRemote,selectLocal,prepareConnection,retireSession})
+function isEmpty(side:FilePaneId){return endpoints[side].kind==='empty'&&!props.connecting?.[side]&&!props.rdpPanes?.[side]}
+defineExpose({selectRemote,selectLocal,prepareConnection,retireSession,isEmpty})
 </script>
 <template>
 <section class="sftp-workspace" aria-label="SFTP 文件管理">

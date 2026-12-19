@@ -76,24 +76,11 @@ func (s *service) vault() (object, error) {
 	return s.read(vaultDoc, object{"version": 1, "entries": []any{}, "bindings": []any{}})
 }
 
-// Preserve omitted JS arguments. In particular, an absent expected binding
-// accepts any current binding, whereas null explicitly expects no binding.
 func (s *service) runStore(w int, channel string, p params) (json.RawMessage, error) {
 	if s.key == nil || s.db == nil || s.windows[w] == nil {
 		return nil, locked
 	}
-	args := make(params, len(p))
-	var missing []int
-	for i, v := range p {
-		if len(v) == 0 {
-			missing = append(missing, i)
-			v = encode(nil)
-		}
-		args[i] = v
-	}
-	if missing == nil {
-		missing = []int{}
-	}
+	args, missing := p.ruleArgs()
 	var docs map[string]sealed
 	if json.Unmarshal(s.db.Documents, &docs) != nil {
 		return nil, dbError
@@ -162,19 +149,15 @@ func (s *service) runStore(w int, channel string, p params) (json.RawMessage, er
 		})
 	})
 	if err != nil {
-		return nil, err
+		return nil, ruleOr(err, errors.New("数据格式无效或不符合当前操作规则"))
 	}
 	defer clear(raw)
 	var outcome struct {
 		Changes map[string]string
 		Value   json.RawMessage
-		Error   string
 	}
 	if json.Unmarshal(raw, &outcome) != nil {
 		return nil, invalid
-	}
-	if outcome.Error != "" {
-		return nil, errors.New(outcome.Error)
 	}
 	if len(outcome.Changes) > 0 {
 		changes := map[string]json.RawMessage{}

@@ -78,6 +78,44 @@ test('text synchronization is active-only, waits for publication and does not ec
   assert.equal(JSON.stringify(f.events).includes('remote fixture'), false)
 })
 
+test('returning to an RDP window diagnoses background sync without a transfer alert', async t => {
+  const f = await fixture(t)
+  f.setText('x'.repeat(4097))
+  for (let n = 0; n < 3; n++) {
+    f.controller.activate(null)
+    f.controller.activate(f.session)
+    await f.controller.poll()
+  }
+  assert.deepEqual(f.events.map(e => [e.type, e.code]), [['clipboard-diagnostic', 'clipboard-invalid-data']])
+  await f.controller.observe(f.session, {type:'clipboard-error', code:'clipboard-read-failed'})
+  assert.equal(f.events.at(-1).type, 'clipboard-diagnostic')
+  await assert.rejects(f.controller.toRemote(f.session), /clipboard-invalid-data/)
+  f.setText('ok')
+  await f.controller.copyIntent(f.session)
+  await f.controller.observe(f.session, {type:'clipboard-error', code:'clipboard-read-failed'})
+  assert.equal(f.events.at(-1).type, 'clipboard-error')
+  const next = f.controller.poll()
+  const sent = await packet(f, 'clipboard-set')
+  await f.controller.observe(f.session, {type:'clipboard-published', generation:sent.generation, success:true})
+  await next
+  assert.equal(sent.text,'ok')
+})
+
+test('a passive format error during a focus change leaves an explicit download intact', async t => {
+  const f = await fixture(t)
+  await metadata(f)
+  const transfer = f.controller.materialize(f.session)
+  const request = await packet(f, 'clipboard-files-request')
+  f.controller.activate(null)
+  f.controller.activate(f.session)
+  for (const code of ['clipboard-read-failed', 'clipboard-invalid-text', 'clipboard-invalid-files']) {
+    await f.controller.observe(f.session, { type: 'clipboard-error', code })
+    assert.equal(f.events.at(-1).type, 'clipboard-diagnostic')
+  }
+  const filename = await finishFile(f, request)
+  assert.deepEqual(await transfer, [filename])
+})
+
 test('oversized, NUL and unpaired-surrogate text is rejected without clipboard writes', async t => {
   const f = await fixture(t)
   for (const text of ['x'.repeat(4097), 'a\0b', '\ud800', '\udc00']) {

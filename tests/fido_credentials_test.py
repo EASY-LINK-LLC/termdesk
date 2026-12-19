@@ -89,6 +89,22 @@ class DeviceCredentialsTest(unittest.TestCase):
         self.reader.enumerate_creds.return_value = [{fido.R.CREDENTIAL_ID: {"id": handles[1]}}]
         self.assertEqual(fido.manage(self.ctap, dict(request, pin="test-only")), {"matched": candidates[1]["id"]})
 
+    def test_mac_login_requires_a_matching_resident_key_and_local_pin(self):
+        request = dict(action="login", publicKey="fixture-public", pin="test-only", challenge="fixture")
+        entry = dict(publicKey="fixture-public", handle="fixture-ref", application="ssh:demo")
+        with patch.object(fido, "credential_list", return_value={"entries": [entry]}), patch.object(fido, "sign_ssh") as sign:
+            with self.assertRaises(fido.UserError):
+                fido.manage(self.ctap, dict(request, publicKey="other"), 15)
+            sign.assert_not_called()
+            fido.manage(self.ctap, request, 15)
+            sign.assert_called_once_with(self.ctap, {**entry, "pin": "test-only", "challenge": "fixture"})
+
+    def test_card_login_refuses_pin_before_touching_a_reader(self):
+        with patch.object(sys, "platform", "win32"), ExitStack() as stack:
+            with self.assertRaises(fido.UserError):
+                fido.card_login(stack, dict(action="card-login", publicKey="test", application="ssh:test",
+                                             id="test", handle="test", challenge="test", pin="not-allowed"))
+
     def test_serial_selects_bound_backup_without_probing(self):
         request = {"action": "match", "candidates": [
             {"id": "primary", "deviceSerial": 11}, {"id": "backup", "deviceSerial": 22}]}

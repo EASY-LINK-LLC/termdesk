@@ -43,13 +43,14 @@ export function formatFilePermissions(value:unknown,type:FileItem['kind']):strin
 }
 function callback<T>(work:(done:(error:Error|undefined|null,result:T)=>void)=>void):Promise<T>{return new Promise((yes,no)=>{work((error,result)=>error?no(error):yes(result))})}
 function operation(work:(done:(error?:Error|null)=>void)=>void):Promise<void>{return new Promise((yes,no)=>work(error=>error?no(error):yes()))}
-const message=(error:unknown)=>{const code=(error as {code?:string|number})?.code;return code===3||code==='EACCES'?'没有权限':code===2||code==='ENOENT'?'文件或目录不存在':code==='ENOSPC'?'本地磁盘空间不足':code===8?'服务器不支持此操作，原文件未被覆盖':'文件操作失败，请检查连接、权限或同名文件'}
+const disconnected=(error:unknown,code:unknown)=>code===6||code===7||code==='ECONNRESET'||code==='EPIPE'||(error instanceof Error&&error.message==='No response from server')
+const message=(error:unknown)=>{const code=(error as {code?:string|number})?.code;return disconnected(error,code)?'SFTP 连接已断开，请重新连接':code===3||code==='EACCES'||code==='EPERM'?'没有权限':code===2||code==='ENOENT'?'文件或目录不存在':code==='ENOSPC'?'本地磁盘空间不足':code===8?'服务器不支持此操作，原文件未被覆盖':'文件操作失败，请检查连接、权限或同名文件'}
 function directoryReadError(path:string,error:unknown):Error{
  const code=(error as {code?:unknown}|null)?.code
  let reason:string
  if(code===3||code==='EACCES'||code==='EPERM')reason='没有列出此目录的权限'
  else if(code===2||code==='ENOENT')reason='目录不存在'
- else if(code===6||code===7||code==='ECONNRESET'||code==='EPIPE'||(error instanceof Error&&error.message==='No response from server'))reason='SFTP 连接已断开，请重新连接'
+ else if(disconnected(error,code))reason='SFTP 连接已断开，请重新连接'
  else if(code==='ENOTDIR')reason='目标不是目录'
  else reason=typeof code==='number'?'服务器返回 SFTP 状态码 '+code:'服务器未能读取目录'
  return new Error('无法打开 '+path+'：'+reason)
@@ -157,8 +158,9 @@ export class FileService {
   try{const attrs=await callback<Stats>(done=>s.lstat(path,done));if(attrs.isSymbolicLink())throw new Error('不能修改符号链接权限');if(!attrs.isFile()&&!attrs.isDirectory())throw new Error('仅支持修改普通文件或目录权限')
    if(!await this.confirm('更改远程权限？',`${target||'SSH 会话 '+session}\n${path}\n权限：${mode.toString(8).padStart(4,'0')}`))return false
    const current=await callback<Stats>(done=>s.lstat(path,done));if(current.isSymbolicLink())throw new Error('不能修改符号链接权限');if(!current.isFile()&&!current.isDirectory())throw new Error('仅支持修改普通文件或目录权限')
+   if(current.isFile()!==attrs.isFile())throw new Error('目标类型已变化，请刷新后重试')
    await operation(done=>s.chmod(path,mode,done));return true
-  }catch(error){throw new Error(error instanceof Error&&/符号链接|普通文件/.test(error.message)?error.message:message(error))}
+  }catch(error){throw new Error(error instanceof Error&&/符号链接|普通文件|目标类型已变化/.test(error.message)?error.message:message(error))}
  }
  async previewText(session:string,path:string):Promise<string>{
   const limit=1024*1024

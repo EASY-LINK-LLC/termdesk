@@ -1,14 +1,12 @@
 # 桌面打包与平台验收
 
-## 0.2.14 Go/Wails 构建与发布
+## Electron 构建与发布
 
-本地使用 [Go/Wails 构建和验收步骤](../prototypes/wails/README.md)。Mac ZIP、DMG 和 Windows 安装器、安装器 ZIP 分别输出到 `release/mac/0.2.14/`、`release/win/0.2.14/`。本地文件可通过对应目录的 `SHA256SUMS.txt` 核对。Mac 使用临时签名，Windows 未签名。
+从 0.2.16 起，Windows x64 和 macOS ARM64 统一使用 Electron、Node.js 和原有 Vue 界面。Windows 主窗口和 VMRack 登录窗口都使用随包的 Chromium，无需 WebView2。Windows YubiKey 服务仍用 Go 构建，RDP 助手仍需要 .NET Framework 4.8。
 
-推送 main 会触发两个平台的 Go/Wails 构建。推送与 package.json 版本匹配的 v 标签会再次构建，并在两端成功后发布 GitHub Release。发布附件为 Mac 应用 ZIP 和 Windows 安装器 ZIP，说明取自 [v0.2.14](releases/v0.2.14.md)。CI 独立构建的文件以 Release 上的摘要为准。
+推送 main 或 master 触发两个平台的 Electron 构建。与 package.json 版本一致的 v 标签会触发构建，两个 ZIP 校验通过后才发布 GitHub Release。[桌面工作流](../.github/workflows/desktop-build.yml)保留版本和压缩包内容检查。Windows ZIP 只包含安装程序。
 
-## Electron 构建
-
-保留原有 Electron 打包命令，供旧版维护和界面对照使用。
+[Go/Wails 原型](../prototypes/wails/README.md)保留用于历史对照与工作区互通测试。切换前请备份数据库并退出其他版本，两套客户端共用原工作区，但进程锁彼此独立。验证互通时可将 `TERMDESK_WAILS_TEST_RESOURCES` 设为旧版 Mac 解包后的 `TermDesk.app/Contents/Resources` 绝对路径，再按原型说明运行 interop.test.ts。
 
 首次准备依赖时在项目目录执行 `npm ci`，已有依赖的重新打包不需要机械重复安装。`npm run package:mac` 在 macOS 上生成 Apple Silicon 分享 ZIP，校验成功后自动删除项目内本次打包的 TermDesk.app；`npm run package:win` 构建 Windows x64 NSIS 安装程序，可从 macOS 交叉打包；按用户要求不再生成 Windows 便携 zip；`npm run package:all` 在 Mac 上先完成一轮生产构建，再依次打包两平台。产物按 `release/${os}/` 分平台保存：macOS 为 `release/mac/`，Windows 为 `release/win/`；不发布、不自动覆盖系统中的已安装 App。
 
@@ -48,7 +46,7 @@ Windows 实机验收需检查首次安装、覆盖升级、重启和卸载。用
 
 Windows 数据库和终端外观设置保存在 %APPDATA%\TermDesk。运行临时文件放在 %TEMP%\TermDesk，主进程正常退出时清理。Code Cache、GPUCache、Network 等会话文件放在 %LOCALAPPDATA%\TermDesk，平时退出保留。正式卸载会清理发起卸载用户的临时目录和本地缓存目录。原位升级保留可复用缓存。
 
-安装程序与卸载程序共用 `build/installer.nsh` 中的 DPI 清单，优先使用 Per-Monitor V2，旧系统回退到系统 DPI 感知。已有安装需用包含此清单的安装包覆盖安装，才能更新卸载程序。Windows 实机验收时检查 125%、150%、200% 缩放下的安装与卸载文字、按钮及清理选项，以及不同缩放比例的双屏切换。
+`build/windows-upgrade.nsh` 校验原安装标识和升级范围，检查桌面进程，保留旧预览版的迁移逻辑。安装程序与卸载程序共用 `build/installer.nsh` 中的 DPI 清单，优先使用 Per-Monitor V2，旧系统回退到系统 DPI 感知。已有安装需用包含此清单的安装包覆盖安装，才能更新卸载程序。Windows 实机验收时检查 125%、150%、200% 缩放下的安装与卸载文字、按钮及清理选项，以及不同缩放比例的双屏切换。
 
 `build/installer.nsh` 通过 NSIS 的原生卸载组件页提供“清理个人信息”可选项，默认未勾选。保留时不修改用户数据目录，主密码配置、系统加密状态和凭据一起保留；勾选后删除该用户整个 `%APPDATA%/TermDesk`，包括主密码、`Local State`、凭据、主机/分组、服务器信任、系统识别记录、命令片段和界面设置，重新安装后从新库初始化。清理无法恢复原凭据，不改变 Windows 系统账号或其他用户的数据。
 
@@ -109,7 +107,11 @@ Finder 源码/目标架构变化时仍须完成必要的原生模块构建，不
 
 ## RDP 原生资源
 
-正式源码已包含 RDP；当前双平台产物为 0.1.7。打包配置将共用 CJS 运行时放入 app.asar，将原生后端放入 `resources/rdp/`。Mac 包携带 helper、动态库、剪贴板桥和许可证；Windows 包携带自行构建的 RdpHost EXE，依赖系统已安装的 RDP 控件，不复制系统 DLL。`scripts/check-rdp-package.cjs` 在打包前检查平台后端存在，缺少时失败；Windows helper 可通过 Windows build.ps1 或 scripts/build-rdp-windows.mjs 使用微软编译器和 Framework 引用程序集交叉编译，不能将交叉编译视为 Windows 原生运行验收。构建入口见 [RDP](RDP.md)。
+0.2.18 的公钥预览功能需要 Mac 和 Windows 两个测试包并重新建立 RDP 连接。Mac 构建机会检查智能卡补丁和构建参数。已有旧版 FreeRDP 编译目录时首次打包会重编依赖，后续运行 `build-helper.sh` 重新编译当前助手。CI 可使用按全部 Mac 原生源码计算缓存键的完整产物。打包前会检查助手是否包含公钥和智能卡通道。
+
+两个平台将共用 CJS 运行时放入 app.asar，将原生后端放入 `resources/rdp/`。Mac 包携带 helper、动态库、剪贴板桥和许可证。Windows 包依赖系统已安装的 RDP 控件，不复制系统 DLL。
+
+从 0.2.17 起，测试包也用 `npm run package:win`。它从当前工作区重新构建主进程、预加载和界面，包含已保存且未提交的修改。`scripts/prepare-desktop-package.cjs` 在每次打 Windows 包时重新编译 RDP 助手和文件插件，Windows 使用 `build.ps1`，Mac 使用[交叉工具链](../prototypes/rdp/native/windows/README.md#mac-交叉编译)。编译失败会中止打包。打包后核对原生程序、前端构建文件和 RDP 运行时内容。交叉编译后仍需在 Windows 上验收实际连接。
 
 Mac RDP 发布组件以 macOS 12 为目标构建；FreeRDP 及私有 OpenSSL 的 Mach-O 最低版本均不高于 12.0，禁用范围外的 AAD/JSON，避免 Homebrew 动态库提高系统下限。打包门禁同时校验 ARM64/Mach-O、最低系统版本、许可证与 Windows x64 PE。Mac 旧系统实际运行仍需实际使用确认。
 

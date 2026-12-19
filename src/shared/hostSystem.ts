@@ -5,9 +5,13 @@ export function isHostSystemId(value: unknown): value is HostSystemId {
   return typeof value === 'string' && (HOST_SYSTEM_IDS as readonly string[]).includes(value)
 }
 
-export function hostSystemKey(host: { address: string; port: number }): string {
+export function sshRoutePrefix(host:{id?:string}){
+  return host.id?.match(/^(?:quick-)?(jump-[a-f0-9]{64}-)/)?.[1]??''
+}
+
+export function hostSystemKey(host: { id?:string; address: string; port: number }): string {
   const address = host.address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
-  return `[${address}]:${host.port}`
+  return sshRoutePrefix(host)+`[${address}]:${host.port}`
 }
 
 const releaseIds: Record<string, HostSystemId> = {

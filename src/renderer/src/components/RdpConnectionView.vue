@@ -11,7 +11,9 @@ import Input from './ui/Input.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
-import { Eye, EyeOff, Settings2, ArrowRight } from '@lucide/vue'
+import { Eye, EyeOff, Settings2, ArrowRight, Fingerprint } from '@lucide/vue'
+import { isMac } from '../platform'
+import { isPresentedKeyError } from '../../../shared/security'
 import { notify } from '../tips'
 const props=defineProps<{host:Host;setupTarget:HTMLElement|null;active:boolean;visible:boolean;saveConnection?:SaveConnection}>()
 const emit=defineEmits<{state:[state:import('../../../shared/ssh').SessionState];session:[id:string];close:[]}>()
@@ -21,6 +23,26 @@ const api=window.termdesk?.rdp
 const owned=new Set<string>()
 const setupOpen=ref(false), newPort=ref(''), working=ref(false)
 const sessionId=ref(''), connected=ref(false)
+const canSharePublicKeys=isMac&&Boolean(window.termdesk?.fido)
+async function approveLogin(id:string){
+ if(!canSharePublicKeys||id!==sessionId.value||!connected.value||!props.visible||working.value||securityState.locked||disposed)return
+ working.value=true
+ try{await window.termdesk!.fido!.approveLogin(id)}
+ catch(error){
+  if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(error instanceof Error?error.message:'远程登录授权失败','error')
+ }finally{working.value=false}
+}
+async function sharePublicKeys(){
+ const id=sessionId.value
+ if(!id||!connected.value||!props.visible||working.value||securityState.locked||!window.termdesk?.fido)return
+ working.value=true
+ try{
+  await window.termdesk.fido.manage('read',id)
+  if(!disposed&&!securityState.locked&&sessionId.value===id)notify('SSH 公钥已提交，请在 Windows 中查看')
+ }catch(error){
+  if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(error instanceof Error?error.message:'无法发送 SSH 公钥','error')
+ }finally{working.value=false}
+}
 const portError=computed(()=>{
  const port=Number(newPort.value)
  if(!/^\d+$/.test(newPort.value)||!Number.isInteger(port)||port<1||port>65535)return '请输入 1 到 65535 之间的整数'
@@ -57,6 +79,17 @@ let disposed=false, lockRevision=0
 watch(()=>securityState.locked, locked=>{if(locked){lockRevision++;reveal.value=false}}, {flush:'sync'})
 const bridge:RdpPrototypeApi|undefined=api?{
  ...api,
+ onEvent:listener=>api.onEvent(event=>{
+  if(event.type==='login-request'){
+   if(!setupOpen.value)void approveLogin(event.id)
+   return
+  }
+  if(event.type==='public-key-request'){
+   if(canSharePublicKeys && event.id===sessionId.value && !setupOpen.value && !disposed)void sharePublicKeys()
+   return
+  }
+  listener(event)
+ }),
  async connect(request){
   if(loading.value)throw new Error('正在读取凭据，请稍后连接')
   if(!(props.visible||props.setupTarget)||disposed)throw new Error('连接视图已关闭')
@@ -110,6 +143,7 @@ defineExpose({showConnectionDetails:()=>surface.value?.showConnectionDetails(),s
 <template>
 <RdpSurface ref="surface" embedded :setup-target="setupTarget" :target="target" :bridge="bridge" :visible="visible" :covered="setupOpen" @state="state" @session="session" @close="emit('close')">
  <template #access-tools="{ready}">
+  <Button v-if="canSharePublicKeys" variant="ghost" :disabled="!ready||working" @click="sharePublicKeys"><Fingerprint/>发送公钥</Button>
   <Button variant="ghost" :disabled="!ready||working" @click="openSetup"><Settings2/>登录设置</Button>
  </template>
  <template #authentication="{form}">

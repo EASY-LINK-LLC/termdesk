@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import type { ResidentCredential } from '../shared/fido'
+import { publicKeyPreview } from './rdpPublicKeys'
+import type { RemoteLogin, ResidentCredential } from '../shared/fido'
 import type { DocumentStore } from './workspaceDatabase'
 
 export interface StoredResidentCredential extends ResidentCredential {
@@ -19,6 +20,15 @@ function validHandle(entry:StoredResidentCredential) {
   return bytes.length <= 1024 && bytes.toString('base64') === entry.handle && createHash('sha256').update(bytes).digest('hex') === entry.id
 }
 
+export function remoteCredential(publicKey:string,username:string,remote:RemoteLogin):StoredResidentCredential {
+  const {application}=publicKeyPreview(publicKey)
+  if(!['mac','smartcard'].includes(remote)||typeof username!=='string'||!username||username.length>256||/[\p{C}\p{Z}]/u.test(username))
+    throw new Error('请输入有效的 SSH 登录账号')
+  const id=createHash('sha256').update(JSON.stringify(['rdp-login',remote,publicKey,username])).digest('hex')
+  const name=(remote==='mac'?'Mac 授权':'智能卡触摸')+' · '+username+' · '+application
+  return {id,name,application,username,publicKey,remote}
+}
+
 export const fidoDocument = 'fido-credentials-v1.json'
 
 export function parseFidoCredentials(text: string): StoredResidentCredential[] {
@@ -27,7 +37,7 @@ export function parseFidoCredentials(text: string): StoredResidentCredential[] {
     throw new Error('FIDO2 凭据记录无效')
   const ids = new Set<string>()
   for (const entry of data.entries) {
-    if (!entry || Object.keys(entry).some(key => !['id','application','name','username','publicKey','handle','requiresPin','deviceSerial'].includes(key)) || typeof entry.id !== 'string' ||
+    if (!entry || Object.keys(entry).some(key => !['id','application','name','username','publicKey','handle','requiresPin','deviceSerial','remote'].includes(key)) || typeof entry.id !== 'string' ||
         !/^[a-f0-9]{64}$/.test(entry.id) || ids.has(entry.id) ||
         typeof entry.application !== 'string' || !entry.application ||
         (entry.publicKey !== undefined && (typeof entry.publicKey !== 'string' || entry.publicKey.length > 16384 ||
@@ -35,6 +45,12 @@ export function parseFidoCredentials(text: string): StoredResidentCredential[] {
         (entry.requiresPin !== undefined && typeof entry.requiresPin !== 'boolean') || !validHandle(entry) || !validSerial(entry.deviceSerial) ||
         typeof entry.name !== 'string' || typeof entry.username !== 'string')
       throw new Error('FIDO2 凭据记录无效')
+    if(entry.remote!==undefined){
+      const expected=remoteCredential(entry.publicKey,entry.username,entry.remote)
+      if(entry.handle!==undefined||entry.deviceSerial!==undefined||entry.requiresPin!==undefined||
+         expected.id!==entry.id||expected.application!==entry.application||expected.name!==entry.name)
+        throw new Error('远程登录公钥记录无效')
+    }
     ids.add(entry.id)
   }
   return data.entries
@@ -53,6 +69,14 @@ export function rememberFidoCredentials(store: DocumentStore, entries: StoredRes
     const {id, application, name, username, publicKey} = entry
     if (!validHandle(entry) || !validSerial(entry.deviceSerial)) throw new Error('FIDO2 凭据引用无效')
     const previous = merged.get(id)
+    if(entry.remote){
+      const key=remoteCredential(entry.publicKey!,username,entry.remote)
+      if(key.id!==id || previous && previous.remote!==key.remote)throw new Error('远程登录公钥记录无效')
+      merged.set(id,key)
+      changed=true
+      continue
+    }
+    if(previous?.remote)throw new Error('凭据来源冲突')
     const key = publicKey ?? previous?.publicKey
     const handle = entry.handle ?? previous?.handle
     const requiresPin = entry.requiresPin ?? previous?.requiresPin

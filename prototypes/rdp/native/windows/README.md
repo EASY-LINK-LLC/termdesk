@@ -14,9 +14,11 @@
 
 脚本使用 Windows 自带 .NET Framework 4.x `csc.exe`，引用 WinForms、System.Web.Extensions 和 Microsoft.CSharp；不安装 NuGet、.NET SDK、Windows App 或额外 RDP 客户端。不复制或重新注册系统 `mstscax.dll`。输出固定为 `out/termdesk-rdp-host.exe`。若系统编译器/已注册控件/API缺失，明确失败，不自动下载、安装或降低认证要求。
 
-控件固定为官方 Windows 10 桌面类 `MsRdpClient10NotSafeForScripting`。原型不尝试兼容缺少该类的精简系统。C# 只使用系统 Framework 编译器支持的语法；密码及非脚本属性通过实际系统类型库查询接口与 vtable 偏移，不依赖手写不完整的 COM 方法顺序或外部 AxInterop 程序集。
+从 0.2.17 起，助手依次创建 `MsRdpClient10NotSafeForScripting`、9、8。仅当创建阶段返回类不可用（`0x80040111`）或未注册（`0x80040154`）时才释放失败的控件并尝试下一版。已注册的类也可能无法创建。诊断面板显示实际选用的控件。配置、证书、认证和连接错误均不会触发切换或重复登录。密码及非脚本属性仍通过系统类型库查询接口与 vtable 偏移。
 
 ## Mac 交叉编译
+
+`npm run package:win` 会自动重编译助手和文件插件。交叉打包时用 `TERMDESK_RDP_TOOLCHAIN` 指定下述工具链的根目录，默认使用项目内的 `prototypes/rdp/native/windows/out/toolchain/`。未找到编译器时打包停止。
 
 `node scripts/build-rdp-windows.mjs /path/to/toolchain` 使用已有工具链，只编译、不执行 Windows 程序。工具链目录含 `dotnet/`（Mac ARM64 .NET 8 runtime）、`compiler/`（微软 NuGet `Microsoft.Net.Compilers.Toolset` 4.8.0）及 `references/`（`Microsoft.NETFramework.ReferenceAssemblies.net48` 1.0.3）。脚本不自动下载工具、不新增 npm 或运行时依赖；输出仍为同一 `out/termdesk-rdp-host.exe`，带原生 manifest，目标 x64/.NET Framework、C# 5。Windows 最终只需系统 Framework 和 RDP 控件，不需要该临时工具链。
 

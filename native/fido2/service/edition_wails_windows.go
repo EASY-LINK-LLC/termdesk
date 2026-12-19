@@ -11,3 +11,7 @@ const (
 	serviceDisplay   = "TermDesk Wails YubiKey"
 	servicePipe      = `\\.\pipe\TermDesk.Wails.YubiKey.v1`
 )
+
+func remoteLogin() error { return invalid }
+
+func runClient() error { return client() }

@@ -65,7 +65,12 @@ class ClipboardBridge {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     const bool changed = enabled_ != enabled;
     enabled_ = enabled && !locked_;
-    if (changed && enabled_) { publish(); requestRemote(); }
+    // Returning from a local dialog does not create a new clipboard offer.
+    // Re-advertising the old local offer invalidates Windows' current formats.
+    if (changed && enabled_) {
+      if (next_) publish();
+      requestRemote();
+    }
   }
   void setLocked(bool locked) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
@@ -133,6 +138,7 @@ class ClipboardBridge {
   CliprdrClientContext* context_ = nullptr;
   bool ready_ = false, enabled_ = false, locked_ = false, awaitingAck_ = false, ackTimedOut_ = false;
   uint32_t serverFlags_ = 0, remoteGeneration_ = 0, remoteText_ = 0, remoteFile_ = 0;
+  uint32_t consumedGeneration_ = 0;
   uint32_t pendingFormat_ = 0, pendingGeneration_ = 0, nextStream_ = 0, nextLock_ = 0;
   Clock::time_point ackDeadline_, readDeadline_, copyDeadline_;
   bool readTimedOut_ = false, copyIntent_ = false, pendingWasIntent_ = false;
@@ -202,6 +208,7 @@ class ClipboardBridge {
   }
   void requestRemote() {
     if (!context_ || !ready_ || (!enabled_ && copyGeneration_ != remoteGeneration_) || locked_ || pendingFormat_ || !remoteGeneration_) return;
+    if (consumedGeneration_ == remoteGeneration_) return;
     const uint32_t format = remoteFile_ ? remoteFile_ : remoteText_;
     if (!format) return;
     CLIPRDR_FORMAT_DATA_REQUEST request{}; request.common.msgType = CB_FORMAT_DATA_REQUEST; request.requestedFormatId = format;
@@ -293,6 +300,7 @@ class ClipboardBridge {
     if (intent) s->copyGeneration_ = 0;
     if (!format) return CHANNEL_RC_OK;
     if ((!s->enabled_ && !intent) || s->locked_ || generation != s->remoteGeneration_) { if (generation != s->remoteGeneration_) s->requestRemote(); return CHANNEL_RC_OK; }
+    s->consumedGeneration_ = generation;
     if (!(response->common.msgFlags & CB_RESPONSE_OK) || !response->requestedFormatData) { s->report(@"clipboard-read-failed"); return CHANNEL_RC_OK; }
     const auto* data = response->requestedFormatData; const size_t length = response->common.dataLen;
     if (format == CF_UNICODETEXT) {

@@ -4,6 +4,9 @@ import { BaseAgent, type GetStreamCallback, type ParsedKey, type IdentityCallbac
 export class FidoPinRequired extends Error {}
 
 export interface HardwareIdentity {
+  remoteRoute?:'mac'|'smartcard'
+  remoteMessage?:string
+  remoteLogin?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal)=>Promise<Buffer>
   beforePrompt?:()=>void
   select?:(pin:string|undefined,signal:AbortSignal)=>Promise<HardwareIdentity>
   publicKey:string
@@ -14,6 +17,7 @@ export interface HardwareIdentity {
 }
 
 export class FidoAgent extends BaseAgent {
+  login?: (data:Buffer,signal:AbortSignal)=>Promise<Buffer>
   private blob:Buffer
   private pinRevision=0
   private matchedPin?:Buffer
@@ -30,12 +34,13 @@ export class FidoAgent extends BaseAgent {
     this.promptInsert()
   }
 
+  private completedSignature=false
+  get signed(){return this.completedSignature}
   private signedWithoutUV=false
   private pinRetry=false
   private offered=false
   nextAuthentication(methods:string[]|null, partial:boolean) {
     if (!this.offered) { this.offered=true; return 'agent' }
-    // ssh2 may omit the remaining methods after exhausting an agent's identities.
     // The server must accept a fresh public-key probe before this can prompt.
     if (!partial && (!methods || methods.includes('publickey')) && this.signedWithoutUV && !this.pinRetry) {
       this.pinRetry=true
@@ -101,6 +106,7 @@ export class FidoAgent extends BaseAgent {
     const challenge=createHash('sha256').update(data).digest('base64')
     const sign=async()=>{
       this.beginPrompt()
+      if(this.login)return this.login(data,signal)
       if(this.matchedPin){
         const pin=this.matchedPin.toString()
         this.clearPin()
@@ -121,6 +127,6 @@ export class FidoAgent extends BaseAgent {
       this.promptInsert()
       return this.identity.sign(pin,challenge,signal,this.promptTouch)
     }
-    void sign().finally(()=>{this.waiting=false}).then(signature=>{if(!signal.aborted)done(null,signature)},error=>{if(!signal.aborted)done(error)})
+    void sign().finally(()=>{this.waiting=false}).then(signature=>{if(!signal.aborted){this.completedSignature=true;done(null,signature)}},error=>{if(!signal.aborted)done(error)})
   }
 }

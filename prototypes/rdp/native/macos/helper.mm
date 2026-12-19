@@ -5,6 +5,7 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/client/rdpdr.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/channels/drdynvc.h>
 #include <freerdp/gdi/gdi.h>
@@ -75,6 +76,11 @@ bool emit(NSDictionary* fields, const uint8_t* pixels = nullptr, size_t length =
 #include "file_channel.hpp"
 
 void state(NSString* value) { emit(@{@"type": @"state", @"state": value}); }
+void smartcardResult(BOOL attach, BOOL success) {
+  @autoreleasepool {
+    emit(@{@"type": @"smartcard-result", @"attach": @(attach != FALSE), @"success": @(success != FALSE)});
+  }
+}
 void error(NSString* code, NSString* message) {
   emit(@{@"type": @"error", @"code": code, @"message": message});
 }
@@ -313,10 +319,21 @@ class Session {
   }
 
   FileChannel files;
+  PublicKeyChannel publicKeys;
+  LoginChannel login;
+  RdpdrClientContext* devices = nullptr;
   void handle(NSDictionary* m) {
     NSString* type = m[@"type"];
-    if ([type isEqual:@"file-channel"]) {
+    if ([type isEqual:@"smartcard-share"]) {
+      const BOOL attach = m[@"enabled"] == (__bridge id)kCFBooleanTrue;
+      if (!connected || !devices || !devices->SetSmartcard || (attach && (locked || !visible)) ||
+          !devices->SetSmartcard(devices, attach)) smartcardResult(attach, FALSE);
+    } else if ([type isEqual:@"file-channel"]) {
       if (!locked && connected && stringField(m, @"packet")) files.sendPacket(m[@"packet"]);
+    } else if ([type isEqual:@"login-response"]) {
+      if (!locked && visible && connected && stringField(m, @"packet")) login.sendPacket(m[@"packet"]);
+    } else if ([type isEqual:@"public-key-response"]) {
+      if (!locked && visible && connected && stringField(m, @"packet")) publicKeys.sendPacket(m[@"packet"]);
     } else if ([type isEqual:@"frame-ack"]) {
       if (numberField(m, @"seq") && [m[@"seq"] unsignedLongLongValue] == inFlight) inFlight = 0;
     } else if ([type isEqual:@"bounds"]) {
@@ -465,6 +482,11 @@ BOOL desktopResize(rdpContext* c) {
 }
 void channelConnected(void* context, const ChannelConnectedEventArgs* e) {
   auto* c = static_cast<rdpContext*>(context);
+  if (!strcmp(e->name, RDPDR_SVC_CHANNEL_NAME) && e->pInterface) {
+    auto* devices = static_cast<RdpdrClientContext*>(e->pInterface);
+    devices->SmartcardResult = smartcardResult;
+    from(c)->devices = devices;
+  }
   if (!strcmp(e->name, DISP_DVC_CHANNEL_NAME)) from(c)->bindDisplay(static_cast<DispClientContext*>(e->pInterface));
   if (!strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME)) {
     from(c)->clipboard.attach(static_cast<CliprdrClientContext*>(e->pInterface));
@@ -475,6 +497,7 @@ void channelConnected(void* context, const ChannelConnectedEventArgs* e) {
 }
 void channelDisconnected(void* context, const ChannelDisconnectedEventArgs* e) {
   auto* c = static_cast<rdpContext*>(context);
+  if (!strcmp(e->name, RDPDR_SVC_CHANNEL_NAME)) from(c)->devices = nullptr;
   if (!strcmp(e->name, DISP_DVC_CHANNEL_NAME)) from(c)->bindDisplay(nullptr);
   if (!strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME)) from(c)->clipboard.detach();
   if (c->gdi && !strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME))
@@ -535,8 +558,12 @@ bool Session::configure(NSDictionary* config) {
   reinterpret_cast<Context*>(instance->context)->session = this;
   instance->PreConnect = preConnect; instance->PostConnect = postConnect;
   instance->LoadChannels = [](freerdp* value) -> BOOL { auto* c = value->context;
-    return freerdp_client_load_addins(c->channels, c->settings) &&
-      freerdp_channels_client_load_ex(c->channels, c->settings, FileChannel::entry, &from(c)->files) == 0; };
+    if (!freerdp_client_load_addins(c->channels, c->settings) ||
+        freerdp_channels_client_load_ex(c->channels, c->settings, FileChannel::entry, &from(c)->files) != 0) return FALSE;
+    // Public key exchange is optional and independent of the file plugin.
+    (void)freerdp_channels_client_load_ex(c->channels, c->settings, PublicKeyChannel::entry, &from(c)->publicKeys);
+    (void)freerdp_channels_client_load_ex(c->channels, c->settings, LoginChannel::entry, &from(c)->login);
+    return TRUE; };
   instance->PostDisconnect = postDisconnect;
   instance->VerifyCertificateEx = verifyCertificate; instance->VerifyChangedCertificateEx = verifyChangedCertificate;
   instance->AuthenticateEx = [](freerdp*, char**, char**, char**, rdp_auth_reason) -> BOOL { return FALSE; };
@@ -565,6 +592,8 @@ bool Session::configure(NSDictionary* config) {
     b(FreeRDP_RedirectClipboard, true) && b(FreeRDP_RedirectDrives, false) &&
     b(FreeRDP_RedirectHomeDrive, false) && b(FreeRDP_RedirectSerialPorts, false) &&
     b(FreeRDP_RedirectParallelPorts, false) &&
+    // Negotiate RDPDR without attaching a reader. Only the local toolbar can attach it.
+    b(FreeRDP_DeviceRedirection, true) && b(FreeRDP_SynchronousStaticChannels, false) &&
     b(FreeRDP_RedirectPrinters, false) && b(FreeRDP_RedirectSmartCards, false) &&
     b(FreeRDP_AudioPlayback, false) && b(FreeRDP_AudioCapture, false) && b(FreeRDP_AutoReconnectionEnabled, false);
   return configured && !stopping;
@@ -646,7 +675,7 @@ int main(int argc, char** argv) {
     if (freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0) != CHANNEL_RC_OK) return 3;
     Session s; s.synthetic = argc == 2 && !strcmp(argv[1], "--self-test");
     emit(@{@"type": @"ready", @"backend": @"freerdp", @"version": @"3.33.1", @"rendering": @"frames",
-           @"rendererKind": @"software-gdi-canvas", @"synthetic": @(s.synthetic),
+           @"rendererKind": @"software-gdi-canvas", @"synthetic": @(s.synthetic), @"smartcardHotplug": @(!s.synthetic),
            @"capabilities": @{@"directUdp": @YES, @"h264VideoToolbox": @YES,
              @"dynamicResize": @YES, @"clipboard": @YES, @"clipboardFiles": @YES, @"unicodeInput": @YES, @"audio": @NO, @"driveRedirection": @NO}});
     std::thread worker([&] { s.run(); });

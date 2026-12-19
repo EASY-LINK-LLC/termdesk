@@ -166,8 +166,11 @@ func (s *service) platform(w int, ch string, p params) (any, error) {
 	})
 	portal.close()
 	s.mu.Lock()
-	if !current() || err != nil {
+	if !current() {
 		return nil, platformError
+	}
+	if err != nil {
+		return nil, ruleOr(err, platformError)
 	}
 	latest, err := s.read(doc, nil)
 	if err != nil || !bytes.Equal(encode(latest), source) {

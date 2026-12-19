@@ -106,8 +106,18 @@ export function createKeyboardInput(options: { platform: string; send: (input: K
   function key(event: KeyboardStroke, down: boolean): boolean {
     if (down && event.ctrlKey && event.altKey && event.shiftKey && !event.metaKey) { reset(); options.release(); return true }
     if (!down && interceptedPaste.delete(event.code)) return true
-    if (down && !event.isComposing && event.keyCode !== 229 && !composing) { committed = undefined; echoed = undefined }
-    if (down && (composing || event.isComposing || event.keyCode === 229 || event.key === 'Dead' || event.key === 'Process')) return false
+    if (down) {
+      if (event.isComposing || event.keyCode === 229 || event.key === 'Dead' || event.key === 'Process') return false
+      // Changing input sources may drop compositionend. Trust a fresh ordinary
+      // keydown, never a final input event (which can precede compositionend).
+      if (composing) {
+        if (event.isComposing !== false) return false
+        composing = false
+        // Don't submit a remote form or send Escape while dismissing a candidate.
+        if (event.key === 'Enter' || event.key === 'Escape') return true
+      }
+      committed = undefined; echoed = undefined
+    }
     const shortcut = !event.altKey && (event.ctrlKey || options.platform === 'darwin' && event.metaKey)
     if (down && event.code === 'KeyV' && options.paste && (shortcut || interceptedPaste.has(event.code))) {
       if (!interceptedPaste.has(event.code)) { interceptedPaste.add(event.code); options.paste() }

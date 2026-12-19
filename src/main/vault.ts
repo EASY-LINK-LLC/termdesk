@@ -70,13 +70,17 @@ export class Vault {
    if(!entry)throw new Error('所选 YubiKey SSH 凭据不存在，请重新读取钥匙')
    return entry
   }
-  return {hardware:lookup(id),backups:alternates.map(lookup)}
+  const hardware=lookup(id),backups=alternates.map(lookup)
+  if(backups.length && [hardware,...backups].some(e=>e.remote))throw new Error('远程登录公钥请单独使用，不能混用备用钥匙')
+  if(hardware.remote && hardware.username!==host.username)throw new Error('远程登录公钥与主机登录账号不匹配')
+  return {hardware,backups}
  }
  // RDP gateway grants refer to key identities independently of the Windows account.
  rdpGatewayKeys(ids:string[],forLogin=false){return this.serial(async()=>{
   const data=await this.read(), hardware=this.hardwareEntries()
   return ids.map(id=>{
    const device=hardware.find(e=>'fido:'+e.id===id)
+   if(device?.remote)throw new Error('远程登录公钥仅支持 SSH 和 SFTP')
    if(device?.publicKey)return {publicKey:device.publicKey,hardware:forLogin?device:undefined}
    const entry=data.entries.find(e=>e.id===id&&e.kind==='key')
    if(!entry?.privateKey||!entry.publicKey)throw new Error('所选登录密钥已不存在')

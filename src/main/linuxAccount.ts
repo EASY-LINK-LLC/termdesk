@@ -2,7 +2,7 @@ import { constants, publicEncrypt } from 'node:crypto'
 import type { Client, ClientChannel } from 'ssh2'
 import cleanupScript from './linux-user-cleanup.sh?raw'
 import { initializationUsed, releaseInitialization } from './sshInitialization'
-import { rootLoginPolicy } from './rootLoginPolicy'
+import { allowNewAccount, rootLoginPolicy } from './rootLoginPolicy'
 import { isRootPolicy, type RootPolicy, ROOT_SESSION_REQUIRED, validAccountSshPort, type LinuxUserList, type LinuxUser, validLinuxUsername, type LinuxAccountInput, type LinuxAccountResult, type InitializedLogin } from '../shared/linuxAccount'
 import { portCommand, randomSshPort } from './sshPortMigration'
 import { sudoSetup, suSetup } from './sudoSetup'
@@ -360,7 +360,7 @@ export class LinuxAccountOperations {
       result.port=this.portAccess.current
     }
     if(step==='root'||(step==='save' && pending.rotate))result.recoveryTool='password'
-    else if(step==='keys'||step==='sudo'||step==='save'||(step==='verify' && result.port===this.portAccess.current))result.recoveryTool='accounts'
+    else if(step==='keys'||step==='sudo'||step==='save'||((step==='verify'||step==='allowUsers') && result.port===this.portAccess.current))result.recoveryTool='accounts'
     else result.recoveryTool='port'
     return result
   }
@@ -436,7 +436,8 @@ export class LinuxAccountOperations {
         pending.step = 'port'
       }
       const migratePort = pending.result.port !== this.portAccess.current
-      if (pending.step === 'port' && !migratePort) pending.step = 'verify'
+      const nextStep = existing ? 'verify' : 'allowUsers'
+      if (pending.step === 'port' && !migratePort) pending.step = nextStep
       if (pending.step === 'port') {
         for (let attempt=0; attempt<10; attempt++) {
           const reply = await changePort(pending.result.port!,false)
@@ -447,12 +448,17 @@ export class LinuxAccountOperations {
           }
           this.checkPortChange(reply)
           this.pending = pending
-          pending.step = 'verify'
+          pending.step = nextStep
           break
         }
         if (pending.step === 'port') throw new Error('未找到可用的新 SSH 端口，请重试')
       }
       const port = pending.result.port!
+      if (pending.step === 'allowUsers') {
+        const apply = run ?? (script=>execute(client,'exec /bin/sh -s',Buffer.from(script),4096,120000))
+        result.allowUsers = await allowNewAccount(apply,pending.username,pending.uid,migratePort ? port : undefined)
+        pending.step = 'verify'
+      }
       const verifyLogin = () => existing
         ? this.portAccess.login(port,pending.username,pending.result.credentialIds,true)
         : restrict ? this.portAccess.login(port,pending.username,result.credentialIds,false,true)
@@ -504,7 +510,7 @@ export class LinuxAccountOperations {
     } catch (error) {
       if (existing && (pending.step==='port'||(pending.step==='policy' && !result.portSaved))) throw error
       this.pending=pending
-      const detail = ['port','verify','savePort','finish','policy'].includes(pending.step) && error instanceof Error ? error.message : undefined
+      const detail = ['port','allowUsers','verify','savePort','finish','policy'].includes(pending.step) && error instanceof Error ? error.message : undefined
       return {...pending.result,detail,keyStatus:existing ? 'skipped' : pending.step === 'keys' ? 'retry' : 'installed',pendingStep:pending.step}
     }
   }
