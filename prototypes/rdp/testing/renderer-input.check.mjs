@@ -5,6 +5,7 @@ import vue from '@vitejs/plugin-vue'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, resolve } from 'node:path'
 
+const keyPairs = codes => codes.flatMap(code => [[code,true],[code,false]])
 const project = fileURLToPath(new URL('../../../', import.meta.url))
 const root = join(project, 'prototypes/rdp/renderer')
 const playwrightLocation = process.env.TERMDESK_PLAYWRIGHT_MODULE || join(project, 'node_modules/playwright/index.mjs')
@@ -77,9 +78,26 @@ try {
       assert.equal(await card.innerText(), '共享智能卡')
       await viewport.click({ position: { x: 50, y: 50 } })
       await page.waitForFunction(() => document.activeElement?.classList.contains('rdp-input-host'))
+      // A sheet can release and restore focus before the next layout frame.
+      // The main process clears session.focused on releaseInput even if
+      // the measured rectangle is unchanged.
+      const refocused = await page.locator('.rdp-input-host').evaluate(async host => {
+        const previous = window.__rdpCheck.bounds.length
+        host.blur()
+        host.focus()
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        return window.__rdpCheck.bounds.slice(previous).at(-1)?.focused
+      })
+      assert.equal(refocused, true, 'refocus after releasing input must reach the main process')
+      await page.evaluate(()=>{
+        window.dispatchEvent(new Event('blur'))
+        window.dispatchEvent(new Event('focus'))
+      })
+      await page.waitForFunction(()=>document.querySelector('.rdp-native-viewport')?.classList.contains('is-focused'),null,{timeout:2000})
       await page.keyboard.type('ab')
-      await page.waitForFunction(() => window.__rdpCheck.inputs.filter(input => input.kind === 'text').length === 2)
-      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.filter(input => input.kind === 'text').map(input => input.text)), ['a', 'b'])
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length >= 6, null, {timeout:2000})
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(k=>[k.scanCode,k.down])), keyPairs([0x1e,0x30,0x1c]))
       await page.evaluate(() => { window.__rdpCheck.inputs.length = 0 })
       await page.locator('.rdp-input-host').evaluate(host => {
         for (let count = 0; count < 2; count++) {
@@ -105,7 +123,7 @@ try {
         host.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '中' }))
       })
       assert.equal(await page.locator('.rdp-input-host').inputValue(), '')
-      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.kind, input.text])), [['text', 'a'], ['text', '7']])
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(k=>[k.scanCode,k.down])), keyPairs([0x1e,8]))
       await page.evaluate(() => { window.__rdpCheck.inputs.length = 0 })
       await page.keyboard.press('Escape')
       await page.waitForFunction(() => window.__rdpCheck.inputs.length === 2)
@@ -134,9 +152,9 @@ try {
       await page.keyboard.type('queued')
       assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.map(input => [input.kind, input.scanCode, input.down])), [['key', 0x1d, true]])
       await page.evaluate(() => window.__rdpCheck.completeClipboard())
-      await page.waitForFunction(() => window.__rdpCheck.inputs.length === 8)
+      await page.waitForFunction(() => window.__rdpCheck.inputs.length >= 14, null, {timeout:2000})
       assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.slice(0, 2).map(input => [input.scanCode, input.down])), [[0x1d, true], [0x1d, false]])
-      assert.equal(await page.evaluate(() => window.__rdpCheck.inputs.filter(input => input.kind === 'text').map(input => input.text).join('')), 'queued')
+      assert.deepEqual(await page.evaluate(() => window.__rdpCheck.inputs.slice(2).map(k=>[k.scanCode,k.down])), keyPairs([16,22,18,22,18,32]))
       await page.keyboard.down('Control'); await page.keyboard.down('Alt'); await page.keyboard.down('Shift')
       await page.waitForFunction(() => document.activeElement?.id === 'rdp-toolbar-toggle')
       await page.keyboard.up('Shift'); await page.keyboard.up('Alt'); await page.keyboard.up('Control')
@@ -242,20 +260,37 @@ try {
   }))
   await page.goto(server.resolvedUrls.local[0] + 'authorization.html')
   await page.evaluate(async project => {
-    const fixture = window.fixture = { calls: [], ready: false }
+    const fixture = window.fixture = { calls: [], ready: false, inputs: [] }
     window.termdesk = {
       window: { platform: 'darwin' },
       vault: { forHost: async () => ({kind: 'password'}) },
-      fido: { manage: async (...args) => { fixture.calls.push(args) }, approveLogin:async id=>fixture.calls.push(['login',id]) },
+      security:{onYubiKeyPrompt:handler=>{fixture.prompt=handler;return ()=>{}}},
+      fido: { manage: async (...args) => { fixture.calls.push(args) },
+        submitPin:async id=>{await fixture.prompt({id,stage:'touch'})},
+        approveLogin:async id=>{
+        fixture.calls.push(['login',id])
+        if(fixture.withPin){
+          await fixture.prompt({id,stage:'insert',role:'fido'})
+          await fixture.prompt({id,stage:'fido-devices',serials:[1],login:'devops@[fixture.invalid]:22',action:'read'})
+          await new Promise(resolve=>{fixture.complete=()=>{fixture.prompt({id,stage:'closed'});resolve()}})
+          return
+        }
+        const prompt=document.createElement('dialog')
+        if(!fixture.keepFocus)document.activeElement.blur()
+        document.body.appendChild(prompt)
+        prompt.showModal()
+        await new Promise(resolve=>{fixture.complete=()=>{prompt.close();prompt.remove();resolve()}})
+      } },
       rdp: {
         info: async () => ({ platform: 'darwin', rendering: 'frames', available: true }),
         onEvent: listener => { fixture.emit = listener; return () => {} },
         connect: async () => ({ id: 'active' }), activate: async () => {}, bounds: async () => {},
-        releaseInput: async () => {}, close: async () => {}
+        input: async event=>fixture.inputs.push(event), releaseInput: async () => {}, close: async () => {}
       }
     }
-    const { createApp, securityState, View } = await import('/@fs/' + project + 'prototypes/rdp/testing/authorization-fixture.mjs')
+    const { createApp, securityState, View, KeyPrompt } = await import('/@fs/' + project + 'prototypes/rdp/testing/authorization-fixture.mjs')
     securityState.locked = false
+    createApp(KeyPrompt,{blocked:false}).mount(document.body.appendChild(document.createElement('div')))
     createApp(View, {
       host: {id:'saved', protocol:'rdp', name:'Test', address:'fixture.invalid', username:'test', port:3389},
       active:true, visible:true, setupTarget:null,
@@ -269,10 +304,63 @@ try {
     for (const id of ['other','active','active']) window.fixture.emit({type:'public-key-request',id})
   })
   assert.deepEqual(await page.evaluate(() => window.fixture.calls), [['read','active']])
+  await page.locator('.rdp-input-host').focus()
   await page.evaluate(()=>{
     for(const id of ['other','active','active'])window.fixture.emit({type:'login-request',id})
   })
   assert.deepEqual(await page.evaluate(() => window.fixture.calls), [['read','active'],['login','active']])
+  await page.evaluate(()=>window.fixture.complete())
+  await page.waitForFunction(()=>document.activeElement?.matches('.rdp-input-host'),null,{timeout:2000})
+  await page.keyboard.type('td7')
+  assert.deepEqual(await page.evaluate(()=>window.fixture.inputs.map(k=>[k.scanCode,k.down])),keyPairs([20,32,8]))
+  // Opening additional SSH tabs on Windows requests another Mac prompt
+  // without changing the outer desktop or its viewport dimensions.
+  for (let i=0;i<2;i++){
+    await page.evaluate(()=>{
+      const fixture=window.fixture
+      fixture.withPin=true
+      fixture.inputs.length=0
+      fixture.focusCount=0
+      const host=document.querySelector('.rdp-input-host')
+      host.onfocus=()=>fixture.focusCount++
+      fixture.emit({type:'login-request',id:'active'})
+    })
+    await page.locator('.key-prompt input[type=password]').fill('fixture-only',{timeout:3000})
+    await page.keyboard.press('Enter')
+    await page.getByText('等待 YubiKey 确认',{exact:true}).waitFor({timeout:3000})
+    assert.equal(await page.evaluate(()=>document.activeElement?.matches('dialog.key-prompt')),true)
+    assert.equal(await page.evaluate(()=>window.fixture.inputs.length),0)
+    await page.evaluate(()=>{
+      const fixture=window.fixture
+      fixture.complete()
+      fixture.restoredByDialog=fixture.focusCount
+    })
+    await page.waitForFunction(()=>window.fixture.focusCount>window.fixture.restoredByDialog && document.activeElement?.matches('.rdp-input-host'),null,{timeout:2000})
+    await page.keyboard.type('td7')
+    assert.deepEqual(await page.evaluate(()=>window.fixture.inputs.map(k=>[k.scanCode,k.down])),keyPairs([20,32,8]))
+  }
+  await page.evaluate(()=>{
+    window.fixture.withPin=false
+    window.fixture.keepFocus=true
+    window.fixture.emit({type:'login-request',id:'active'})
+    window.fixture.complete()
+    const other=document.body.appendChild(document.createElement('input'))
+    other.focus()
+  })
+  await page.keyboard.type('local')
+  assert.equal(await page.evaluate(()=>document.activeElement.value),'local')
+  assert.equal(await page.evaluate(()=>window.fixture.inputs.length),6)
+  await page.evaluate(async ()=>{
+    const target='operator@[fixture.invalid]:22'
+    await window.fixture.prompt({id:'elevate',stage:'insert',role:'fido',elevationTarget:target})
+    await window.fixture.prompt({id:'elevate',stage:'fido-devices',action:'read',serials:[1],login:target})
+  })
+  assert.equal(await page.locator('.key-prompt h2').innerText(),'授权本次提权')
+  assert.match(await page.locator('.key-prompt').innerText(),/提权验证 · operator@/)
+  await page.locator('.key-prompt input[type=password]').fill('test-only')
+  await page.evaluate(()=>window.fixture.prompt({id:'elevate',stage:'closed'}))
+  assert.equal(await page.evaluate(()=>window.fixture.inputs.length),6)
+  assert.equal(await page.locator('.key-prompt').count(),0)
   await page.close()
   process.stdout.write('Passed automatic public-key authorization routing.\n')
   const vault = await browser.newPage()
@@ -282,52 +370,111 @@ try {
   }))
   await vault.goto(server.resolvedUrls.local[0] + 'received.html')
   await vault.evaluate(async project => {
-    const key = { application:'ssh:fixture', fingerprint:'SHA256:fixture', publicKey:'fixture-only' }
+    const key = { name:'master',username:'devops',credentialIdHash:'c'.repeat(64),application:'ssh:fixture', fingerprint:'SHA256:fixture', publicKey:'fixture-only' }
     window.termdesk = {
       window:{ platform:'win32' },
-      vault:{ available:async()=>true, list:async()=>[], update:async()=>{} },
-      fido:{ list:async()=>[], manage:async()=>[key,key], saveLogin:async(...args)=>window.fixture.saved=args }
+      vault:{ available:async()=>true, list:async()=>window.fixture.saved?[{id:'fido:'+window.fixture.saved.id,hosts:[{id:'h',address:'192.0.2.12'}]}]:[], update:async()=>{} },
+      fido:{
+        list:async()=>window.fixture.saved?[window.fixture.saved]:[],
+        manage:async()=>{
+          window.fixture.saved??={...key,id:'a'.repeat(64),remote:'mac'}
+          return {savedIds:[window.fixture.saved.id],previews:[]}
+        },
+        setLoginRoute:async(id,route)=>{
+          if(id!==window.fixture.saved.id)throw new Error('stale')
+          window.fixture.changes.push(route)
+          const nextId=(route==='mac'?'a':'b').repeat(64)
+          window.fixture.saved={...key,id:nextId,remote:route}
+          return nextId
+        },
+        removeLocal:async()=>{window.fixture.saved=null;return true}
+      }
     }
+    await import('/@fs/'+project+'src/renderer/src/styles.css')
     const { createApp, h, ref, securityState, VaultManager } = await import('/@fs/' + project + 'prototypes/rdp/testing/authorization-fixture.mjs')
     securityState.locked=false
     const received = ref([])
-    window.fixture={securityState,received}
+    window.fixture={securityState,received,changes:[]}
     createApp({render:()=>h(VaultManager,{
-      hosts:[], receivedKeys:received.value, 'onUpdate:receivedKeys':keys=>{received.value=keys}
+      hosts:[{id:'h',name:'测试主机',address:'192.0.2.12',port:22,protocol:'ssh'}], receivedKeys:received.value, 'onUpdate:receivedKeys':keys=>{received.value=keys}
     })}).mount('#app')
   },project)
   const read = vault.locator('.keychain-direct-action').filter({hasText:'读取钥匙'})
-  const preview = vault.getByRole('dialog', {name:'来自 Mac 的 SSH 公钥'})
-  const closePreview = async () => {
-    await preview.waitFor()
-    await vault.keyboard.press('Escape')
-    await preview.waitFor({state:'hidden'})
-  }
-  const card = vault.locator('.keychain-tile').filter({hasText:'来自 Mac · 仅公钥'})
+  const card = vault.locator('.keychain-tile').filter({hasText:'master'})
+  const detail = vault.getByRole('dialog', {name:'密钥详情'})
+  const method=label=>detail.getByRole('button',{name:label,exact:true})
+  const selected=async label=>assert.equal(await method(label).getAttribute('aria-pressed'),'true')
   await read.click()
-  await closePreview()
+  await card.waitFor()
   assert.equal(await card.count(),1)
-  assert.equal(await card.locator('.keychain-host-button').count(),0)
-  await card.dblclick()
-  await closePreview()
-  await card.getByRole('button',{name:'移除临时公钥 ssh:fixture'}).click()
-  await card.waitFor({state:'hidden'})
-  await read.click()
-  await closePreview()
-  await vault.evaluate(()=>{window.fixture.securityState.locked=true})
-  await card.waitFor({state:'hidden'})
-  assert.equal(await vault.evaluate(()=>window.fixture.received.value.length),0)
-  await vault.evaluate(()=>{window.fixture.securityState.locked=false})
-  for (const [mode,label] of [['mac','保存为 Mac 授权登录'],['smartcard','保存为智能卡触摸登录']]) {
+  assert.equal(await vault.getByRole('dialog').count(),0)
+  assert.equal(await card.locator('.keychain-identity p').textContent(),'FIDO2 · devops')
+  assert.equal(await card.locator('.keychain-card-actions button').count(),3)
+  await card.click({button:'right'})
+  assert.deepEqual(await vault.getByRole('menuitem').allTextContents(),['查看详情','查看关联主机','复制公钥','从 TermDesk 移除'])
+  await vault.getByRole('menuitem',{name:'查看关联主机'}).click()
+  await vault.getByText('测试主机').waitFor()
+  await vault.keyboard.press('Escape')
+  await card.click({button:'right'})
+  await vault.getByRole('menuitem',{name:'查看详情'}).click()
+  await detail.waitFor()
+  await selected('客户端授权')
+  assert.deepEqual(await detail.locator('dt').allTextContents(),['名称','用户名','类型','RP ID','凭据 ID 摘要','公钥'])
+  assert.deepEqual(await detail.locator('dd').allTextContents(),['master','devops','FIDO2','ssh:fixture','c'.repeat(64),'fixture-only'])
+  assert.doesNotMatch(await detail.innerText(),/Mac|临时公钥|保存为登录凭据|输入 PIN/)
+  assert.equal(await detail.locator('input').count(),0)
+  const bounds=await detail.boundingBox(),copy=await method('复制公钥').boundingBox(),done=await method('完成').boundingBox()
+  assert.equal(bounds.width,500)
+  assert.equal(done.x-copy.x-copy.width,10)
+  assert.equal(bounds.x+bounds.width-done.x-done.width,25)
+  await method('共享智能卡').click()
+  await method('保存修改').waitFor()
+  await vault.keyboard.press('Escape')
+  await detail.waitFor({state:'hidden'})
+  assert.deepEqual(await vault.evaluate(()=>window.fixture.changes),[])
+  for(const [before,after,route] of [['客户端授权','共享智能卡','smartcard'],['共享智能卡','客户端授权','mac']]){
+    await card.dblclick()
+    await selected(before)
+    await method(after).click()
+    await selected(after)
+    await method('保存修改').click()
+    await detail.waitFor({state:'hidden'})
+    assert.equal(await vault.evaluate(()=>window.fixture.changes.at(-1)),route)
     await read.click()
-    await preview.waitFor()
-    const button=preview.getByRole('button',{name:label})
-    assert.ok(await button.isDisabled())
-    await preview.locator('input').fill('fixtureuser')
-    await button.click()
-    await preview.waitFor({state:'hidden'})
-    assert.deepEqual(await vault.evaluate(()=>window.fixture.saved),['fixture-only','fixtureuser',mode])
+    assert.equal(await card.count(),1)
+    await card.hover()
+    await card.locator('.keychain-host-button').click()
+    await vault.getByText('测试主机').waitFor()
+    await vault.keyboard.press('Escape')
+    await card.dblclick()
+    await selected(after)
+    await method('完成').click()
+    await detail.waitFor({state:'hidden'})
   }
+  assert.deepEqual(await vault.evaluate(()=>window.fixture.changes),['smartcard','mac'])
+  await vault.evaluate(()=>{
+    const remote=window.fixture.saved
+    window.termdesk.fido.list=async()=>[remote,{...remote,id:remote.credentialIdHash,remote:undefined,credentialIdHash:undefined}]
+  })
+  await read.click()
+  await card.getByText('FIDO2 · devops · 本机',{exact:true}).waitFor()
+  await card.getByText('FIDO2 · devops · 客户端授权',{exact:true}).waitFor()
+  await vault.evaluate(()=>{window.termdesk.fido.list=async()=>window.fixture.saved?[window.fixture.saved]:[]})
+  await read.click()
+  await card.getByText('FIDO2 · devops',{exact:true}).waitFor()
+  await card.hover()
+  await card.getByRole('button',{name:'删除 master'}).click()
+  await card.waitFor({state:'hidden'})
+  await vault.evaluate(()=>{window.termdesk.fido.manage=async()=>({savedIds:[],previews:[{application:'ssh:old',fingerprint:'SHA256:old',publicKey:'old'}]})})
+  await read.click()
+  await vault.locator('.keychain-tile').dblclick()
+  await detail.waitFor()
+  assert.equal(await detail.getByRole('group',{name:'登录方式'}).count(),0)
+  assert.match(await detail.innerText(),/未读取到有效用户名/)
+  await vault.evaluate(()=>{window.fixture.securityState.locked=true})
+  await detail.waitFor({state:'hidden'})
+  await vault.locator('.keychain-tile').waitFor({state:'hidden'})
+  assert.equal(await vault.evaluate(()=>window.fixture.received.value.length),0)
   await vault.close()
-  process.stdout.write('Passed temporary Mac public key list, preview, removal and lock checks.\n')
+  process.stdout.write('Passed remote credential autosave UI, layout, route editing, reread and lock checks.\n')
 } finally { await browser?.close(); await server.close() }

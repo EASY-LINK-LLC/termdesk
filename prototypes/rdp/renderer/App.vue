@@ -149,7 +149,14 @@ const diagnosticRows = computed(() => {
 
 function existing(id: string) { return !disposed && state.value.tabs.some(tab => tab.id === id) }
 function clearQueuedInput(id: string) { inputGenerations.set(id, (inputGenerations.get(id) || 0) + 1); focusBarriers.delete(id); keyboardInputs.get(id)?.reset(); const tab = state.value.tabs.find(tab => tab.id === id), host = tab && inputHosts.get(tab.key); if (host) host.value = ''; moves.remove(id); wheelAccumulators.delete(id); if (!wheelAccumulators.size && wheelFrame) { cancelAnimationFrame(wheelFrame); wheelFrame = 0 } }
-function releaseInput(id: string) { clearQueuedInput(id); pointerButtons.delete(id); if (api) void api.releaseInput(id).catch(() => {}) }
+function releaseInput(id: string) {
+  clearQueuedInput(id)
+  pointerButtons.delete(id)
+  // release-input clears main-process focus immediately. A refocus before
+  // the next frame must resend focused bounds even at the same dimensions.
+  if (renderingFrames.value) lastLayout = ''
+  if (api) void api.releaseInput(id).catch(() => {})
+}
 function releaseAll() { viewportFocus.value = ''; for (const tab of state.value.tabs) if (tab.id) releaseInput(tab.id) }
 function leaveViewport() { const tab = active.value; if (tab?.id) releaseInput(tab.id); viewportFocus.value = ''; const host = tab && inputHosts.get(tab.key); if (host && document.activeElement === host) host.blur(); scheduleBounds() }
 function releaseToTools(tab: PrototypeTab) { if (!props.visible || disposed || tab.key !== state.value.activeKey) return; leaveViewport()
@@ -157,6 +164,26 @@ function releaseToTools(tab: PrototypeTab) { if (!props.visible || disposed || t
   else (toolsButton.value?.$el as HTMLElement | undefined)?.focus() }
 function markViewportFocused(tab: PrototypeTab) { if (!props.visible || disposed || state.value.locked || state.value.formOpen || tab.key !== state.value.activeKey || tab.state !== 'connected') return; viewportFocus.value = tab.key; const previous = focusBarriers.get(tab.id) || Promise.resolve(); focusBarriers.set(tab.id, Promise.all([previous.catch(() => {}), syncBounds()]).then(() => {})) }
 function focusViewport(tab: PrototypeTab) { if (!props.visible || disposed || state.value.locked || state.value.formOpen || tab.key !== state.value.activeKey || tab.state !== 'connected') return; (renderingFrames.value ? inputHosts.get(tab.key) : viewportElements.get(tab.key))?.focus({ preventScroll: true }); markViewportFocused(tab) }
+// Native approval sheets and the PIN dialog can leave focus on the page.
+// Only return it to the same desktop that owned it before the prompt.
+function captureInputFocus() {
+  const tab = active.value
+  if (!tab || !inputReady(tab) || props.covered) return
+  const host = inputHosts.get(tab.key)
+  if (!host || document.activeElement !== host) return
+  const revision = visibilityRevision
+  return () => {
+    if (disposed || revision !== visibilityRevision || props.covered || !props.visible ||
+        active.value !== tab || !host.isConnected || !document.hasFocus() ||
+        document.visibilityState !== 'visible' || document.querySelector('dialog[open], [aria-modal="true"]')) return
+    const current = document.activeElement
+    if (current !== document.body && current !== host && current !== viewportElements.get(tab.key)) return
+    // Chromium can restore activeElement when closing the PIN dialog without
+    // reactivating the Mac text input context. Give it a new focus transition.
+    if (current === host && !keyboardInputs.get(tab.id)?.isComposing()) host.blur()
+    focusViewport(tab)
+  }
+}
 function bindInputHost(key: string, element: unknown) { if (element instanceof HTMLTextAreaElement) inputHosts.set(key, element); else inputHosts.delete(key) }
 function bindViewport(key: string, element: unknown) {
   const previous = viewportElements.get(key)
@@ -391,7 +418,12 @@ function windowBlur() {
   releaseAll()
   scheduleBounds()
 }
-function windowFocus() { if (state.value.info?.rendering !== 'native') scheduleBounds() }
+function windowFocus() {
+  if (state.value.info?.rendering === 'native') return
+  const tab = active.value
+  if (tab && !props.covered && document.activeElement === inputHosts.get(tab.key)) markViewportFocused(tab)
+  else scheduleBounds()
+}
 function visibility() {
   if (state.value.info?.rendering === 'native') return
   if (document.visibilityState !== 'visible') releaseAll()
@@ -435,7 +467,7 @@ async function windowsSecurity(id:string) {
   await syncBounds()
   if (active.value?.id === id && !props.covered && props.visible && canCommand.value) await command('ctrl-alt-del')
 }
-defineExpose({windowsSecurity,connect:async()=>{await model.loadInfo();await submitConnection()},openForm,showConnectionDetails:toggleDiagnostics,focusTerminal:()=>{if(active.value)focusViewport(active.value);return true},showSftpConnection:()=>{}})
+defineExpose({windowsSecurity,captureInputFocus,connect:async()=>{await model.loadInfo();await submitConnection()},openForm,showConnectionDetails:toggleDiagnostics,focusTerminal:()=>{if(active.value)focusViewport(active.value);return true},showSftpConnection:()=>{}})
 function unload() { form.password = ''; releaseAll(); model.dispose(); if(!props.embedded)clearTips() }
 onMounted(() => {
   observer = new ResizeObserver(scheduleBounds); for (const element of viewportElements.values()) observer.observe(element)

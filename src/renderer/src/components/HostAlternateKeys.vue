@@ -5,7 +5,12 @@ import Select from './ui/Select.vue'
 
 const props=defineProps<{ primary:string; items:CredentialMeta[]; disabled?:boolean }>()
 const selected=defineModel<string[]>({required:true})
-const options=computed(()=>props.items.filter(item=>isFidoReference(item.id)&&item.id!==props.primary).map(credentialOption))
+const options=computed(()=>{
+  const primary=props.items.find(item=>item.id===props.primary)
+  return props.items.filter(item=>isFidoReference(item.id) && item.id!==props.primary &&
+    (primary?.remote ? item.remote && item.username===primary.username && item.fingerprint!==primary.fingerprint : !item.remote)
+  ).map(credentialOption)
+})
 </script>
 
 <template>

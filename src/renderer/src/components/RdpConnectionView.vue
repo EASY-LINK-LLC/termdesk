@@ -24,24 +24,36 @@ const owned=new Set<string>()
 const setupOpen=ref(false), newPort=ref(''), working=ref(false)
 const sessionId=ref(''), connected=ref(false)
 const canSharePublicKeys=isMac&&Boolean(window.termdesk?.fido)
+function afterKeyPrompt(id:string){
+ const restore=surface.value?.captureInputFocus()
+ const revision=lockRevision
+ return async()=>{
+  working.value=false
+  await nextTick()
+  if(!disposed&&revision===lockRevision&&!securityState.locked&&props.visible&&connected.value&&
+     !working.value&&!setupOpen.value&&id===sessionId.value)restore?.()
+ }
+}
 async function approveLogin(id:string){
  if(!canSharePublicKeys||id!==sessionId.value||!connected.value||!props.visible||working.value||securityState.locked||disposed)return
+ const finish=afterKeyPrompt(id)
  working.value=true
  try{await window.termdesk!.fido!.approveLogin(id)}
  catch(error){
   if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(error instanceof Error?error.message:'远程登录授权失败','error')
- }finally{working.value=false}
+ }finally{await finish()}
 }
 async function sharePublicKeys(){
  const id=sessionId.value
  if(!id||!connected.value||!props.visible||working.value||securityState.locked||!window.termdesk?.fido)return
+ const finish=afterKeyPrompt(id)
  working.value=true
  try{
   await window.termdesk.fido.manage('read',id)
   if(!disposed&&!securityState.locked&&sessionId.value===id)notify('SSH 公钥已提交，请在 Windows 中查看')
  }catch(error){
   if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(error instanceof Error?error.message:'无法发送 SSH 公钥','error')
- }finally{working.value=false}
+ }finally{await finish()}
 }
 const portError=computed(()=>{
  const port=Number(newPort.value)

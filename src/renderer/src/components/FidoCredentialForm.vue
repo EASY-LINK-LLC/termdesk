@@ -48,10 +48,15 @@ async function submit(){
     const input=props.action==='read'?{action:'read' as const,serial,pin:pin.value}:
       {action:'create' as const,serial,pin:pin.value,name:name.value.trim(),username:username.value.trim()}
     clearPin()
+    // End Mac password editing while the field is still enabled and mounted.
+    // Keep focus inside the approval dialog until signing actually finishes.
+    if(props.login && panel.value?.querySelector('#fido-device-pin')===document.activeElement)
+      panel.value?.closest('dialog')?.focus({preventScroll:true})
     await window.termdesk.fido.submitPin(props.promptId,input)
   }catch(error){
     if(selected.value!==serial)return
     busy.value=false
+    if(props.login)void focusStep()
     errorMessage.value=error instanceof Error?error.message.replace(/^Error invoking remote method '[^']+': Error: /,''):'无法提交，请重新读取钥匙'
   }
 }

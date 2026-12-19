@@ -37,7 +37,7 @@ it.skipIf(process.platform==='win32')('rebuilds even a valid cached Windows help
  await writeFile(script,'process.exit(1)')
  await expect(prepare(context)).rejects.toThrow()
 })
-it.each(['helper','runtime'])('rejects a stale Windows %s before packaging FIDO',async stale=>{
+it.each(['helper','runtime','credentials.py','windows_reader.py'])('rejects a stale Windows %s before packaging FIDO',async stale=>{
  const project=await root(),source=join(project,'source'),resources=join(project,'resources')
  const archive=join(resources,'app.asar')
  const put=async(path:string,content:string)=>{await mkdir(join(path,'..'),{recursive:true});await writeFile(path,content)}
@@ -45,7 +45,11 @@ it.each(['helper','runtime'])('rejects a stale Windows %s before packaging FIDO'
   put(join(source,'out/main/index.js'),'termdesk-yubikey.exe'),
   put(join(project,'out/main/index.js'),'termdesk-yubikey.exe'),
   put(join(source,'node_modules/@serialport/bindings-cpp/prebuilds/win32-x64/binding.node'),'fixture'),
-  put(join(source,'prototypes/rdp/runtime.cjs'),'stale'),
+  put(join(source,'prototypes/rdp/runtime.cjs'),stale==='runtime'?'stale':'fresh'),
+  ...['credentials.py','windows_reader.py'].flatMap(name=>[
+   put(join(project,'native/fido2',name),'fresh'),
+   put(join(resources,'fido2',name),stale===name?'stale':'fresh')
+  ]),
   put(join(project,'prototypes/rdp/runtime.cjs'),'fresh'),
   put(join(project,'prototypes/rdp/native/windows/out/termdesk-rdp-host.exe'),'fresh'),
   put(join(resources,'rdp/termdesk-rdp-host.exe'),stale==='helper'?'stale':'fresh'),
@@ -55,7 +59,7 @@ it.each(['helper','runtime'])('rejects a stale Windows %s before packaging FIDO'
  await createPackage(source,archive)
  try {
   await expect(verify({appOutDir:project,packager:{projectDir:project},electronPlatformName:'win32'}))
-   .rejects.toThrow(stale==='helper'?'RDP 组件与本次编译不一致':'打包期间构建文件发生变化')
+   .rejects.toThrow(stale==='helper'?'RDP 组件与本次编译不一致':stale==='runtime'?'打包期间构建文件发生变化':'YubiKey 脚本与源码不一致：'+stale)
  } finally {uncache(archive)}
 })
 it('reads the packaged Windows main entry and rejects development builds before bundling FIDO',async()=>{

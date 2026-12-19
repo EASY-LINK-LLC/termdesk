@@ -4,7 +4,7 @@
  * https://github.com/FreeRDP/FreeRDP/blob/master/include/freerdp/scancode.h
  * https://github.com/FreeRDP/FreeRDP/blob/master/include/freerdp/input.h
  *
- * Printable text and IME commits use the Unicode input path below. Pause,
+ * Mac ABC keys use scancodes. IME and layout-specific text use Unicode. Pause,
  * PrintScreen, media and unlisted international physical keys are omitted
  * rather than guessing their special sequences or keyboard layouts.
  */
@@ -80,6 +80,18 @@ export interface KeyboardStroke {
   isComposing?: boolean; keyCode?: number
 }
 
+// A matching ABC key can be sent immediately, even when the hidden input
+// never receives beforeinput or the Windows app ignores Unicode key packets.
+const abcSymbols:Readonly<Record<string,string>> = {
+  Space:'  ', Minus:'-_', Equal:'=+', BracketLeft:'[{', BracketRight:']}', Backslash:'\\|',
+  Semicolon:';:', Quote:"'\"", Backquote:'`~', Comma:',<', Period:'.>', Slash:'/?'
+}
+function matchesABC({code,key,shiftKey}:KeyboardStroke) {
+  if (/^Key[A-Z]$/.test(code)) return key === (shiftKey ? code[3] : code[3].toLowerCase())
+  if (/^Digit[0-9]$/.test(code)) return key === (shiftKey ? ')!@#$%^&*('[Number(code[5])] : code[5])
+  return Object.hasOwn(abcSymbols,code) && key === abcSymbols[code][shiftKey ? 1 : 0]
+}
+
 export function validInputText(text: string) {
   if (!text || text.length > 4096 || text.includes('\0')) return false
   for (let index = 0; index < text.length; index++) {
@@ -123,7 +135,13 @@ export function createKeyboardInput(options: { platform: string; send: (input: K
       if (!interceptedPaste.has(event.code)) { interceptedPaste.add(event.code); options.paste() }
       return true
     }
-    if (down && !event.ctrlKey && !event.altKey && !event.metaKey && [...event.key].length === 1) return false
+    if (down && !event.ctrlKey && !event.altKey && !event.metaKey && [...event.key].length === 1) {
+      const shifted = pressed.has('ShiftLeft') || pressed.has('ShiftRight')
+      if (options.platform !== 'darwin' || shifted !== event.shiftKey || !matchesABC(event)) return false
+      // keydown is cancelled by the viewport. Also ignore a matching
+      // trailing text event from an input method that still commits it.
+      committed = echoed = event.key
+    }
     let mapped = mapPhysicalKey(event.code)
     if (options.platform === 'darwin' && event.code.startsWith('Meta')) mapped = mapPhysicalKey(event.code === 'MetaRight' ? 'ControlRight' : 'ControlLeft')
     if (!mapped) return false
@@ -138,6 +156,8 @@ export function createKeyboardInput(options: { platform: string; send: (input: K
     } else {
       const previous = pressed.get(event.code)
       if (!previous) return false
+      if (event.key === committed) committed = undefined
+      if (event.key === echoed) echoed = undefined
       pressed.delete(event.code)
       const id = identity(previous), count = (held.get(id) || 1) - 1
       if (count) held.set(id, count)

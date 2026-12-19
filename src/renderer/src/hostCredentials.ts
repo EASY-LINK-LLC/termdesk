@@ -44,6 +44,16 @@ export function useHostCredentials(draft:Host,open:Ref<boolean>,api:VaultApi|und
   if(host.id.startsWith('demo-'))throw new Error('演示主机不能使用已保存凭据，请新建真实主机')
   const item=items.value.find(value=>value.id===choice.value)
   if(!available.value||!item)throw new Error('所选凭据暂不可用，请重试或选择连接时输入')
+  if(isFidoReference(item.id)){
+   const fingerprints=new Set([item.fingerprint])
+   for(const id of alternates.value){
+    const other=items.value.find(key=>key.id===id)
+    if(!other||!isFidoReference(id)||Boolean(item.remote)!==Boolean(other.remote)||
+       (item.remote&&(other.username!==host.username||fingerprints.has(other.fingerprint))))
+      throw new Error('备用钥匙与主钥匙不匹配，请重新选择')
+    fingerprints.add(other.fingerprint)
+   }
+  }
   if(host.auth!==(item.kind==='key'?'key':'password')||item.username&&item.username!==host.username)throw new Error('账号或认证方式与所选凭据不匹配，请重新选择')
  }
  async function apply(host:Host){

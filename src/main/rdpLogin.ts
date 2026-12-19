@@ -1,10 +1,22 @@
 import { createHash } from 'node:crypto'
 import ssh2 from 'ssh2'
 import { publicKeyPreview } from './rdpPublicKeys'
+import { sudoChallenge, sudoNamespace, sudoSigningData } from './sudoAgent'
 
 export type HostProof = {session:string;hostKey:string;algorithm:string;signature:string}
 export type LoginRequest = HostProof & {route:'mac'|'smartcard';address:string;port:number;username:string;mode:'terminal'|'sftp';publicKey:string}
 export const invalidLogin = '无法验证 SSH 登录请求或服务器身份，已拒绝签名'
+// Only fixed diagnostics may cross the SSH agent error boundary.
+export const loginChannelErrors = new Map([
+  ['rdp-login-unavailable','当前 RDP 签名通道不可用，请重新连接远程桌面'],
+  ['rdp-login-open','Windows 无法打开 RDP 签名通道，请重新连接远程桌面'],
+  ['rdp-login-write','Windows 未能通过 RDP 发送登录请求，请重新连接远程桌面'],
+  ['rdp-login-read','Windows 等待客户端签名时读取通道失败，请重新连接远程桌面'],
+  ['rdp-login-invalid','收到的 RDP 签名响应无效或与本次登录不匹配，请重新登录'],
+  ['rdp-login-timeout','等待客户端授权或签名超时，请在 90 秒内完成授权和触摸'],
+  ['rdp-login-cancelled','客户端已取消或未完成本次登录授权，请在客户端确认后重试'],
+  ['rdp-login-ended','本次 SSH 登录已结束，请重新登录'],
+])
 function valid(condition: unknown): asserts condition {
   if (!condition) throw new Error(invalidLogin)
 }
@@ -45,16 +57,74 @@ export function verifyLogin(request:LoginRequest, known:Record<string,string>) {
   const endpoint='['+address.toLowerCase()+']:'+port
   valid(known && typeof known==='object' && !Array.isArray(known))
   const trusted=Object.hasOwn(known,endpoint)
-  if(trusted && known[endpoint]!==fingerprint)throw new Error('SSH 服务器指纹与 Mac 信任记录不一致，已拒绝签名')
+  if(trusted && known[endpoint]!==fingerprint)throw new Error('SSH 服务器指纹与客户端信任记录不一致，已拒绝签名')
   const [kind,blob]=key.publicKey.split(' ')
   const data=Buffer.concat([field(session),Buffer.from([50]),field(username),field('ssh-connection'),
     field('publickey'),Buffer.from([1]),field(kind),field(Buffer.from(blob,'base64'))])
   return {key,endpoint,fingerprint,trusted,data,challenge:createHash('sha256').update(data).digest('base64')}
 }
 
-export function parseLogin(payload:string) {
+export type LoginKey=Pick<LoginRequest,'route'|'publicKey'>
+export type LoginGroup=LoginRequest & {alternates?:LoginKey[]}
+export function verifyLoginGroup(group:LoginGroup,known:Record<string,string>) {
+  valid(group && typeof group==='object' && !Array.isArray(group))
+  const {alternates,...first}=group
+  if(alternates===undefined)return [{request:first,...verifyLogin(first,known)}]
+  valid(Array.isArray(alternates)&&alternates.length>0&&alternates.length<128)
+  const seen=new Set([first.publicKey])
+  const requests=[first,...alternates.map(item=>{
+    valid(item && Object.keys(item).sort().join(',')==='publicKey,route' && !seen.has(item.publicKey))
+    seen.add(item.publicKey)
+    return {...first,route:item.route,publicKey:item.publicKey}
+  })]
+  return requests.map(request=>({request,...verifyLogin(request,known)}))
+}
+
+function parseAuthorization(payload:string):unknown {
   try {
-    const request:LoginRequest=JSON.parse(bytes(payload,16384).toString('utf8'))
-    return request
+    return JSON.parse(bytes(payload,16384).toString('utf8'))
   } catch { throw new Error(invalidLogin) }
+}
+
+// The relay carries no command, arbitrary signing bytes, host or key selector.
+// Both ends derive the SSHSIG namespace from the approved terminal login.
+export function elevationPayload(login:LoginRequest,data:Buffer) {
+  const namespace=sudoNamespace(Buffer.from(login.hostKey,'base64'),login.username)
+  if(login.route!=='mac' || login.mode!=='terminal' || !sudoChallenge(data,namespace))
+    throw new Error('提权请求与当前 SSH 登录不匹配')
+  return Buffer.from(JSON.stringify({
+    purpose:'sudo',session:login.session,digest:data.subarray(-64).toString('base64')
+  })).toString('base64')
+}
+
+type ApprovedTerminal={request:LoginRequest;used:Set<string>}
+export class RdpElevation {
+  // The scope object belongs to one live RDP connection in the Mac main process.
+  private readonly sessions=new WeakMap<object,Map<string,ApprovedTerminal>>()
+  remember(scope:object,request:LoginRequest) {
+    if(request.route!=='mac'||request.mode!=='terminal')return
+    let terminals=this.sessions.get(scope)
+    if(!terminals){terminals=new Map();this.sessions.set(scope,terminals)}
+    if(terminals.has(request.session))return
+    if(terminals.size>=128)terminals.delete(terminals.keys().next().value!)
+    terminals.set(request.session,{request:{...request},used:new Set()})
+  }
+  // Each challenge is consumed even when the user rejects the prompt.
+  resolve(scope:object,payload:string,known:Record<string,string>) {
+    const packet=parseAuthorization(payload)
+    valid(packet && typeof packet==='object')
+    if(!('purpose' in packet))return {elevation:false as const,group:verifyLoginGroup(packet as LoginGroup,known)}
+    valid(packet.purpose==='sudo' && Object.keys(packet).sort().join(',')==='digest,purpose,session')
+    const {session,digest}=packet as {session:string;digest:string;purpose:'sudo'}
+    const terminal=this.sessions.get(scope)?.get(session)
+    if(!terminal)throw new Error('找不到本次远程桌面中已授权的 SSH 终端，请重新登录')
+    const {request,used}=terminal
+    const verified=verifyLogin(request,known)
+    const namespace=sudoNamespace(Buffer.from(request.hostKey,'base64'),request.username)
+    const data=sudoSigningData(namespace,bytes(digest,88))
+    if(used.has(digest))throw new Error('本次提权请求已处理，请重新发起')
+    if(used.size>=512)throw new Error('本次 SSH 会话授权次数已达上限，请重新登录')
+    used.add(digest)
+    return {elevation:true as const,group:[{...verified,request,data,challenge:createHash('sha256').update(data).digest('base64')}]}
+  }
 }

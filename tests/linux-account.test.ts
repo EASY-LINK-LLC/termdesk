@@ -80,6 +80,49 @@ sh probe
     expect(result.stdout.trim().split('\n')).toEqual(['available','used','used','available'])
   })
 
+  it('checks the selected keys before creating the account and releases a failed one-click claim',async()=>{
+    const ssh=remote({code:34}),save=vi.fn(),probe=vi.fn()
+    const ops=accountOperations(save,{...portAccess,probe})
+    const run=vi.fn(async(_script:string)=>({code:0,output:'available'}))
+    await expect(ops.initializeOnce(run,()=>ops.create(ssh.client,input,[publicKey],ns))).rejects.toThrow(/FIDO2.*未创建账号/)
+    expect(run.mock.calls[1][0]).toContain('action=release')
+    expect(ssh.commands).toHaveLength(1)
+    expect(ssh.commands[0]).not.toContain(publicKey)
+    expect(ssh.inputs[0]).toBe(publicKey+'\n')
+    expect(save).not.toHaveBeenCalled()
+    expect(probe).not.toHaveBeenCalled()
+    if(process.platform==='win32')return
+    const script=ssh.commands[0]
+    const start=script.indexOf('checked=0'),end=script.indexOf('useradd -p')
+    expect(start).toBeGreaterThan(0)
+    expect(start).toBeLessThan(end)
+    // Run only the read-only validation block, with a simulated server parser.
+    const check=script.slice(start,end).replace('ssh-keygen -lf -','mock_keygen')
+    const parse=(outcome:string,data:string)=>spawnSync('sh',['-c',`mock_keygen() { cat >/dev/null; ${outcome}; }\n${check}`],{input:data,encoding:'utf8'})
+    expect(parse('return 1',publicKey+'\n').status).toBe(34)
+    expect(parse('return 0',publicKey+'\n').status).toBe(34)
+    expect(parse('return 1','ssh-ed25519 AQID\n').status).toBe(35)
+    expect(parse('echo valid','').status).toBe(36)
+    const ok=parse('echo valid',publicKey+'\n')
+    expect(ok.status).toBe(0)
+    expect(ok.stdout).toBe('')
+  })
+
+  it('reports the key failure stage for terminal and direct retries without leaking server output',async()=>{
+    const ssh=remote({code:0,output:'1001'},{code:53,output:'private server output'},{code:56})
+    const ops=accountOperations(vi.fn(),portAccess)
+    const first=await ops.create(ssh.client,input,[publicKey],ns)
+    expect(first).toMatchObject({pendingStep:'keys',detail:expect.stringContaining('authorized_keys')})
+    expect(first.detail).not.toContain('private server output')
+    expect(await ops.retry(ssh.client,input.username,'')).toMatchObject({pendingStep:'keys',detail:expect.stringContaining('FIDO2')})
+    expect(ssh.commands.filter(cmd=>cmd.includes('useradd -p'))).toHaveLength(1)
+    const terminal=accountOperations(vi.fn(),portAccess)
+    const request={username:input.username,mode:'terminal' as const,sudo:false,credentialId:input.credentialId}
+    await expect(terminal.create(ssh.client,request,[publicKey],ns,async()=>({code:34,output:''}))).rejects.toThrow(/FIDO2.*未创建账号/)
+    const result=await terminal.create(ssh.client,request,[publicKey],ns,async()=>({code:51,output:'TD_UID=1001'}))
+    expect(result).toMatchObject({pendingStep:'keys',detail:expect.stringContaining('主目录')})
+  })
+
   it('hands a failed key installation to account management without changing the port, policy or password',async()=>{
     const ssh=remote({code:0,output:'1001'},{code:1},{code:0},{code:0})
     const save=vi.fn(),ops=accountOperations(save,portAccess)
@@ -287,7 +330,7 @@ sh probe
     await expect(session.retry(ssh.client,'root',input.rootPassword)).rejects.toThrow('没有可重试')
     expect(await session.retry(ssh.client,'fixture',input.rootPassword)).toMatchObject({keyStatus:'installed'})
     expect(ssh.commands[2]).toBe(ssh.commands[1])
-    expect(ssh.inputs).toEqual(['', publicKey+'\n', publicKey+'\n',publicKey+'\n','','root:'+input.rootPassword+'\n',''])
+    expect(ssh.inputs).toEqual([publicKey+'\n', publicKey+'\n', publicKey+'\n',publicKey+'\n','','root:'+input.rootPassword+'\n',''])
     expect(ssh.commands.join('\n')).not.toContain(input.rootPassword)
     await expect(session.retry(ssh.client,'fixture',input.rootPassword)).rejects.toThrow('没有可重试')
   })
@@ -355,7 +398,7 @@ sh probe
     const ssh = remote({code:0,output:'1001'},{code:0},{code:0})
     const result = await accountOperations(async()=>{},portAccess).create(ssh.client,{...input,sudo:false},[publicKey],ns)
     expect(result).toMatchObject({sudo:false,keyStatus:'installed'})
-    expect(ssh.inputs).toEqual(['',publicKey+'\n','','root:'+input.rootPassword+'\n',''])
+    expect(ssh.inputs).toEqual([publicKey+'\n',publicKey+'\n','','root:'+input.rootPassword+'\n',''])
   })
 
   it('retries local persistence with the confirmed password without rotating it again',async()=>{
@@ -482,7 +525,7 @@ sh probe
       const operation = accountOperations(save, {...portAccess,current:2222, probe})
       await expect(operation.create(ssh.client,input,[publicKey],ns)).rejects.toThrow(message)
       expect(ssh.commands).toHaveLength(1)
-      expect(ssh.inputs).toEqual([''])
+      expect(ssh.inputs).toEqual([publicKey+'\n'])
       expect(save).not.toHaveBeenCalled()
       expect(probe).not.toHaveBeenCalled()
       if (process.platform === 'win32') return

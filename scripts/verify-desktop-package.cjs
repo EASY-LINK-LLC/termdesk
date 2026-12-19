@@ -53,6 +53,12 @@ module.exports = async function verifyDesktopPackage(context) {
     const path = join(...name.slice(1).split('/'))
     if (!extractFile(archive, path).equals(readFileSync(join(root, path)))) throw new Error('打包期间构建文件发生变化，请重新打包：' + name)
   }
+  // The service binds the digest of the copied runtime. Verify its inputs
+  // first so that a stale worker cannot be sealed into a new installer.
+  for (const name of ['credentials.py', 'windows_reader.py']) {
+    if (!readFileSync(join(root, 'native/fido2', name)).equals(readFileSync(join(resources, 'fido2', name))))
+      throw new Error('Windows 安装包的 YubiKey 脚本与源码不一致：' + name)
+  }
   await packWindowsFido(context)
   for (const name of ['fido2/termdesk-yubikey.exe', 'fido2/windows_reader.py', 'rdp/termdesk-rdp-host.exe']) {
     const file = statSync(join(resources, name))

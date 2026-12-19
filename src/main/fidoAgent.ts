@@ -6,7 +6,9 @@ export class FidoPinRequired extends Error {}
 export interface HardwareIdentity {
   remoteRoute?:'mac'|'smartcard'
   remoteMessage?:string
+  remoteSelect?:(request:import('./rdpLogin').LoginRequest,signal:AbortSignal)=>Promise<HardwareIdentity>
   remoteLogin?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal)=>Promise<Buffer>
+  remoteSudo?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal)=>Promise<Buffer>
   beforePrompt?:()=>void
   select?:(pin:string|undefined,signal:AbortSignal)=>Promise<HardwareIdentity>
   publicKey:string
@@ -17,7 +19,8 @@ export interface HardwareIdentity {
 }
 
 export class FidoAgent extends BaseAgent {
-  login?: (data:Buffer,signal:AbortSignal)=>Promise<Buffer>
+  selectRemote?: HardwareIdentity['select']
+  signRequest?: (data:Buffer,signal:AbortSignal)=>Promise<Buffer>
   private blob:Buffer
   private pinRevision=0
   private matchedPin?:Buffer
@@ -56,7 +59,7 @@ export class FidoAgent extends BaseAgent {
   }
   getStream?: (cb: GetStreamCallback) => void
   getIdentities(callback:IdentityCallback){
-    const select=this.identity.select
+    const select=this.selectRemote??this.identity.select
     if(!select){callback(null,[this.blob]);return}
     const signal=this.operation.signal
     const match=async()=>{
@@ -106,7 +109,7 @@ export class FidoAgent extends BaseAgent {
     const challenge=createHash('sha256').update(data).digest('base64')
     const sign=async()=>{
       this.beginPrompt()
-      if(this.login)return this.login(data,signal)
+      if(this.signRequest)return this.signRequest(data,signal)
       if(this.matchedPin){
         const pin=this.matchedPin.toString()
         this.clearPin()

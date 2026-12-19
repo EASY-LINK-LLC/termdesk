@@ -319,6 +319,18 @@ def manage(ctap, request, serial=None):
     if request["action"] == "login":
         # Discover and use the matching resident key on this same connection.
         entries = credential_list(reader, serial)["entries"]
+        if "candidates" in request:
+            # Keep the device open. Only the candidate index leaves before PK_OK.
+            by_key = {entry["publicKey"]: entry for entry in entries if entry.get("publicKey")}
+            for index, item in enumerate(request["candidates"]):
+                match = by_key.get(item["publicKey"])
+                if not match:
+                    continue
+                print(json.dumps({"matchedIndex": index}), flush=True)
+                if sys.stdin.buffer.readline() != b'{"ready":true}\n':
+                    raise UserError("已取消 SSH 登录")
+                return sign_ssh(ctap, {**match, "pin": pin, "challenge": item["challenge"]})
+            raise UserError("当前 YubiKey 未匹配这台主机的登录钥匙")
         match = next((item for item in entries if item.get("publicKey") == request["publicKey"]), None)
         if not match:
             raise UserError("所选 YubiKey 上没有本次登录公钥")

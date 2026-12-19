@@ -5,8 +5,8 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { rdpLocalOnly, type FidoRequest, type FidoSnapshot, type PublicKeyPreview } from '../shared/fido'
-import { verifyLogin, type LoginRequest } from './rdpLogin'
-import { publicKeyPreview } from './rdpPublicKeys'
+import { elevationPayload, loginChannelErrors, verifyLogin, verifyLoginGroup, type LoginGroup, type LoginRequest } from './rdpLogin'
+import { receivedPublicKey } from './rdpPublicKeys'
 import type { StoredResidentCredential } from './fidoCredentials'
 import { FidoPinRequired } from './fidoAgent'
 
@@ -38,7 +38,7 @@ export function manageFido(action:FidoRequest['action'], root:string, runtime:st
     if (result && 'remoteKeys' in result) {
       const keys = result.remoteKeys
       if (process.platform !== 'win32' || action !== 'read' || !Array.isArray(keys) || !keys.length || keys.length > 128) throw new Error('远程桌面公钥列表无效')
-      return {remoteKeys:keys.map(publicKeyPreview)}
+      return {remoteKeys:keys.map(receivedPublicKey)}
     }
     if (!result || !('entries' in result) || !Array.isArray(result.entries)) throw new Error('无法读取 YubiKey 返回的数据')
     return result
@@ -54,15 +54,25 @@ function checkedLoginSignature(result:HelperReply, uv:boolean) {
   return sig
 }
 
-export async function approveMacLogin(publicKey:string,challenge:string,root:string,runtime:string,signal:AbortSignal,touch:()=>void,prompt:PinPrompt) {
-  if(process.platform!=='darwin')throw new Error('请在 Mac 上完成授权')
-  const result=await runHelper({action:'login',publicKey,challenge},root,runtime,signal,touch,undefined,(serials,submit)=>{
+export async function approveMacLogin(publicKey:string,challenge:string,root:string,runtime:string,signal:AbortSignal,touch:()=>void,prompt:PinPrompt,
+  group?:{candidates:{publicKey:string;challenge:string}[];matched:(index:number)=>Promise<void>}) {
+  if(process.platform!=='darwin')throw new Error('请在支持授权的远程桌面客户端完成操作')
+  const request=group?{action:'login',candidates:group.candidates}:{action:'login',publicKey,challenge}
+  const result=await runHelper(request,root,runtime,signal,touch,undefined,(serials,submit)=>{
     prompt(serials,fields=>{
       if(fields.action!=='read'||!serials.includes(fields.serial))throw new Error('所选钥匙不可用')
       validatePin(fields)
       submit({action:'read',serial:fields.serial,pin:fields.pin})
     })
-  })
+  },undefined,group?.matched)
+  signal.throwIfAborted()
+  return checkedLoginSignature(result,true)
+}
+
+export async function windowsElevation(request:LoginRequest,data:Buffer,root:string,runtime:string,signal:AbortSignal) {
+  if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
+  const payload=elevationPayload(request,data)
+  const result=await runHelper({payload},root,runtime,signal,()=>{},undefined,undefined,'--rdp-login')
   signal.throwIfAborted()
   return checkedLoginSignature(result,true)
 }
@@ -75,6 +85,41 @@ export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|
   const input={payload:Buffer.from(JSON.stringify(request)).toString('base64')}
   const result=await runHelper(input,root,runtime,signal,()=>{},undefined,undefined,'--rdp-login')
   signal.throwIfAborted()
+  return finishWindowsLogin(result,verified,mac,root,runtime,signal)
+}
+
+// Hold the same foreground RDP request open between key discovery and PK_OK.
+// The client only signs after ssh2 requests the exact verified SSH login bytes.
+export async function windowsSelectLogin(group:LoginGroup,root:string,runtime:string,signal:AbortSignal) {
+  if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
+  const candidates=verifyLoginGroup(group,{})
+  const payload=Buffer.from(JSON.stringify(group)).toString('base64')
+  if(payload.length>16384)throw new Error('登录钥匙过多，请减少备用钥匙数量')
+  let resolveIndex!:(index:number)=>void, rejectIndex!:(error:unknown)=>void, proceed!:()=>void
+  const selected=new Promise<number>((resolve,reject)=>{resolveIndex=resolve;rejectIndex=reject})
+  const ready=new Promise<void>(resolve=>{proceed=resolve})
+  const matched=async(index:number)=>{
+    if(!candidates[index])throw new Error('远程登录钥匙无效')
+    resolveIndex(index)
+    await ready
+  }
+  const reply=runHelper({payload},root,runtime,signal,()=>{},undefined,undefined,'--rdp-login',matched)
+  void reply.then(()=>rejectIndex(new Error('客户端未匹配登录钥匙')),rejectIndex)
+  const index=await selected
+  const verified=candidates[index]
+  let used=false
+  return {index,sign:async(data:Buffer)=>{
+    signal.throwIfAborted()
+    if(used||!verified.data.equals(data))throw new Error('SSH 登录请求与当前会话不匹配')
+    used=true
+    proceed()
+    const result=await reply
+    signal.throwIfAborted()
+    return finishWindowsLogin(result,verified,verified.request.route==='mac',root,runtime,signal)
+  }}
+}
+
+async function finishWindowsLogin(result:HelperReply,verified:ReturnType<typeof verifyLogin>,mac:boolean,root:string,runtime:string,signal:AbortSignal){
   if(mac)return checkedLoginSignature(result,true)
   if(!('cardId' in result)||typeof result.cardId!=='string')throw new Error('未授权共享智能卡')
   const raw=Buffer.from(result.cardId,'base64')
@@ -84,7 +129,7 @@ export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|
   const signed=await runHelper({action:'card-login',application:verified.key.application,publicKey:verified.key.publicKey,
     challenge:verified.challenge,id,handle:result.cardId},root,runtime,signal,()=>{},undefined,undefined,'--rdp-touch')
   signal.throwIfAborted()
-  if('pinRequired' in signed)throw new Error('智能卡触摸未完成，请检查共享或改用 Mac 授权')
+  if('pinRequired' in signed)throw new Error('智能卡触摸未完成，请检查共享或改用 客户端授权')
   return checkedLoginSignature(signed,false)
 }
 
@@ -148,7 +193,7 @@ function parseDeviceList(line: string): number[] | undefined {
 
 let hardwareBusy = false
 async function runHelper(request: object, root: string, runtime: string, signal: AbortSignal,
-  onTouch: () => void, onProgress?: DiscoveryProgress, onPin?: PinPrompt, channel?:'--rdp-login'|'--rdp-touch'): Promise<HelperReply> {
+  onTouch: () => void, onProgress?: DiscoveryProgress, onPin?: PinPrompt, channel?:'--rdp-login'|'--rdp-touch', onMatch?:(index:number)=>Promise<void>): Promise<HelperReply> {
   if (hardwareBusy) throw new Error('另一项 YubiKey 操作正在进行，请在完成后重试')
   const card=channel==='--rdp-touch'
   const { executable, args, service } = card ?
@@ -180,11 +225,12 @@ async function runHelper(request: object, root: string, runtime: string, signal:
         try {
           // Device list updates precede the final, unterminated result.
           const reply = JSON.parse(stdout.slice(stdout.lastIndexOf('\n') + 1))
-          if(channel && reply.error)throw new Error(channel==='--rdp-touch'?'智能卡触摸未完成，请检查共享或改用 Mac 授权':'Mac 未授权或签名通道不可用，请检查 RDP 连接')
+          if(channel==='--rdp-touch' && reply.error)throw new Error('智能卡触摸未完成，请检查共享或改用 客户端授权')
+          if(relay && reply.error)throw new Error(loginChannelErrors.get(reply.error) ?? loginChannelErrors.get('rdp-login-unavailable'))
           if (service && reply.error === 'rdp-local-only') throw new Error(rdpLocalOnly)
-          if (service && reply.error === 'rdp-public-unavailable') throw new Error('当前远程桌面没有公钥通道。请在 Mac 和 Windows 上使用 TermDesk 0.2.18 或更新版本并重新连接。')
-          if (service && reply.error === 'rdp-public-cancelled') throw new Error('Mac 已取消或未完成本次公钥读取。')
-          if (service && reply.error === 'rdp-public-expired') throw new Error('未收到有效的 SSH 公钥，请重新点击「读取钥匙」并在 Mac 上确认发送。')
+          if (service && reply.error === 'rdp-public-unavailable') throw new Error('当前远程桌面没有公钥通道。请确认客户端支持公钥转发，更新两端的 TermDesk 并重新连接。')
+          if (service && reply.error === 'rdp-public-cancelled') throw new Error('客户端已取消或未完成本次公钥读取。')
+          if (service && reply.error === 'rdp-public-expired') throw new Error('未收到有效的 SSH 公钥，请重新点击「读取钥匙」并在客户端确认发送。')
           if (reply.error) throw new Error(String(reply.error))
           resolve(reply.result)
         } catch (e) { reject(e) }
@@ -209,6 +255,18 @@ async function runHelper(request: object, root: string, runtime: string, signal:
         else input.write(packet, clear)
       }
 
+      if(onMatch){
+        let seen=false
+        createInterface({input:child.stdout!}).on('line',line=>{
+          if(!line.startsWith('{"matchedIndex":')||signal.aborted)return
+          const match=/^\{"matchedIndex":\s*(\d{1,3})\}$/.exec(line)
+          if(seen||!match){child.kill('SIGKILL');return}
+          seen=true
+          void onMatch(Number(match[1])).then(()=>{
+            if(!signal.aborted && input.writable)send({ready:true},true)
+          }).catch(()=>child.kill('SIGKILL'))
+        })
+      }
       if (onPin) {
         // stdout is private to this invocation. Never log the serial or the PIN.
         let current: number[] | undefined
@@ -224,11 +282,11 @@ async function runHelper(request: object, root: string, runtime: string, signal:
             if (current !== serials || signal.aborted || !input.writable) throw new Error('YubiKey 操作已结束')
             current = undefined
             clearInterval(probe)
-            send(fields, true)
+            send(fields, !onMatch)
           })
         })
       }
-      send(request, !onPin)
+      send(request, !onPin && !onMatch)
       if(relay){
         // Give the current-session bridge time to withdraw its Mac prompt on EOF.
         stopRelay=()=>{

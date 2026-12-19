@@ -215,7 +215,7 @@ function state(session, value, code) {
   const message = messages[safeCode] ?? (safeCode?.startsWith('rdp-disconnected-') ? `RDP 连接已断开（系统代码 ${safeCode.slice('rdp-disconnected-'.length)}）。` : safeCode?.startsWith('activex-fatal-') ? `Windows RDP 控件发生错误（系统代码 ${safeCode.slice('activex-fatal-'.length)}）。` : undefined)
   if (session.id === fullscreenSession && value !== 'connected') restoreSessionWindow()
   session.state = value
-  if (value !== 'connected') { finishLogin(session); session.cardReferences = null }
+  if (value !== 'connected') { finishLogin(session); session.cardReferences = null; session.loginScope = null }
   if (value !== 'connecting') clearTimeout(session.connectTimer)
   emit({ id: session.id, type: 'state', state: value, code: safeCode, message })
   refreshInputRouting()
@@ -335,10 +335,13 @@ function finishLogin(session, result = 'cancel') {
   const ticket = session.loginTicket
   if (!ticket) return
   session.loginTicket = null
+  ticket.waiting?.reject(new Error('远程登录已取消'))
   clearTimeout(ticket.timer)
   clearTimeout(ticket.claimTimer)
-  if (!session.closing) send(session, { type:'login-response', packet:ticket.nonce + ':' + result })
-  if (result === 'cancel') ticket.controller.abort()
+  // The Windows reader has already left on withdrawal. Do not leave a
+  // cancellation reply queued for the next login on this static channel.
+  if (!session.closing && result !== 'withdrawn') send(session, { type:'login-response', packet:ticket.nonce + ':' + result })
+  if (result === 'cancel' || result === 'withdrawn' || result === 'timeout') ticket.controller.abort()
 }
 function clearPublicRequest(session) {
   const ticket = session.publicRequest
@@ -410,13 +413,18 @@ function nativeEvent(session, event) {
   if (event.type === 'login-request') {
     const packet = event.packet
     if (process.platform !== 'darwin' || typeof packet !== 'string' || packet.length > 16417 ||
-        !/^[0-9a-f]{32}:(?:cancel|[A-Za-z0-9+/]+={0,2})$/.test(packet)) return
+        !/^[0-9a-f]{32}:(?:cancel|ready|[A-Za-z0-9+/]+={0,2})$/.test(packet)) return
     const nonce = packet.slice(0, 32), payload = packet.slice(33)
     if (session.loginTicket?.nonce === nonce) {
-      if (payload === 'cancel') finishLogin(session)
+      if (payload === 'cancel') finishLogin(session, 'withdrawn')
+      else if (payload === 'ready' && session.loginTicket.waiting) {
+        const {resolve}=session.loginTicket.waiting
+        session.loginTicket.waiting=null
+        resolve()
+      }
       return
     }
-    if (payload === 'cancel') return
+    if (payload === 'cancel' || payload === 'ready') return
     if (session.loginTicket || session.state !== 'connected' || !active(session) || !window.isFocused() ||
         session.cardConsent || Date.now() < (session.nextLogin || 0)) {
       send(session, { type:'login-response', packet:nonce+':cancel' })
@@ -429,17 +437,17 @@ function nativeEvent(session, event) {
     ticket.claimTimer = setTimeout(() => {
       if (session.loginTicket === ticket && !ticket.claimed) finishLogin(session)
     }, 3000)
-    ticket.timer = setTimeout(() => { if (session.loginTicket === ticket) finishLogin(session) }, 90000)
+    ticket.timer = setTimeout(() => { if (session.loginTicket === ticket) finishLogin(session, 'timeout') }, 90000)
     emit({ id:session.id, type:'login-request' })
     return
   }
   if (event.type === 'public-key-request') {
     if (process.platform === 'darwin' && session.state === 'connected' && active(session) &&
-        typeof event.packet === 'string' && /^get:[0-9a-f]{32}$/.test(event.packet) && event.packet.length === 36) {
-      const nonce = event.packet.slice(4)
+        typeof event.packet === 'string' && /^get2?:[0-9a-f]{32}$/.test(event.packet)) {
+      const nonce = event.packet.slice(-32)
       if (session.publicRequest?.nonce === nonce) return
       clearPublicRequest(session)
-      const ticket = { nonce, expires: Date.now() + 120000, controller: new AbortController() }
+      const ticket = { nonce, includeIdentity:event.packet.startsWith('get2:'), expires: Date.now() + 120000, controller: new AbortController() }
       session.publicRequest = ticket
       ticket.timer = setTimeout(() => { if (session.publicRequest === ticket) clearPublicRequest(session) }, 120000)
       if (window.isFocused() && !session.cardConsent && Date.now() >= (session.nextPrompt || 0)) {
@@ -694,16 +702,26 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     ticket.claimed = true
     return {
       payload:ticket.payload, endpoint:session.endpoint, signal:ticket.controller.signal,
+      scope:session.loginScope ??= {},
       valid, cancel() { if (ticket === session.loginTicket) finishLogin(session) },
       get sharing() { return session.cardStatus === 'on' },
-      lookup(publicKey) { return session.cardReferences?.get(publicKey) },
+      reference(publicKey) { return session.cardReferences?.get(publicKey) },
+      async matched(index) {
+        if (!valid() || ticket.matched || !Number.isInteger(index) || index<0 || index>=128) throw new Error('登录钥匙匹配已失效')
+        ticket.matched=true
+        await new Promise((resolve,reject)=>{
+          ticket.waiting={resolve,reject}
+          if (!send(session,{type:'login-response',packet:ticket.nonce+':match:'+index})) finishLogin(session)
+        })
+        if (!valid()) throw new Error('远程登录请求已失效')
+      },
       allowCard(handle) {
-        if (!valid() || session.cardStatus !== 'on' || typeof handle !== 'string' ||
+        if (!valid() || ticket.waiting || session.cardStatus !== 'on' || typeof handle !== 'string' ||
             handle.length > 1368 || !/^[A-Za-z0-9+/]+={0,2}$/.test(handle)) throw new Error('智能卡共享已关闭或凭据已失效')
         finishLogin(session, 'card:' + handle)
       },
       submit(signature) {
-        if (!valid() || !Buffer.isBuffer(signature) || signature.length < 6 || signature.length > 90 ||
+        if (!valid() || ticket.waiting || !Buffer.isBuffer(signature) || signature.length < 6 || signature.length > 90 ||
             (signature[signature.length-5] & 5) !== 5) throw new Error('远程登录请求或签名已失效')
         finishLogin(session, signature.toString('base64'))
       }
@@ -715,13 +733,13 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
       Date.now() < ticket.expires && !disposed && !session.closing && sessions.get(id) === session &&
       active(session) && session.state === 'connected' && window.isFocused()
     if (!valid()) throw new Error('请先在当前 Windows 的 TermDesk 密钥管理中点击「读取钥匙」')
-    return { endpoint: session.endpoint, signal: ticket.controller.signal,
+    return { endpoint: session.endpoint, signal: ticket.controller.signal, includeIdentity:ticket.includeIdentity,
       async authorize(signal) {
         if (!valid() || signal.aborted || ticket.prompted) return false
         ticket.prompted = true
         const result = await dialog.showMessageBox(window, {
           type: 'question', message: session.endpoint + ' 请求读取 YubiKey 的 SSH 公钥',
-          detail: '允许后，请在 Mac 上选择钥匙并输入 FIDO2 PIN。发送前你可以核对公钥信息。本次操作不会开启智能卡共享。',
+          detail: ticket.includeIdentity ? '允许后，请在本机选择钥匙并输入 FIDO2 PIN。发送前请核对公钥、名称、用户名和凭据 ID 摘要。本次操作不会开启智能卡共享。' : '允许后，请在本机选择钥匙并输入 FIDO2 PIN。发送前你可以核对公钥信息。本次操作不会开启智能卡共享。',
           buttons: ['取消', '允许读取'], defaultId: 0, cancelId: 0, signal
         })
         ticket.authorized = result.response === 1 && !signal.aborted && valid()
@@ -732,13 +750,17 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
         if (valid()) send(session, { type:'public-key-response', packet: ticket.nonce + ':cancel' })
         clearPublicRequest(session)
       },
-      submit(keys, localReferences) {
+      submit(publicPacket, localReferences = []) {
         if (!ticket.authorized || !valid()) throw new Error('远程桌面或读取请求已改变，请重新读取')
         session.publicRequest = null
         clearTimeout(ticket.timer)
-        const packet = ticket.nonce + ':' + JSON.stringify(keys)
+        const packet = ticket.nonce + ':' + publicPacket
         if (packet.length > 30000 || !send(session, { type:'public-key-response', packet })) throw new Error('无法提交 SSH 公钥')
-        session.cardReferences = localReferences
+        session.cardReferences ??= new Map()
+        for (const [key, reference] of localReferences) {
+          session.cardReferences.set(key,reference)
+          if(session.cardReferences.size>512)session.cardReferences.delete(session.cardReferences.keys().next().value)
+        }
       }
     }
   })

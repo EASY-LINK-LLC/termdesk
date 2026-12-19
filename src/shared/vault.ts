@@ -1,5 +1,5 @@
 import type { Host } from './model'
-export interface CredentialMeta { alternates?:string[]; revision?:number; id:string; name:string; username?:string; kind:'password'|'key'; fingerprint?:string; algorithm?:string; hasPassphrase:boolean; created:number; hosts:{primary?:boolean;id:string;name:string;address:string}[] }
+export interface CredentialMeta { remote?:import('./fido').RemoteLogin; alternates?:string[]; revision?:number; id:string; name:string; username?:string; kind:'password'|'key'; fingerprint?:string; algorithm?:string; hasPassphrase:boolean; created:number; hosts:{primary?:boolean;id:string;name:string;address:string}[] }
 export interface VaultInput { name:string; username:string; kind:'password'|'key'; password?:string; keyToken?:string; privateKey?:string; passphrase?:string }
 export interface VaultUpdateInput { expectedRevision?:number; name:string; username:string; password?:string; keyToken?:string; privateKey?:string; passphrase?:string }
 export interface VaultApi {

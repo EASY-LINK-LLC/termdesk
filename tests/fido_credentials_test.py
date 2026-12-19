@@ -99,6 +99,26 @@ class DeviceCredentialsTest(unittest.TestCase):
             fido.manage(self.ctap, request, 15)
             sign.assert_called_once_with(self.ctap, {**entry, "pin": "test-only", "challenge": "fixture"})
 
+    def test_login_matches_inserted_key_and_waits_for_the_server(self):
+        request = dict(action="login", pin="test-only", candidates=[
+            dict(publicKey=key, challenge=key+"-challenge") for key in ("master", "standby")])
+        for name in ("master", "standby", "other"):
+            entry = dict(publicKey=name, application="ssh:test")
+            with patch.object(fido, "credential_list", return_value={"entries": [entry]}), \
+                    patch.object(fido, "sign_ssh") as sign, patch.object(sys, "stdin") as stdin, \
+                    patch("builtins.print") as output:
+                stdin.buffer.readline.return_value = b''
+                with self.assertRaises(fido.UserError):
+                    fido.manage(self.ctap, request, 12)
+                sign.assert_not_called()
+                if name == "other":
+                    output.assert_not_called()
+                    continue
+                output.assert_called_once_with('{"matchedIndex": %d}' % int(name == "standby"), flush=True)
+                stdin.buffer.readline.return_value = b'{"ready":true}\n'
+                fido.manage(self.ctap, request, 12)
+                sign.assert_called_once_with(self.ctap, {**entry, "pin": "test-only", "challenge": name+"-challenge"})
+
     def test_card_login_refuses_pin_before_touching_a_reader(self):
         with patch.object(sys, "platform", "win32"), ExitStack() as stack:
             with self.assertRaises(fido.UserError):

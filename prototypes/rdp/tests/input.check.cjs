@@ -21,13 +21,38 @@ function fixture(platform = 'darwin') {
   return { keyboard, sent, released: () => released, invalid: () => invalid }
 }
 
-test('ordinary characters use committed text once and repeated identical characters remain distinct', () => {
+test('Mac ABC typing reaches RDP like Enter even when Chromium emits no text events', () => {
+  const { keyboard, sent } = fixture()
+  for (const [code, key] of [['KeyS','s'],['KeyU','u'],['Space',' '],['Digit7','7'],['Enter','Enter']]) {
+    const event = stroke(code,key)
+    assert.equal(keyboard.key(event,true),true)
+    assert.equal(keyboard.key(event,false),true)
+  }
+  assert.deepEqual(sent.map(k=>[k.scanCode,k.down]),[31,22,57,8,28].flatMap(code=>[[code,true],[code,false]]))
+})
+
+test('Mac repeat and Shift use balanced physical events without a second text commit', () => {
+  const {keyboard,sent}=fixture()
+  const shift=stroke('ShiftLeft','Shift',{shiftKey:true})
+  const event=stroke('KeyD','D',{shiftKey:true})
+  keyboard.key(shift,true)
+  for(let i=0;i<2;i++){
+    assert.equal(keyboard.key(event,true),true)
+    keyboard.beforeInput('D','insertText')
+    keyboard.input('D')
+  }
+  keyboard.key(event,false)
+  keyboard.key(shift,false)
+  assert.deepEqual(sent.map(k=>[k.scanCode,k.down]),[[42,true],[32,true],[32,true],[32,false],[42,false]])
+})
+
+test('nonmatching keyboard layouts use committed text once and repeated identical characters remain distinct', () => {
   const { keyboard, sent } = fixture()
   for (let index = 0; index < 2; index++) {
-    assert.equal(keyboard.key(stroke('KeyA', 'a'), true), false)
+    assert.equal(keyboard.key(stroke('KeyQ', 'a'), true), false)
     assert.equal(keyboard.beforeInput('a', 'insertText'), true)
     keyboard.input('a') // Covers a non-cancelable beforeinput followed by input.
-    assert.equal(keyboard.key(stroke('KeyA', 'a'), false), false)
+    assert.equal(keyboard.key(stroke('KeyQ', 'a'), false), false)
   }
   assert.deepEqual(sent, [{ kind: 'text', text: 'a' }, { kind: 'text', text: 'a' }])
 })
@@ -69,13 +94,15 @@ test('switching away from a Chinese IME with no compositionend recovers on the n
   keyboard.input('zh', true)
   keyboard.key(stroke('KeyO', 'Process', { keyCode: 229 }), true)
   assert.equal(keyboard.isComposing(), true)
-  assert.equal(keyboard.key(stroke('KeyA', 'a', { isComposing: false }), true), false)
+  assert.equal(keyboard.key(stroke('KeyA', 'a', { isComposing: false }), true), true)
   assert.equal(keyboard.beforeInput('a', 'insertText'), true)
+  keyboard.key(stroke('KeyA', 'a'), false)
   keyboard.compositionEnd('迟到')
   keyboard.key(stroke('Backspace', 'Backspace'), true)
   keyboard.key(stroke('Backspace', 'Backspace'), false)
   assert.deepEqual(sent, [
-    { kind: 'text', text: 'a' },
+    { kind: 'key', scanCode: 30, extended: false, down: true },
+    { kind: 'key', scanCode: 30, extended: false, down: false },
     { kind: 'key', scanCode: 14, extended: false, down: true },
     { kind: 'key', scanCode: 14, extended: false, down: false }
   ])

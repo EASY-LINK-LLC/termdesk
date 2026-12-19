@@ -15,12 +15,21 @@ function field(value: string) {
   return Buffer.concat([length, bytes])
 }
 
+function sudoPrefix(namespace:string) {
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(64)
+  return Buffer.concat([Buffer.from('SSHSIG'), field(namespace), field(''), field('sha512'), length])
+}
+
+export function sudoSigningData(namespace:string, digest:Buffer) {
+  if(digest.length!==64)throw new Error('提权验证摘要长度无效')
+  return Buffer.concat([sudoPrefix(namespace),digest])
+}
+
 // Only SSHSIG requests in the verified host/account namespace are eligible.
 // In particular this agent cannot sign SSH user authentication or arbitrary data.
 export function sudoChallenge(data: Buffer, namespace: string) {
-  const length = Buffer.alloc(4)
-  length.writeUInt32BE(64)
-  const prefix = Buffer.concat([Buffer.from('SSHSIG'), field(namespace), field(''), field('sha512'), length])
+  const prefix = sudoPrefix(namespace)
   return data.length === prefix.length + 64 && data.subarray(0,prefix.length).equals(prefix)
 }
 
@@ -34,7 +43,8 @@ export class SudoAgent {
   }
   resume() { this.paused=false }
   private enabled = true
-  constructor(private identity: HardwareIdentity, private namespace: () => string, private progress: (stage:ElevationStage) => void) {}
+  constructor(private identity: HardwareIdentity, private namespace: () => string, private progress: (stage:ElevationStage) => void,
+    private remoteSign?:FidoAgent['signRequest']) {}
   submitPin(pin:string) {
     if (!this.pending) throw new Error('当前没有等待验证的 sudo 请求')
     if (pin) this.pending.signer.submitPin(pin)
@@ -54,6 +64,7 @@ export class SudoAgent {
         stream.failureReply(req); return
       }
       const signer = new FidoAgent(this.identity,()=>this.progress('pin'),()=>this.progress('touch'),()=>this.progress('insert'))
+      signer.signRequest=this.remoteSign
       const cancel = () => finish()
       const finish = (signature?:Buffer) => {
         if (this.pending?.signer !== signer) return
@@ -64,7 +75,8 @@ export class SudoAgent {
         signer.cancel()
         this.progress('closed')
         if (stream.destroyed) return
-        if (signature && signature.length >= 6 && (signature[signature.length-5] & 1)) stream.signReply(req,signature)
+        const required=this.remoteSign?5:1
+        if (signature && signature.length >= 6 && (signature[signature.length-5] & required)===required) stream.signReply(req,signature)
         else stream.failureReply(req)
       }
       const timer = setTimeout(cancel,90000)

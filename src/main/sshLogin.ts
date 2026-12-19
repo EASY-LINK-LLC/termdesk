@@ -1,3 +1,4 @@
+import {loginChannelErrors, type HostProof, type LoginRequest} from './rdpLogin'
 import type { SessionState } from '../shared/ssh'
 import type { FidoAgent } from './fidoAgent'
 import { rdpLocalOnly } from '../shared/fido'
@@ -5,8 +6,8 @@ import { rdpLocalOnly } from '../shared/fido'
 // Restrict device errors to diagnostics supplied by the local reader.
 const deviceMessages = new Set([
   rdpLocalOnly,
-  '远程登录组件不可用，请更新两端 TermDesk 并重连 RDP','智能卡触摸未完成，请检查共享或改用 Mac 授权',
-  'Mac 未授权或签名通道不可用，请检查 RDP 连接','请使用远程 Windows 中已安装的 TermDesk',
+  '远程登录组件不可用，请更新两端 TermDesk 并重连 RDP','智能卡触摸未完成，请检查共享或改用 客户端授权',
+  ...loginChannelErrors.values(),'请使用远程 Windows 中已安装的 TermDesk',
   'FIDO2 PIN 错误', 'FIDO2 PIN 已锁定', '请重新插拔 YubiKey 后再试', '等待触摸超时',
   '当前 YubiKey 上没有所选 SSH 凭据', '当前 YubiKey 未匹配这台主机的登录钥匙',
   'YubiKey 已更换，请重新读取钥匙', 'YubiKey 已断开，请重新插入后再试', '未检测到 YubiKey',
@@ -22,6 +23,7 @@ const deviceMessages = new Set([
 
 type Failure = Error & {level?:string; code?:string}
 export class SshLogin {
+  remoteSudo?:FidoAgent['signRequest']
   private attempted = false
   private partial = false
   private keyUnavailable = false
@@ -39,6 +41,31 @@ export class SshLogin {
     if (this.device) return this.device.nextAuthentication(methods,partial)
     return first ? this.method : false
   }
+  // Each SSH connection must supply its own first key exchange and verified host key.
+  remoteProof(target:Pick<LoginRequest,'address'|'port'|'username'|'mode'>, trustedKey:()=>Buffer|undefined) {
+    const agent=this.device
+    if(!agent?.selectedIdentity.remoteLogin)return {}
+    let proof:HostProof|undefined
+    const request=()=>{
+      const {remoteRoute,publicKey}=agent.selectedIdentity
+      if(!remoteRoute || !proof || !trustedKey()?.equals(Buffer.from(proof.hostKey,'base64')))throw new Error('无法验证 SSH 握手')
+      return {...proof,...target,route:remoteRoute,publicKey}
+    }
+    const select=agent.selectedIdentity.remoteSelect
+    if(select)agent.selectRemote=(_,signal)=>select(request(),signal)
+    agent.signRequest=async(data,signal)=>{
+      const {remoteLogin,remoteSudo}=agent.selectedIdentity
+      if(!remoteLogin)throw new Error('无法验证 SSH 握手')
+      const selected=request()
+      const signature=await remoteLogin(selected,data,signal)
+      signal.throwIfAborted()
+      if(selected.route==='mac'&&selected.mode==='terminal'&&remoteSudo){
+        this.remoteSudo=(challenge,operation)=>remoteSudo(selected,challenge,operation)
+      }
+      return signature
+    }
+    return {onTermDeskHostProof:(value:HostProof)=>{proof??=value}}
+  }
   pin(expected:Buffer) {
     return (key:Buffer) => {
       this.changed = !key.equals(expected)
@@ -51,7 +78,7 @@ export class SshLogin {
       return deviceMessages.has(error.message) ? error.message : 'YubiKey 验证未完成，请检查设备和授权状态'
     if (this.partial) return 'SSH 服务器要求额外认证，尚未完成登录'
     if (error?.level==='client-authentication') {
-      if (this.device?.signed && this.device.selectedIdentity.remoteRoute==='smartcard') return '智能卡已触摸但登录未通过，服务器可能要求 PIN，请改用 Mac 授权'
+      if (this.device?.signed && this.device.selectedIdentity.remoteRoute==='smartcard') return '智能卡已触摸但登录未通过，服务器可能要求 PIN，请改用 客户端授权'
       if (this.device?.signed) return 'YubiKey 已签名，但 SSH 登录未通过，请核对服务器认证策略'
       if (this.method!=='password' && this.keyUnavailable) return '当前 SSH 登录步骤不支持公钥认证，请核对账号和登录策略'
       if (this.device) return 'SSH 服务未确认 YubiKey 公钥，请核对目标账号和已授权的公钥'

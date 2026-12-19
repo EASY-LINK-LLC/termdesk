@@ -234,6 +234,10 @@ export async function probeSshPort(host:Host, port:number, username:string, publ
 export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string} | {password:string},signal:AbortSignal, verifyAdmin?:{agent:BaseAgent; ready:()=>void},parent?:Client) {
   const client = new Client()
   const agent = 'nextAuthentication' in auth ? auth : undefined
+  if(agent?.selectedIdentity.remoteRoute){
+    if(verifyAdmin)throw new Error('远程登录钥匙不支持 sudo 提权验证')
+    if(port!==host.port)throw new Error('远程登录钥匙不支持 SSH 端口迁移验证')
+  }
   const cancel = () => client.destroy()
   signal.throwIfAborted()
   signal.addEventListener('abort',cancel,{once:true})
@@ -244,6 +248,7 @@ export async function authenticateSshPort(host:Host,port:number,username:string,
       const fail = (error?:Error) => reject(new Error(signal.aborted?'已取消 SSH 验证':login.failure(error)))
       client.once('ready',resolve).on('error',fail).once('close',()=>fail())
       const options:ConnectConfig={sock,host:host.address,port,username,
+        ...login.remoteProof({address:host.address,port,username,mode:'terminal'},()=>hostKey),
         ...('password' in auth || 'privateKey' in auth ? auth : {agent:auth}),
         authHandler:login.next,hostVerifier:login.pin(hostKey),readyTimeout:120000}
       if(verifyAdmin){options.agentForward=true;options.agent=verifyAdmin.agent}

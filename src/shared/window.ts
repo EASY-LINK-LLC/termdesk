@@ -24,3 +24,6 @@ export function windowShortcutLabel(platform:WindowPlatform,key:string,shift=fal
 export function isTerminalSearchShortcut(e:{key:string;metaKey:boolean;ctrlKey:boolean;altKey:boolean;shiftKey:boolean}){
  return e.key.toLowerCase()==='f'&&!e.altKey&&!e.shiftKey&&(e.metaKey!==e.ctrlKey)
 }
+export function isWindowsTerminalPaste(platform:WindowPlatform,e:Pick<KeyboardEvent,'type'|'key'|'code'|'ctrlKey'|'altKey'|'metaKey'|'isComposing'|'shiftKey'>){
+ return platform==='win32' && e.type==='keydown' && !e.isComposing && e.ctrlKey && !e.altKey && !e.metaKey && (e.code==='KeyV'||e.key.toLowerCase()==='v')
+}

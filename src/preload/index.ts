@@ -62,7 +62,7 @@ const api: DesktopApi = {
   },
   fido:{
     approveLogin:id=>ipcRenderer.invoke('fido:approve-login',id),
-    saveLogin:(key,user,route)=>ipcRenderer.invoke('fido:save-login',key,user,route),
+    setLoginRoute:(id,route)=>ipcRenderer.invoke('fido:set-login-route',id,route),
     removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),
     manage:(action,session)=>ipcRenderer.invoke('fido:manage',action,session),
     submitPin:(id,request)=>ipcRenderer.invoke('fido:pin',id,request),

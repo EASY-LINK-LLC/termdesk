@@ -1,4 +1,3 @@
-import type {HostProof} from './rdpLogin'
 import { SshLogin } from './sshLogin'
 import { childRoute, forwardSocket, jumpEndpoint } from './sshJump'
 import { accountLoginKeys, isFidoReference } from '../shared/vault'
@@ -66,7 +65,7 @@ interface Session {
   migratedPort?:number; firewallCapture?:FirewallTerminalCapture; editingInput?:boolean; inputRevision?:number; promptLine?:string; operations?:Map<OpsKind,AbortController>; portLogin?:{agent?:FidoAgent;sudo?:SudoAgent|SoftwareSudoAgent;target:Host;cancel:()=>void}; clearAuth?:()=>void; shellRootVerified?:boolean; terminalAccount?:AbortController; hostKey?:Buffer; sudoAgent?:SudoAgent|SoftwareSudoAgent; accounts?: LinuxAccountOperations; hardware?:FidoAgent; host: Host; mode: SessionMode; client?: Client; channel?: ClientChannel; state: SessionState; cols: number; rows: number; pending: number; inputBytes: number; sftp?: Promise<SFTPWrapper>; systemProbed?: boolean; systemProbe?: AbortController; fail?: (message:string)=>void }
 export class SshSessions {
   private sessions = new Map<string,Session>()
-  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer,via?:string) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string|undefined,login?:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[])=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}|{password:string}>, private elevationKeys?:ElevationKeys, private saveSshPort?:(host:Host,port:number)=>Promise<void>) {}
+  constructor(private emit: (event: SshEvent) => void, private verify: (host: Host,key: Buffer,via?:string) => Promise<boolean>, private saveRotatedRoot?: (host:Host,password:string|undefined,login?:InitializedLogin) => Promise<void>, private rootDraft?:(id:string)=>RootDraft, private loginHardware?:(ids:string[],username:string)=>HardwareIdentity, private loginSoftware?:(host:Host,id:string)=>Promise<{privateKey:string;passphrase?:string}|{password:string}>, private elevationKeys?:ElevationKeys, private saveSshPort?:(host:Host,port:number)=>Promise<void>) {}
   create(host: Host, mode: SessionMode = 'terminal',via?:string) {
     if(this.sessions.size>=32)throw new Error('最多同时打开 32 个 SSH 会话')
     const parent=via===undefined?undefined:this.get(via)
@@ -133,18 +132,10 @@ export class SshSessions {
     const client = new Client(); s.client=client
     const fail=(message: string) => { if (!this.sessions.has(id) || s.state === 'error' || s.state === 'closed') return; this.state(id,'error',message); client.destroy() }
     s.fail=fail
-    let proof:HostProof|undefined
     if(hardware)s.hardware=new FidoAgent(hardware,()=>{
       this.state(id,'authenticating','请输入 YubiKey 的 FIDO2 PIN')
       this.emit({id,type:'fido-pin'})
     },()=>this.state(id,'authenticating',yubikeyTouchPrompt),()=>this.state(id,'authenticating',hardware?.remoteMessage||yubikeyInsertPrompt))
-    if(s.hardware && hardware?.remoteLogin){
-      const {remoteLogin,publicKey,remoteRoute}=hardware
-      s.hardware.login=(data,signal)=>{
-        if(!proof||!s.hostKey?.equals(Buffer.from(proof.hostKey,'base64')))throw new Error('无法验证 SSH 握手')
-        return remoteLogin({...proof,route:remoteRoute!,username:s.host.username,address:s.host.address,port:s.host.port,mode:s.mode,publicKey},data,signal)
-      }
-    }
     this.state(id,'connecting','正在连接服务器')
     const login=new SshLogin(s.hardware?'agent':s.host.auth==='key'?'publickey':'password',s.hardware)
     client.on('error',error=>fail(login.failure(error,s.state)))
@@ -175,14 +166,23 @@ export class SshSessions {
         channel.on('close',()=>{if(s.state!=='error' && s.state!=='closed')this.state(id,'closed','远程终端已退出');client.end()})
         this.detectSystem(id,s)
       }
-      if(hardware?.sudo && s.hardware){
-        const sudo = new SudoAgent(s.hardware.selectedIdentity,()=>sudoNamespace(s.hostKey!,s.host.username),stage=>this.emit({id,type:'elevation',stage}))
+      if(s.hardware && (hardware?.sudo || login.remoteSudo)){
+        const remoteMessage=login.remoteSudo?'请在 Mac 上核对提权请求，输入 PIN 并触摸登录时使用的钥匙。':undefined
+        const sudo = new SudoAgent(s.hardware.selectedIdentity,()=>sudoNamespace(s.hostKey!,s.host.username),
+          stage=>this.emit({id,type:'elevation',stage,remoteMessage}),login.remoteSudo)
         s.sudoAgent=sudo
         s.hardware.getStream=cb=>sudo.stream(cb)
       }
       const shellOptions = {agentForward:true, env:{}}
       if(s.sudoAgent)client.shell(pty,shellOptions,(error,channel)=>{
-        if(error && s.state==='authenticating')client.shell(pty,receiveShell)
+        if(error && s.state==='authenticating'){
+          if(login.remoteSudo){
+            s.sudoAgent?.close()
+            s.sudoAgent=undefined
+            this.emit({id,type:'elevation-unavailable'})
+          }
+          client.shell(pty,receiveShell)
+        }
         else receiveShell(error,channel)
       })
       else client.shell(pty,receiveShell)
@@ -195,8 +195,8 @@ export class SshSessions {
           requestId=>this.emit({id,type:'software-elevation',requestId}))
         s.sudoAgent=software
       }
-      const options:ConnectConfig & {registerAuthCleanup(clear:()=>void):void;onTermDeskHostProof(value:HostProof):void} = {
-        onTermDeskHostProof:value=>{proof??=value},
+      const options:ConnectConfig & {registerAuthCleanup(clear:()=>void):void} = {
+        ...login.remoteProof({address:s.host.address,port:s.host.port,username:s.host.username,mode:s.mode},()=>s.hostKey),
         sock,registerAuthCleanup:clear=>{s.clearAuth=clear},
         host:s.host.address,port:s.host.port,username:s.host.username,authHandler:login.next,
         ...(s.hardware ? {agent:s.hardware} : s.host.auth==='key' ? {privateKey,passphrase:credentials.passphrase,agent:software} : {password:credentials.password}),
@@ -272,10 +272,10 @@ export class SshSessions {
   close(id: string){const s=this.sessions.get(id);if(!s)return;this.state(id,'closed','连接已关闭');this.sessions.delete(id);s.channel?.destroy();s.client?.destroy()}
   host(id:string){return {...this.get(id).host}}
   private async verifyPortLogin(id:string,session:Session,port:number,username:string,ids:string[],existing=false,admin=false) {
-    if(!session.hostKey || session.state!=='connected')throw new Error('新端口登录会话不可用')
+    if(!session.hostKey || session.state!=='connected')throw new Error('SSH 登录验证会话不可用')
     const selected=accountLoginKeys(ids)
-    const identity=isFidoReference(selected[0]) ? this.loginHardware?.(selected) : undefined
-    const progress=(stage:ElevationStage)=>this.emit({id,type:'elevation',stage,login:username+'@'+session.host.address+':'+port})
+    const identity=isFidoReference(selected[0]) ? this.loginHardware?.(selected,username) : undefined
+    const progress=(stage:ElevationStage)=>this.emit({id,type:'elevation',stage,remoteMessage:identity?.remoteMessage,login:username+'@'+session.host.address+':'+port})
     const agent=identity ? new FidoAgent(identity,()=>progress('pin'),()=>progress('touch'),()=>progress('insert')) : undefined
     const controller=new AbortController()
     session.sudoAgent?.pause()
@@ -285,7 +285,7 @@ export class SshSessions {
     session.portLogin=verification
     try {
       const auth=agent ?? await this.loginSoftware?.(loginHost,selected[0])
-      if(!auth)throw new Error('新端口登录凭据不可用')
+      if(!auth)throw new Error('SSH 登录验证凭据不可用')
       const namespace=()=>sudoNamespace(session.hostKey!,username)
       if(admin && 'privateKey' in auth && this.elevationKeys){
         const key=Buffer.from(auth.privateKey)

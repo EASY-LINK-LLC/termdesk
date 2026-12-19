@@ -63,6 +63,7 @@ watch(verificationOptions, options=>{
     verificationId.value=options.find(option=>option.value===bound?.id)?.value ?? (options.length===1?options[0].value:'')
   }
 })
+const usesRemoteKey = computed(()=>availableKeys.value.some(key=>key.remote && credentialIds.value.includes(key.id)))
 const keyOptions = computed(() => availableKeys.value.map(credentialOption))
 watch(username, () => { if (managing) sudo.value = false })
 watch(availableKeys, available=>{
@@ -337,7 +338,7 @@ function back() {
               </Select>
             </div>
             <label v-if="creating" class="row admin">
-              <span>允许 sudo 和 su<small>开启后，{{ username || '该账号' }} 可用所选密钥提权</small></span>
+              <span>允许 sudo 和 su<small v-if="usesRemoteKey">请用「客户端授权」登录，每次提权时在 Mac 上确认</small><small v-else>开启后，{{ username || '该账号' }} 可用所选密钥提权</small></span>
               <input v-model="sudo" type="checkbox" role="switch" :disabled="busy || !canEdit || !credentialIds.length"/>
             </label>
             <label v-if="creating && managing" class="row admin">

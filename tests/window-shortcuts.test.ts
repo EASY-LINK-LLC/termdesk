@@ -1,5 +1,16 @@
 import { expect,it } from 'vitest'
-import { isTerminalSearchShortcut, resolveWindowPlatform, windowShortcutLabel } from '../src/shared/window'
+import { isTerminalSearchShortcut, isWindowsTerminalPaste, resolveWindowPlatform, windowShortcutLabel } from '../src/shared/window'
+it('leaves Windows Ctrl+V and Ctrl+Shift+V to native paste, preserving other terminal input',()=>{
+ const key={type:'keydown',key:'v',code:'KeyV',ctrlKey:true,shiftKey:false,metaKey:false,altKey:false,isComposing:false}
+ expect(isWindowsTerminalPaste('win32',key)).toBe(true)
+ expect(isWindowsTerminalPaste('win32',{...key,key:'V',shiftKey:true})).toBe(true)
+ expect(isWindowsTerminalPaste('win32',{...key,code:''})).toBe(true)
+ for(const extra of [{ctrlKey:false},{altKey:true},{metaKey:true},{isComposing:true},{type:'keyup'},{code:'KeyC',key:'c'}]){
+  expect(isWindowsTerminalPaste('win32',{...key,...extra})).toBe(false)
+ }
+ expect(isWindowsTerminalPaste('darwin',key)).toBe(false)
+ expect(isWindowsTerminalPaste('linux',key)).toBe(false)
+})
 it('keeps macOS Ctrl+Cmd+F for fullscreen and accepts plain search accelerators',()=>{
  const key={key:'f',metaKey:false,ctrlKey:false,altKey:false,shiftKey:false}
  expect(isTerminalSearchShortcut({...key,metaKey:true})).toBe(true)

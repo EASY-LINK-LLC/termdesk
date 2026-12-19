@@ -79,7 +79,18 @@ export function execute(client: Client, command: string, input: Buffer, maxOutpu
   })
 }
 
-const createUserScript = (rotate: boolean) => `
+// Use the target's actual parser before useradd. Version strings cannot tell us
+// whether its distribution backported security-key support.
+const checkPublicKeys = (count:number) => `checked=0
+while IFS= read -r key; do
+  if ! report=$(printf "%s\\n" "$key" | ssh-keygen -lf - 2>/dev/null) || [ -z "$report" ]; then
+    case "$key" in sk-*) exit 34 ;; *) exit 35 ;; esac
+  fi
+  checked=$((checked+1))
+done
+[ "$checked" -eq ${count} ] || exit 36`
+
+const createUserScript = (rotate: boolean, count:number) => `
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 if [ -r /etc/os-release ]; then . /etc/os-release
 elif [ -r /usr/lib/os-release ]; then . /usr/lib/os-release
@@ -104,6 +115,7 @@ if [ "$admin" = yes ]; then
   for dep in setpriv ssh-keygen setsid visudo timeout base64; do command -v "$dep" >/dev/null || exit 27; done
   [ -d /etc/sudoers.d ] && [ -f /etc/pam.d/sudo ] || exit 27
 fi
+${checkPublicKeys(count)}
 useradd -p '*' -m -d "$home" -s /bin/bash "$user" || {
   [ "$?" = 9 ] && exit 22
   exit 25
@@ -121,7 +133,24 @@ const failures: Record<number, string> = {
   27: '服务器缺少密钥提权 所需的 OpenSSH 工具或 PAM/sudo 配置',
   28: '该用户名已有 sudo 初始化配置，请先核对已有配置或更换用户名',
   29: '请检查服务器是否安装 chpasswd，提权初始化还需要 openssl',
-  33: '创建账户需要服务器安装 useradd、runuser 和 ssh-keygen'
+  33: '创建账户需要服务器安装 useradd、runuser 和 ssh-keygen',
+  34: '服务器的 ssh-keygen 无法解析所选 FIDO2 公钥，未创建账号。请确认服务器支持 OpenSSH 安全密钥，或改选普通 SSH 密钥。',
+  35: '服务器的 ssh-keygen 无法解析所选 SSH 公钥，未创建账号。请检查公钥格式和算法支持。',
+  36: '服务器收到的公钥数量不完整，未创建账号。请检查 SSH 连接后重试。'
+}
+
+// Never expose shell output, key material or filesystem contents in the panel.
+const keyFailures:Record<number,string>={
+  50:'目标账号的 UID 已变化，请重新核对账号。',
+  51:'无法进入目标账号的主目录，请检查目录和权限。',
+  52:'无法安全访问 .ssh 目录，请检查目录类型、所有者和权限。',
+  53:'无法访问或写入 authorized_keys，请检查文件类型、权限和可用空间。',
+  54:'服务器的 ssh-keygen 无法计算公钥指纹，请检查密钥算法支持。',
+  55:'收到的公钥数量不完整，请检查 SSH 连接。',
+  56:'服务器的 ssh-keygen 无法解析 FIDO2 公钥，请确认服务器支持 OpenSSH 安全密钥。'
+}
+function keyFailure(code:number){
+  return keyFailures[code]??'服务器未完成公钥登记，请检查 runuser、账号权限和 SSH 连接。'
 }
 
 class AccountPreflightError extends Error {}
@@ -139,9 +168,10 @@ function terminalCreationScript(pending:PendingKey) {
   const {username,uid,namespace,publicKeys,result,step} = pending
   const input = "<<'TERMDESK_KEYS'\n" + publicKeys.join('\n') + '\nTERMDESK_KEYS'
   const create = uid ? 'uid='+uid : `create_user() {
-${createUserScript(false)}
+${createUserScript(false,publicKeys.length)}
 }
-uid=$(create_user) || exit $?`
+uid=$(create_user ${input}
+) || exit $?`
   return `export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 [ "$(id -u)" = 0 ] || exit 20
 exec 8>/run/termdesk-user-cleanup.lock
@@ -154,7 +184,7 @@ case "$uid" in ''|0*|*[!0-9]*) exit 31 ;; esac
 [ "$(id -u "$user")" = "$uid" ] && [ "$(getent -s files passwd "$user")" = "$(getent passwd "$user")" ] || exit 31
 printf 'TD_UID=%s\\n' "$uid"
 exec >/dev/null 2>&1
-${step === 'keys' ? installKeyCommand(username,'$uid',publicKeys.length)+' '+input+'\n[ "$?" = 0 ] || exit 39' : ''}
+${step === 'keys' ? installKeyCommand(username,'$uid',publicKeys.length)+' '+input+'\nkey_status=$?; case "$key_status" in 0) ;; 5[0-6]) exit "$key_status" ;; *) exit 39 ;; esac' : ''}
 ${result.sudo ? '(\n'+sudoSetup(username,'$uid',namespace)+'\n) '+input+'\n[ "$?" = 0 ] || exit 40' : ''}
 exit 0
 `
@@ -200,35 +230,32 @@ printf 'root:%s\\n' "$password" | chpasswd`)
 // any path in it, including on retries after that account has already logged in.
 export function installKeyCommand(username:string, uid:string, count:number) {
   return `export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-  [ "$(id -u ${username})" = "${uid}" ] && runuser -u ${username} -- sh -ec '
-    cd "$HOME"
+  [ "$(id -u ${username})" = "${uid}" ] || exit 50
+  runuser -u ${username} -- sh -ec '
+    cd "$HOME" || exit 51
     umask 077
-    [ ! -L .ssh ]
-    mkdir -p .ssh
-    chmod 700 .ssh
-    cd .ssh
-    [ ! -L authorized_keys ] && { [ ! -e authorized_keys ] || [ -f authorized_keys ]; } || exit 1
-    touch authorized_keys
-    chmod 600 authorized_keys
+    [ ! -L .ssh ] && mkdir -p .ssh && chmod 700 .ssh && cd .ssh || exit 52
+    [ ! -L authorized_keys ] && { [ ! -e authorized_keys ] || [ -f authorized_keys ]; } || exit 53
+    touch authorized_keys && chmod 600 authorized_keys || exit 53
     count=0
     while IFS= read -r key; do
       if ! grep -Fxq -- "$key" authorized_keys; then
         fingerprint=$(printf "%s\\n" "$key" | ssh-keygen -lf - | cut -d " " -f2)
-        [ -n "$fingerprint" ]
+        [ -n "$fingerprint" ] || { case "$key" in sk-*) exit 56 ;; *) exit 54 ;; esac; }
         if ! ssh-keygen -lf authorized_keys 2>/dev/null | cut -d " " -f2 | grep -Fxq -- "$fingerprint"; then
-          printf "\\n%s\\n" "$key" >> authorized_keys
+          printf "\\n%s\\n" "$key" >> authorized_keys || exit 53
         fi
       fi
       count=$((count+1))
     done
-    [ "$count" -eq ${count} ]
+    [ "$count" -eq ${count} ] || exit 55
   '`
 }
 async function installKey(client: Client, pending: PendingKey) {
   const {username, uid, publicKeys} = pending
   const command = installKeyCommand(username,uid,publicKeys.length)
   const reply = await execute(client, command, Buffer.from(publicKeys.join('\n') + '\n'))
-  return reply.code === 0
+  return reply.code
 }
 
 function rootFromUid(uid: string) {
@@ -317,7 +344,7 @@ export class LinuxAccountOperations {
       }
       if(runTerminal || input.mode==='terminal')return await this.registerTerminal(client,pending,runTerminal)
       if (port===undefined && this.portAccess.current===22)result.port=randomSshPort(22)
-      const {code,output}=await execute(client,`user=${username}; admin=${sudo ? 'yes' : 'no'}; ${createUserScript(rotate)}`,Buffer.alloc(0))
+      const {code,output}=await execute(client,`user=${username}; admin=${sudo ? 'yes' : 'no'}; ${createUserScript(rotate,pending.publicKeys.length)}`,Buffer.from(pending.publicKeys.join('\n')+'\n'))
       if(code!==0)throw creationFailure(code)
       if(!/^[1-9]\d*$/.test(output))throw new Error('服务器已执行创建命令，请检查账户状态')
       pending.uid=output
@@ -405,14 +432,15 @@ export class LinuxAccountOperations {
       const {code,output} = await run(terminalCreationScript(pending))
       if (code === 20) throw new AccountPreflightError('当前终端已退出 root，请重新提权并刷新')
       if (code === 32) throw new AccountPreflightError('服务器正在处理其他账户操作，请稍后重试')
-      if (code !== 0 && code !== 39 && code !== 40)
+      const keyFailed=code===39 || Object.hasOwn(keyFailures,code)
+      if (code !== 0 && !keyFailed && code !== 40)
         throw creationFailure(code)
       const uid = /^TD_UID=([1-9]\d*)$/m.exec(output)?.[1]
       if (!uid || (pending.uid && uid !== pending.uid)) throw new Error('无法确认新账户的 UID，请检查服务器上的账户状态')
       pending.uid = uid
       this.pending = pending
-      pending.step = code === 39 ? 'keys' : code === 40 ? 'sudo' : 'port'
-      if (code) return {...pending.result,keyStatus:code === 39 ? 'retry' : 'installed',pendingStep:pending.step}
+      pending.step = keyFailed ? 'keys' : code === 40 ? 'sudo' : 'port'
+      if (code) return {...pending.result,keyStatus:keyFailed ? 'retry' : 'installed',pendingStep:pending.step,detail:keyFailed?keyFailure(code):undefined}
     }
     return this.register(client,pending,run)
   }
@@ -427,7 +455,8 @@ export class LinuxAccountOperations {
     }
     try {
       if (pending.step === 'keys') {
-        if (!await installKey(client,pending)) throw Error()
+        const code=await installKey(client,pending)
+        if(code!==0)return {...result,keyStatus:'retry',pendingStep:'keys',detail:keyFailure(code)}
         pending.step = pending.result.sudo ? 'sudo' : 'port'
       }
       if (pending.step === 'sudo') {
@@ -510,7 +539,8 @@ export class LinuxAccountOperations {
     } catch (error) {
       if (existing && (pending.step==='port'||(pending.step==='policy' && !result.portSaved))) throw error
       this.pending=pending
-      const detail = ['port','allowUsers','verify','savePort','finish','policy'].includes(pending.step) && error instanceof Error ? error.message : undefined
+      const detail = pending.step==='keys' ? '未收到完整的登记结果，请检查 SSH 连接。'
+        : ['port','allowUsers','verify','savePort','finish','policy'].includes(pending.step) && error instanceof Error ? error.message : undefined
       return {...pending.result,detail,keyStatus:existing ? 'skipped' : pending.step === 'keys' ? 'retry' : 'installed',pendingStep:pending.step}
     }
   }

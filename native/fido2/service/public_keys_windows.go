@@ -53,7 +53,7 @@ func receivePublicKeys() error {
 		return err
 	}
 	nonce := hex.EncodeToString(seed)
-	message, _ := windows.UTF16FromString("get:" + nonce)
+	message, _ := windows.UTF16FromString("get2:" + nonce)
 	length := uint32((len(message) - 1) * 2)
 	var written uint32
 	ok, _, _ := wts.NewProc("WTSVirtualChannelWrite").Call(channel, uintptr(unsafe.Pointer(&message[0])), uintptr(length), uintptr(unsafe.Pointer(&written)))

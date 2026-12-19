@@ -1,10 +1,11 @@
 import { it, expect, vi } from 'vitest'
 import { Duplex } from 'node:stream'
 import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto'
-import { Client, Server, utils, type ConnectConfig } from 'ssh2'
+import { AgentProtocol, Client, Server, utils, type ConnectConfig } from 'ssh2'
 import type { Socket } from 'node:net'
 import { authenticateSshPort, probeSshPort } from '../src/main/sshPortMigration'
-import {verifyLogin,parseLogin} from '../src/main/rdpLogin'
+import {verifyLogin, RdpElevation, elevationPayload} from '../src/main/rdpLogin'
+import {sudoNamespace,sudoSigningData} from '../src/main/sudoAgent'
 import { FidoAgent, type HardwareIdentity } from '../src/main/fidoAgent'
 import { SshSessions } from '../src/main/ssh'
 import { readGatewayFingerprint } from '../src/main/rdpGateway'
@@ -105,7 +106,10 @@ it('keeps an idle SSH connection usable and reports a silently blackholed transp
 },10000)
 
 it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'local'],['sftp',true,'local'],
- ['terminal',true,'mac'],['sftp',true,'mac'],['terminal',false,'smartcard'],['sftp',false,'smartcard']] as const)('authenticates %s with verify-required=%s via %s',async(mode,requireUV,route)=>{
+ ['terminal',true,'mac'],['terminal',true,'mac','standby'],['terminal',true,'mac','no-forward'],
+ ['sftp',true,'mac'],['terminal',false,'smartcard'],['sftp',false,'smartcard'],
+ ['terminal',true,'mac','verify'],['terminal',false,'smartcard','verify'],['terminal',true,'mac','cancel'],['terminal',true,'mac','mismatch']
+ ] as const)('authenticates %s with verify-required=%s via %s %s',async(mode,requireUV,route,check?:string)=>{
  const [local,remote]=pair()
  const rp='ssh:integration-test', algorithm='sk-ssh-ed25519@openssh.com'
  const user=generateKeyPairSync('ed25519')
@@ -115,7 +119,9 @@ it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'loc
  const blob=Buffer.concat([field(Buffer.from(algorithm)),field(Buffer.from(user.publicKey.export({format:'jwk'}).x!,'base64url')),field(Buffer.from(rp))])
  const hash=(data:string|Buffer)=>createHash('sha256').update(data).digest()
  const pinAttempts:(string|undefined)[]=[]
- let trusted=false,accepted=false
+ let trusted=false,accepted=false,forwarded=false
+ const approvals=new RdpElevation(), scope={}
+ let terminalAgent:FidoAgent|undefined
  const server=new Server({hostKeys:[hostKey]},connection=>{
   connection.on('error',()=>{})
   connection.on('authentication',ctx=>{
@@ -128,13 +134,17 @@ it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'loc
   })
   connection.on('ready',()=>connection.on('session',accept=>{
    const channel=accept()
+   channel.on('auth-agent',(ok,deny)=>{if(check==='no-forward'){deny?.();return}forwarded=true;ok?.()})
    channel.on('pty',ok=>ok?.());channel.on('shell',ok=>ok())
    channel.on('sftp',ok=>ok())
   }))
  })
  server.injectSocket(remote as Socket)
  const connect=Client.prototype.connect
- const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,cfg:ConnectConfig){return connect.call(this,{...cfg,sock:local})})
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,cfg:ConnectConfig){
+  if(cfg.agent instanceof FidoAgent)terminalAgent=cfg.agent
+  return connect.call(this,{...cfg,sock:local})
+ })
  const events:SshEvent[]=[]
  const sessions=new SshSessions(event=>{
   events.push(event)
@@ -149,25 +159,87 @@ it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'loc
   }}
   const match=vi.fn(async()=>{expect(trusted).toBe(true);return selected})
   if(route!=='local'){
-   sessions.connect(id,{},undefined,{
+   const loginIdentity:HardwareIdentity={
     publicKey:selected.publicKey,remoteRoute:route,remoteMessage:'远程授权',sign:async()=>{throw Error('local signing forbidden')},
     remoteLogin:async(request,data,signal)=>{
      expect(request.route).toBe(route)
      expect(request.mode).toBe(mode)
      const packet=Buffer.from(JSON.stringify(request)).toString('base64')
-     const checked=verifyLogin(parseLogin(packet),{})
+     const checked=approvals.resolve(scope,packet,{}).group[0]
      expect(checked.data.equals(data)).toBe(true)
      expect(verifyLogin(request,{[checked.endpoint]:checked.fingerprint}).trusted).toBe(true)
      expect(()=>verifyLogin(request,{[checked.endpoint]:'changed'})).toThrow()
      expect(()=>verifyLogin({...request,session:Buffer.alloc(32).toString('base64')},{})).toThrow()
      expect(()=>verifyLogin({...request,username:'bad\nname'},{})).toThrow()
+     approvals.remember(scope,request)
      return await selected.sign(requireUV?'test-pin':undefined,checked.challenge,signal,()=>{})
+    },
+    remoteSudo:async(request,data,signal)=>{
+     const packet=elevationPayload(request,data)
+     const approval=approvals.resolve(scope,packet,{})
+     expect(approval.elevation).toBe(true)
+     expect(approval.group[0].data).toEqual(data)
+     expect(approval.group[0].request.publicKey).toBe(selected.publicKey)
+     return selected.sign('test-pin',approval.group[0].challenge,signal,()=>{})
     }
-   })
+   }
+   if(check && check!=='standby' && check!=='no-forward'){
+    const parsed=utils.parseKey(hostKey)
+    if(parsed instanceof Error||Array.isArray(parsed))throw Error('fixture')
+    const host={id:'test',address:'localhost',name:'test',port:22,username:'root',auth:'password' as const,group:'',tags:[],favorite:false,note:''}
+    const wrongKey=vi.fn(async()=>{throw Error('wrong key')})
+    const choose=vi.fn(async()=>{
+     if(check==='cancel')throw Error('已取消 YubiKey 操作')
+     trusted=true
+     return loginIdentity
+    })
+    const agent=new FidoAgent({...loginIdentity,publicKey:'placeholder AAAA',remoteLogin:wrongKey,remoteSelect:async request=>{
+     expect(request.username).toBe('test')
+     expect(request.mode).toBe('terminal')
+     expect(request.port).toBe(22)
+     expect(request.hostKey).toBe(parsed.getPublicSSH().toString('base64'))
+     return choose()
+    }},()=>{throw Error('unexpected PIN')},()=>{})
+    const auth=authenticateSshPort(host,22,'test',check==='mismatch'?Buffer.from('different'):parsed.getPublicSSH(),agent,new AbortController().signal)
+    if(check==='verify')await expect(auth).resolves.toBeUndefined()
+    else await expect(auth).rejects.toThrow(check==='cancel'?'取消':'指纹')
+    expect(accepted).toBe(check==='verify')
+    expect(wrongKey).not.toHaveBeenCalled()
+    expect(choose).toHaveBeenCalledTimes(check==='mismatch'?0:1)
+    return
+   }
+   sessions.connect(id,{},undefined,check==='standby'?{
+    ...loginIdentity,publicKey:'placeholder AAAA',remoteSelect:async()=>loginIdentity,
+    remoteSudo:async()=>{throw Error('unmatched key')}
+   }:loginIdentity)
    await vi.waitFor(()=>expect(['error','connected']).toContain(events.filter(e=>e.type==='state').at(-1)?.state))
    expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'connected'})
    expect(events.some(e=>e.type==='fido-pin')).toBe(false)
    expect(accepted).toBe(true)
+   expect(forwarded).toBe(route==='mac' && mode==='terminal' && check!=='no-forward')
+   expect(events.some(e=>e.type==='elevation-unavailable')).toBe(check==='no-forward')
+   if(forwarded){
+    const parsed=utils.parseKey(hostKey)
+    if(parsed instanceof Error||Array.isArray(parsed))throw Error('fixture')
+    const ns=sudoNamespace(parsed.getPublicSSH(),'test')
+    const agent=new AgentProtocol(true)
+    terminalAgent!.getStream!((err,stream)=>{if(err)throw err;agent.pipe(stream!).pipe(agent)})
+    const request=(data:Buffer)=>new Promise<Buffer>((resolve,reject)=>{
+     agent.sign(blob,data,{},(error,sig)=>error?reject(error):resolve(sig!))
+    })
+    await expect(request(sudoSigningData('wrong-host',Buffer.alloc(64)))).rejects.toThrow()
+    expect(events.filter(e=>e.type==='elevation')).toHaveLength(0)
+    for(let i=1;i<=3;i++){
+     const input=sudoSigningData(ns,Buffer.alloc(64,i))
+     const signature=await request(input)
+     expect(verify(null,Buffer.concat([hash(rp),Buffer.from([5,0,0,0,1]),hash(input)]),user.publicKey,signature)).toBe(true)
+    }
+    expect(events.filter(e=>e.type==='elevation').map(e=>e.stage)).toEqual(['insert','closed','insert','closed','insert','closed'])
+    expect(pinAttempts).toHaveLength(4)
+    await expect(request(sudoSigningData(ns,Buffer.alloc(64,1)))).rejects.toThrow()
+    expect(pinAttempts).toHaveLength(4)
+    agent.destroy()
+   }
    if(mode==='sftp')expect(await sessions.getSftp(id)).toBeTruthy()
    return
   }

@@ -7,7 +7,7 @@ import { SecureNative,type HardwareKey,type Pair } from '../src/main/secureNativ
 import { WorkspaceDatabase } from '../src/main/workspaceDatabase'
 import { SecurityManager } from '../src/main/security'
 import { Vault } from '../src/main/vault'
-import { fidoDocument, listFidoCredentials, rememberFidoCredentials, remoteCredential } from '../src/main/fidoCredentials'
+import { accountLoginHardware, fidoDocument, listFidoCredentials, rememberFidoCredentials, rememberRemoteKeys, remoteCredential } from '../src/main/fidoCredentials'
 import { Snippets } from '../src/main/snippets'
 import { createDemo } from './fixtures/workspace'
 
@@ -290,6 +290,71 @@ describe('SQLCipher portable workspace',()=>{
   await restored.initialize()
   await restored.importBackup(restored.inspectBackup(backup),next)
   expect(listFidoCredentials(restored)).toEqual(expected)
+ })
+ it('auto-saves remote keys and keeps host references and the chosen route across reads and unlocks',async()=>{
+  const {db,vault}=workspace();await db.initialize();await db.setup(pass,5)
+  const host={...createDemo().hosts[0],protocol:'ssh' as const,auth:'key' as const,username:'devops'}
+  const second={...host,id:randomUUID()}
+  const algorithm='sk-ssh-ed25519@openssh.com'
+  const publicKey=algorithm+' '+Buffer.concat([Buffer.from(algorithm),Buffer.alloc(32,2),Buffer.from('ssh:fixture')].flatMap(data=>{
+   const size=Buffer.alloc(4);size.writeUInt32BE(data.length);return [size,data]
+  })).toString('base64')
+  const input={name:'master',username:host.username,publicKey,application:'ssh:fixture',credentialIdHash:'a'.repeat(64),fingerprint:'SHA256:fixture'}
+  const first=rememberRemoteKeys(db,[input,input])
+  expect(first.previews).toEqual([])
+  expect(first.savedIds).toHaveLength(1)
+  const [id]=first.savedIds
+  expect(listFidoCredentials(db)).toEqual([expect.objectContaining({id,remote:'mac',name:'master',username:'devops'})])
+  for(const h of [host,second])await vault.bind(h,'fido:'+id,null)
+  const guard=()=>{}
+  await expect(vault.setLoginRoute(id,'smartcard',()=>{throw new Error('stale')})).rejects.toThrow('stale')
+  expect((await vault.resolve(host)).hardware?.remote).toBe('mac')
+  const nextId=await vault.setLoginRoute(id,'smartcard',guard)
+  await expect(vault.setLoginRoute(id,'mac',guard)).rejects.toThrow('刷新')
+  expect(rememberRemoteKeys(db,[{...input,name:'renamed'}]).savedIds).toEqual([nextId])
+  expect(listFidoCredentials(db)).toHaveLength(1)
+  db.lock()
+  const restored=workspace()
+  await restored.db.initialize();await restored.db.unlock(pass)
+  for(const h of [host,second]){
+   expect((await restored.vault.resolve(h)).hardware).toMatchObject({id:nextId,remote:'smartcard',name:'renamed'})
+  }
+  expect(await restored.vault.setLoginRoute(nextId,'mac',guard)).toBe(id)
+  expect((await restored.vault.forHost(host))?.id).toBe('fido:'+id)
+  expect(listFidoCredentials(restored.db)).toHaveLength(1)
+ })
+ it('binds two remote keys for one account and keeps both on verification, save and unlock',async()=>{
+  const {db,vault}=workspace();await db.initialize();await db.setup(pass,5)
+  const config=createDemo(), host={...config.hosts[0],protocol:'ssh' as const,auth:'password' as const,username:'root'}
+  db.write('workspace-v1.json',JSON.stringify({...config,hosts:[host]}))
+  const algorithm='sk-ssh-ed25519@openssh.com'
+  const entries=['master','standby'].map((name,i)=>{
+   const publicKey=algorithm+' '+Buffer.concat([Buffer.from(algorithm),Buffer.alloc(32,i+1),Buffer.from('ssh:fixture')].flatMap(data=>{
+    const size=Buffer.alloc(4);size.writeUInt32BE(data.length);return [size,data]
+   })).toString('base64')
+   return remoteCredential(publicKey,'devops','mac',{username:'devops',name,credentialIdHash:String(i+1).repeat(64)})
+  })
+  const ids=entries.map(k=>'fido:'+k.id)
+  rememberFidoCredentials(db,entries)
+  expect(accountLoginHardware(listFidoCredentials(db),ids,'devops')).toEqual(entries)
+  expect(()=>accountLoginHardware(entries,ids,'other')).toThrow('账号')
+  expect(()=>accountLoginHardware([entries[0],{...entries[1],remote:undefined}],ids,'devops')).toThrow('混用')
+  const updated=await vault.saveRotatedRoot(host,undefined,{port:host.port,username:'devops',credentialIds:ids})
+  const target=updated!.hosts[0]
+  expect((await vault.forHost(target))?.alternates).toEqual(ids.slice(1))
+  await vault.bind(target,ids[0],ids,ids.slice(1))
+  db.lock()
+  const restored=workspace();await restored.db.initialize();await restored.db.unlock(pass)
+  expect(await restored.vault.resolve(target)).toEqual({hardware:entries[0],backups:[entries[1]]})
+  expect((await restored.vault.list(true)).filter(k=>k.remote)).toHaveLength(2)
+  for(const entry of entries)expect(await restored.vault.removeHardware(entry)).toBe(true)
+  expect(await restored.vault.forHost(target)).toBeNull()
+  for(const entry of entries){
+   const read=rememberRemoteKeys(restored.db,[{...entry,credentialIdHash:entry.credentialIdHash!,publicKey:entry.publicKey!,fingerprint:'SHA256:fixture'}])
+   expect(read.savedIds).toEqual([entry.id])
+  }
+  await restored.vault.bind(target,ids[0],null,ids.slice(1))
+  expect(await restored.vault.resolve(target)).toEqual({hardware:entries[0],backups:[entries[1]]})
  })
  it('persists remote login routes with public material and no hardware handle',async()=>{
   const {db,vault}=workspace();await db.initialize();await db.setup(pass,5)

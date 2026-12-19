@@ -138,11 +138,13 @@ test('public key requests notify once, require consent and bind to the live fore
   mock.focus(false)
   assert.throws(()=>second.submit(['test']))
   mock.focus(true)
-  second.submit(['public'])
+  assert.equal(second.includeIdentity,false)
+  second.submit(JSON.stringify(['public']))
   assert.equal(responses()[0].packet,'b'.repeat(32)+':["public"]')
   assert.throws(()=>second.submit(['again']))
-  request('c'.repeat(32))
+  mock.native(child,{type:'public-key-request',packet:'get2:'+'c'.repeat(32)})
   const third = offer()
+  assert.equal(third.includeIdentity,true)
   mock.runtime.setSuspended(true)
   mock.runtime.setSuspended(false)
   assert.throws(()=>third.submit(['test']))
@@ -394,7 +396,7 @@ test('login channel binds one approval to the foreground session and rejects lat
   assert.equal(replies()[0].packet,nonce+':cancel')
 })
 
-for(const action of ['approve','cancel','lock'])test('remote login ticket '+action,async t=>{
+for(const action of ['approve','cancel','lock','timeout'])test('remote login ticket '+action,async t=>{
   const mock=await bridge(t,await temporary(t))
   const {id,child}=await mock.connect()
   mock.native(child,{type:'state',state:'connected'})
@@ -405,12 +407,13 @@ for(const action of ['approve','cancel','lock'])test('remote login ticket '+acti
   const sig=Buffer.alloc(69,5)
   if(action==='approve')ticket.submit(sig)
   else if(action==='cancel')send('cancel')
+  else if(action==='timeout')[...mock.timers].at(-1).callback()
   else mock.runtime.setSuspended(true)
   assert.throws(()=>ticket.submit(sig))
   assert.equal(ticket.signal.aborted,action!=='approve')
   const replies=child.writes.filter(p=>p.type==='login-response')
-  assert.equal(replies.length,1)
-  assert.equal(replies[0].packet,prefix+(action==='approve'?sig.toString('base64'):'cancel'))
+  const response=action==='approve'?sig.toString('base64'):action==='timeout'?'timeout':'cancel'
+  assert.deepEqual(replies.map(p=>p.packet),action==='cancel'?[]:[prefix+response])
 })
 
 test('card ID is released separately and only while the confirmed reader is shared',async t=>{
@@ -429,4 +432,33 @@ test('card ID is released separately and only while the confirmed reader is shar
   ticket.allowCard('QQ==')
   assert.throws(()=>ticket.allowCard('QQ=='))
   assert.equal(child.writes.filter(p=>p.type==='login-response')[0].packet,prefix+'card:QQ==')
+})
+
+for (const step of ['ready','cancel','lock']) test('matched SSH key waits for its own server acknowledgement: '+step,async t=>{
+  const mock=await bridge(t,await temporary(t))
+  const {id,child}=await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  const prefix='e'.repeat(32)+':'
+  const send=packet=>mock.native(child,{type:'login-request',packet})
+  send(prefix+'YQ==')
+  const ticket=mock.runtime.invoke('login-offer',id)
+  const pending=ticket.matched(1)
+  const replies=()=>child.writes.filter(p=>p.type==='login-response').map(p=>p.packet)
+  assert.deepEqual(replies(),[prefix+'match:1'])
+  send('b'.repeat(32)+':ready')
+  assert.throws(()=>ticket.submit(Buffer.alloc(69,5)))
+  if(step==='ready'){
+    send(prefix+'ready')
+    await pending
+    await assert.rejects(ticket.matched(0))
+    ticket.submit(Buffer.alloc(69,5))
+    assert.equal(replies()[1],prefix+Buffer.alloc(69,5).toString('base64'))
+  }else{
+    if(step==='lock')mock.runtime.setSuspended(true)
+    else send(prefix+'cancel')
+    await assert.rejects(pending)
+    send(prefix+'ready')
+    assert.throws(()=>ticket.submit(Buffer.alloc(69,5)))
+    assert.deepEqual(replies().slice(1),step==='cancel'?[]:[prefix+'cancel'])
+  }
 })

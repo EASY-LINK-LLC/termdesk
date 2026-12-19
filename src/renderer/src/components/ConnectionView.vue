@@ -9,7 +9,7 @@ import { Activity, ShieldCheck, Wrench, Fingerprint, Usb, ChevronDown, ChevronUp
 import TerminalClipboardMenu from './TerminalClipboardMenu.vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { isTerminalSearchShortcut } from '../../../shared/window'
+import { isTerminalSearchShortcut, isWindowsTerminalPaste } from '../../../shared/window'
 import { createResizeScheduler } from '../../../shared/resizeScheduler'
 import { createTerminalActivityDetector } from '../../../shared/terminalActivity'
 import { SearchAddon } from '@xterm/addon-search'
@@ -36,7 +36,7 @@ import SnippetsPanel from './SnippetsPanel.vue'
 import { saveSnippet, snippetError, snippetsSupported, snippetsUnavailableReason } from '../snippets'
 import { notify } from '../tips'
 import {jumpCredential,jumpInput,type JumpTarget} from '../../../shared/sshJump'
-import { shortcutLabel } from '../platform'
+import { platform, shortcutLabel } from '../platform'
 const props = defineProps<{ via?:string; manualJump?:boolean; firewallTemplates?:FirewallTemplate[]; host: Host; initialCredentialId?: string; active: boolean; visible?:boolean; vaultRevision?:number; connectionTarget?:HTMLElement; sftpOnly?:boolean; saveConnection?:SaveConnection; groups?:GroupRow[] }>()
 const emit = defineEmits<{ jump:[target:JumpTarget,route:string]; directory:[path:string]; file:[path:string]; configFile:[path:string]; initialized:[host:Host]; openAccount:[host:Host, credentialId?:string]; close: []; state: [state: SessionState,message:string]; session:[id:string]; host:[host:Host]; protocol:[host:Host]; output:[]; focus:[] }>()
 const connectionHost=ref<Host>({...props.host,tags:[...props.host.tags]})
@@ -46,7 +46,7 @@ const saved=ref<CredentialMeta|null>(null),secure=ref(false),credentialError=ref
 const selectedCredentialId = ref('')
 let autoAttempted=false
 let connectRevision=0,savedLoadRevision=0
-const portLoginTarget=ref('')
+const portLoginTarget=ref(''), remoteLoginMessage=ref('')
 const signingHost=ref<Host>()
 const needsFidoPin=ref(false), elevation=ref<ElevationStage>('closed'), canvas=ref<HTMLElement>(), pinField=ref<HTMLInputElement>(), sudoPin=ref('')
 const elevationRequest=ref<string|null>(null), confirmingRequest=ref<string|null>(null)
@@ -348,7 +348,19 @@ onMounted(async()=>{
  terminalElement.value!.addEventListener('paste',paste,true)
  term.onData(data=>{void terminalInput(data)})
  term.onResize(({cols,rows})=>{if(api&&sessionId.value)void api.resize(sessionId.value,cols,rows).catch(()=>{})})
- term.attachCustomKeyEventHandler(e=>{if(reconnectOnEnter(e))return false;if(((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='j')||(e.ctrlKey&&e.key==='Tab'))return false;if(isTerminalSearchShortcut(e)){if(e.type==='keydown')void openSearch();return false}if(e.type==='keydown'&&(e.metaKey&&e.key.toLowerCase()==='c'||e.ctrlKey&&e.shiftKey&&e.key.toLowerCase()==='c')&&term.hasSelection()){void navigator.clipboard.writeText(term.getSelection()).catch(()=>{});return false}return true})
+ term.attachCustomKeyEventHandler(e=>{
+  if(reconnectOnEnter(e))return false
+  // RDP sends Ctrl+V for both Mac paste shortcuts. Let Chromium dispatch
+  // the native paste event once, before xterm can send ^V to the shell.
+  if(isWindowsTerminalPaste(platform,e)){
+   if(e.repeat)e.preventDefault()
+   return false
+  }
+  if(((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='j')||(e.ctrlKey&&e.key==='Tab'))return false
+  if(isTerminalSearchShortcut(e)){if(e.type==='keydown')void openSearch();return false}
+  if(e.type==='keydown'&&(e.metaKey&&e.key.toLowerCase()==='c'||e.ctrlKey&&e.shiftKey&&e.key.toLowerCase()==='c')&&term.hasSelection()){void navigator.clipboard.writeText(term.getSelection()).catch(()=>{});return false}
+  return true
+ })
  // xterm pauses its renderer while the connection form hides the screen. Fitting
  // before it resumes leaves the scrollbar measured against the previous row count.
  screenObserver=new IntersectionObserver(entries=>{
@@ -360,10 +372,11 @@ onMounted(async()=>{
  unsubscribe=api?.onEvent(event=>{
   if(event.id!==sessionId.value||disposed)return
   if(event.type==='account-shell-changed'){accountShellRevision.value++;return}
+  if(event.type==='elevation-unavailable'){notify('未能开启 SSH 代理转发，本次终端无法请求 Mac 授权 su 或 sudo。请检查服务器是否允许转发。','error');return}
   if(event.type==='cleanup-command-ready'){focusTerminal();notify('请在当前 root 终端按回车执行已确认的用户清理','info');return}
   if(event.type==='state'){setState(event.state,event.message);if(event.state==='connected')void nextTick(()=>{if(!disposed&&paneVisible.value&&event.id===sessionId.value){fitTerminal();const element=document.activeElement;const ownsFocus=!element||element===document.body||Boolean(terminalElement.value?.contains(element))||Boolean(workspaceElement.value?.querySelector('.connection-setup')?.contains(element));if(props.active&&ownsFocus)term.focus()}})}
   else if(event.type==='software-elevation'){signingHost.value=event.target?{...connectionHost.value,...event.target}:undefined;elevationRequest.value=event.requestId}
-  else if(event.type==='elevation'){sudoPin.value='';portLoginTarget.value=event.login??'';elevation.value=event.stage}
+  else if(event.type==='elevation'){sudoPin.value='';portLoginTarget.value=event.login??'';remoteLoginMessage.value=event.remoteMessage??'';elevation.value=event.stage}
   else if(event.type==='fido-pin'){opened.value=false;needsFidoPin.value=true}
   else if(event.type==='data'){const bytes=Uint8Array.from(atob(event.data),c=>c.charCodeAt(0)),visible=activity.write(bytes);term.write(bytes,()=>{api?.ack(event.id,event.bytes);if(visible&&!disposed&&event.id===sessionId.value)emit('output')})}
  })||(()=>{})
@@ -411,9 +424,10 @@ defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
  <SshSigningDialog :request-id="securityState.mode==='password'?visibleElevation:null" :container="canvas" :host="signingHost??connectionHost"
    :busy="confirmingRequest!==null" :confirm-password="password=>answerElevation(false,password)" @cancel="answerElevation(true)" @close-auto-focus="restoreTerminalFocus"/>
  <Dialog :open="elevation!=='closed' && active" :container="canvas" :title-icon="elevation==='insert'?Usb:Fingerprint"
-   :title="elevation==='insert'?'等待插入 YubiKey':elevation==='pin'?'输入 FIDO2 PIN':'等待触摸 YubiKey'"
-   :description="portLoginTarget ? portLoginTarget+' · 登录与提权验证' : connectionHost.username+'@'+connectionHost.address+' · 提权验证'" @update:open="!$event && answerSudoPin(true)" @close-auto-focus="restoreTerminalFocus">
+   :title="remoteLoginMessage?'等待客户端确认':elevation==='insert'?'等待插入 YubiKey':elevation==='pin'?'输入 FIDO2 PIN':'等待触摸 YubiKey'"
+   :description="portLoginTarget ? portLoginTarget+(remoteLoginMessage?' · SSH 登录验证':' · 登录与提权验证') : connectionHost.username+'@'+connectionHost.address+' · 提权验证'" @update:open="!$event && answerSudoPin(true)" @close-auto-focus="restoreTerminalFocus">
   <form v-if="elevation==='pin'" class="form-stack" @submit.prevent="answerSudoPin()"><label>FIDO2 PIN<input ref="pinField" class="input" v-model="sudoPin" type="password" autocomplete="off" maxlength="63" required autocorrect="off" autocapitalize="off" spellcheck="false"/></label><Button variant="primary" type="submit">验证</Button></form>
+  <p v-else-if="remoteLoginMessage" role="status">{{ remoteLoginMessage }}</p>
   <p v-else role="status">{{ elevation==='insert'?(portLoginTarget?'请插入初始化时所选的一把钥匙。':'请插入本次登录使用的钥匙。'):'请触摸钥匙上的金属触点。' }}</p>
  </Dialog>
  <Dialog v-model:open="detailsOpen" title="连接详情" @close-auto-focus="restoreTerminalFocus"><ConnectionProgress :host="connectionHost" :state="state" :busy="connecting" :message="message" :logs="log" embedded close-label="关闭连接" @close="closeFromDetails"/></Dialog>

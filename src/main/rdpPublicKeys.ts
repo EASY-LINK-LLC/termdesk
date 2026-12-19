@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
-import type { PublicKeyPreview, ResidentCredential } from '../shared/fido'
+import type { KeyIdentity, PublicKeyPreview, ResidentCredential } from '../shared/fido'
 
-// Only the OpenSSH public wire format may cross the channel. Reconstruct the
-// preview on each side. Never serialize a credential object or an account label.
+// Derive the RP and fingerprint from the OpenSSH public key on both ends.
 export function publicKeyPreview(value:unknown):PublicKeyPreview {
   const invalid = new Error('远程桌面返回的 SSH 公钥格式无效')
   if (typeof value !== 'string' || value.length > 1024) throw invalid
@@ -34,10 +33,41 @@ export function publicKeyPreview(value:unknown):PublicKeyPreview {
   return {publicKey:value, application, fingerprint}
 }
 
-export function outgoingPublicKeys(entries:ResidentCredential[]) {
+export function keyIdentity(value:KeyIdentity):KeyIdentity {
+  const {name,username,credentialIdHash}=value
+  if(typeof credentialIdHash!=='string'||!/^[a-f0-9]{64}$/.test(credentialIdHash)||
+    [name,username].some(s=>typeof s!=='string'||Buffer.byteLength(s)>256||/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(s)))
+    throw new Error('SSH 凭据名称、用户名或摘要无效')
+  return {name,username,credentialIdHash}
+}
+
+export function receivedPublicKey(value:unknown):PublicKeyPreview {
+  if(typeof value==='string')return publicKeyPreview(value)
+  if(!value||typeof value!=='object'||Object.keys(value).some(k=>!['publicKey','name','username','credentialIdHash'].includes(k)))
+    throw new Error('远程桌面返回的 SSH 凭据信息无效')
+  const entry=value as KeyIdentity & {publicKey:string}
+  return {...publicKeyPreview(entry.publicKey),...keyIdentity(entry)}
+}
+
+// Project only approved fields. Handles, serials and PIN data stay on the client.
+export function outgoingPublicKeys(entries:ResidentCredential[],includeIdentity=false) {
   const keys = entries.filter(entry=>entry.application.startsWith('ssh:') && entry.publicKey?.startsWith('sk-'))
-    .map(entry=>publicKeyPreview(entry.publicKey))
+    .map(entry=>{
+      const key=publicKeyPreview(entry.publicKey)
+      if(!includeIdentity)return key
+      if(key.application!==entry.application)throw new Error('SSH 公钥与应用标识不匹配')
+      return {...key,...keyIdentity({name:entry.name,username:entry.username,credentialIdHash:entry.id})}
+    })
   if (!keys.length) throw new Error('这把 YubiKey 上没有可发送的 SSH 公钥')
-  if (keys.length>128 || JSON.stringify(keys.map(key=>key.publicKey)).length>29960) throw new Error('公钥列表超过远程桌面通道限制')
+  if (keys.length>128) throw new Error('公钥列表超过远程桌面通道限制')
   return keys
+}
+
+export function publicKeyPacket(keys:PublicKeyPreview[]) {
+  const fields=keys.map(({publicKey,name,username,credentialIdHash})=>credentialIdHash?
+    {publicKey,name,username,credentialIdHash}:publicKey)
+  // TDPUB carries printable ASCII. Escape UTF-16 code units, including surrogate pairs.
+  const packet=JSON.stringify(fields).replace(/[^ -~]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
+  if(packet.length>29960)throw new Error('公钥列表超过远程桌面通道限制')
+  return packet
 }

@@ -126,3 +126,21 @@
 +        if (!ready && typeof cfg.onTermDeskHostProof === 'function')
 +          cfg.onTermDeskHostProof(proto.termdeskHostProof);
          this.emit('handshake', negotiated);
+--- ../keygen.js
++++ ../keygen.js
+@@ -288,10 +288,6 @@
+       // - Attributes (absent for ED25519)
+-
+-      let pubBin = reader.readString(Ber.BitString, true);
+-      {
+-        // Remove leading zero bytes
+-        let i = 0;
+-        for (; i < pubBin.length && pubBin[i] === 0x00; ++i);
+-        if (i > 0)
+-          pubBin = pubBin.slice(i);
+-      }
++      // Skip only the DER unused-bits count. A leading zero is part of the key.
++      const bits = reader.readString(Ber.BitString, true);
++      if (!bits || bits.length !== 33 || bits[0] !== 0)
++        throw new Error('Bad ED25519 public key');
++      const pubBin = bits.subarray(1);

@@ -9,8 +9,8 @@ import ssh2 from 'ssh2'
 const { utils } = ssh2
 import { createEmptyWorkspace, isSshHost, parseWorkspace, type Host } from '../shared/model'
 import { rootPasswordDocument, parseRootPasswords, sameServer } from './hostRootPasswords'
-import { type StoredResidentCredential, listFidoCredentials, withoutLocalFidoCredential, fidoDocument } from './fidoCredentials'
-import type { ResidentCredential } from '../shared/fido'
+import { type StoredResidentCredential, validateLoginGroup, listFidoCredentials, remoteCredential, withoutLocalFidoCredential, fidoDocument } from './fidoCredentials'
+import { fidoDisplayName, remoteLoginLabels, type RemoteLogin, type ResidentCredential } from '../shared/fido'
 import { accountLoginKeys, matchesAccountKey, validFidoAlternates, isFidoReference, isFidoKey, type CredentialMeta } from '../shared/vault'
 export interface Protector { available():Promise<boolean>; encrypt(value:string):Promise<Buffer>; decrypt(value:Buffer):Promise<{result:string;shouldReEncrypt?:boolean}> }
 interface Entry { revision?:number; id:string;name:string;username?:string;kind:'password'|'key';password?:string;privateKey?:string;passphrase?:string;publicKey?:string;fingerprint?:string;algorithm?:string;created:number }
@@ -60,7 +60,8 @@ export class Vault {
   return this.database ? listFidoCredentials(this.database).filter(entry=>entry.application.startsWith('ssh:')&&entry.publicKey?.startsWith('sk-')) : []
  }
  private hardwareMeta(entry:ResidentCredential,data:Data):CredentialMeta{
-  return this.meta({id:'fido:'+entry.id,name:entry.name,username:entry.username||undefined,kind:'key',fingerprint:entry.publicKey ? 'SHA256:'+createHash('sha256').update(Buffer.from(entry.publicKey.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'') : undefined,algorithm:entry.publicKey?.split(' ')[0],created:0},data)
+  const name=entry.remote && entry.credentialIdHash ? (entry.name||entry.username)+' · '+remoteLoginLabels[entry.remote] : fidoDisplayName(entry)
+  return {...this.meta({id:'fido:'+entry.id,name,username:entry.username||undefined,kind:'key',fingerprint:entry.publicKey ? 'SHA256:'+createHash('sha256').update(Buffer.from(entry.publicKey.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'') : undefined,algorithm:entry.publicKey?.split(' ')[0],created:0},data),remote:entry.remote}
  }
  private hardware(host:Host,id:string,alternates:string[]=[]){
   if(!isSshHost(host)||host.auth!=='key')throw new Error('YubiKey 只能用于 SSH 密钥认证')
@@ -71,8 +72,7 @@ export class Vault {
    return entry
   }
   const hardware=lookup(id),backups=alternates.map(lookup)
-  if(backups.length && [hardware,...backups].some(e=>e.remote))throw new Error('远程登录公钥请单独使用，不能混用备用钥匙')
-  if(hardware.remote && hardware.username!==host.username)throw new Error('远程登录公钥与主机登录账号不匹配')
+  validateLoginGroup([hardware,...backups],host.username)
   return {hardware,backups}
  }
  // RDP gateway grants refer to key identities independently of the Windows account.
@@ -104,6 +104,33 @@ export class Vault {
  list(includeFido=false){return this.serial(async()=>{
   const data=await this.read(),local=data.entries.map(e=>this.meta(e,data))
   return includeFido ? local.concat(this.hardwareEntries().map(e=>this.hardwareMeta(e,data))) : local
+ })}
+ setLoginRoute(id:string,route:RemoteLogin,requireCurrent:()=>void){return this.serial(async()=>{
+  if(!this.database)throw new Error('加密数据库不可用')
+  if(route!=='mac'&&route!=='smartcard')throw new Error('登录方式无效')
+  const data=await this.read()
+  requireCurrent()
+  const entries=listFidoCredentials(this.database)
+  const entry=entries.find(item=>item.id===id)
+  if(!entry?.remote||!entry.publicKey)throw new Error('远程登录凭据已更改，请刷新后重试')
+  if(entry.remote===route)return id
+  const identity=entry.credentialIdHash?{name:entry.name,username:entry.username,credentialIdHash:entry.credentialIdHash}:undefined
+  const next=remoteCredential(entry.publicKey,entry.username,route,identity)
+  const target=entries.find(item=>item.id===next.id)
+  if(target&&(!target.remote||target.publicKey!==entry.publicKey||target.username!==entry.username||
+    (target.credentialIdHash&&entry.credentialIdHash&&target.credentialIdHash!==entry.credentialIdHash)))
+   throw new Error('登录凭据冲突，原登录方式已保留')
+  // The route is part of the persisted ID. Move host references in the same
+  // encrypted snapshot, reusing a matching record created by earlier versions.
+  const updated=entries.filter(item=>item.id!==id && item.id!==next.id)
+  updated.push(target?.credentialIdHash?target:next)
+  const rebind=(ref:string)=>ref==='fido:'+id?'fido:'+next.id:ref
+  for(const binding of data.bindings){
+   binding.credential=rebind(binding.credential)
+   if(binding.alternates)binding.alternates=binding.alternates.map(rebind)
+  }
+  this.database.writeDocuments([[fidoDocument,JSON.stringify({version:1,entries:updated})],['credentials-v1.json',JSON.stringify(data)]])
+  return next.id
  })}
  removeHardware(entry:ResidentCredential){return this.serial(async()=>{
   if(!this.database)throw new Error('加密数据库不可用')

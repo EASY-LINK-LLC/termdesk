@@ -27,10 +27,10 @@ const state = ref<{
   serials?:number[]
   role:YubiKeyRole; message:string; removalSerial?:number; elevationTarget?:string; choices?:PivChoice[]; selected?:number
 }>()
-const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败','rdp-public':'等待 Mac 发送 SSH 公钥'}
+const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败','rdp-public':'等待客户端发送 SSH 公钥'}
 const title = computed(() => {
   const current=state.value
-  if(current?.stage==='choose'&&current.login)return '授权 SSH 登录'
+  if(current?.stage==='choose'&&current.login)return current.elevationTarget?'授权本次提权':'授权 SSH 登录'
   if(current?.stage==='choose'&&current.role==='fido')return current.action==='create'?'新增 FIDO2 SSH 密钥':'读取 YubiKey 凭据'
   return titles[current?.stage??'insert']
 })
@@ -91,14 +91,14 @@ async function receive(event: YubiKeyPromptEvent) {
     state.value.action=event.action
     state.value.login=event.login
     state.value.serials=event.serials
-    state.value.message=event.login?'正在 Mac 上授权 '+event.login:''
+    state.value.message=event.login&&!state.value.elevationTarget?'正在授权 '+event.login:''
   } else if (event.stage === 'fido') {
     if(state.value.role!=='fido'||state.value.stage==='failed')return
     // Device lists and discovery progress arrive on separate pipes.
     if(state.value.serials&&event.phase!=='reading')return
     state.value.stage=event.phase==='waiting'?'insert':event.phase
     if(event.phase==='rdp-public'){
-      state.value.message='请在两分钟内到 Mac 上确认授权并输入 PIN。若未弹窗，请在 Mac 远程桌面工具栏点击「发送公钥」。Windows 仅接收公钥。'
+      state.value.message='请在两分钟内到发起远程桌面连接的电脑上确认授权并输入 PIN。若未弹窗，请在远程桌面工具栏点击「发送公钥」。本次仅接收公钥。'
       return
     }
     state.value.message=event.phase==='waiting'?instructions.fido:event.phase==='connecting'
