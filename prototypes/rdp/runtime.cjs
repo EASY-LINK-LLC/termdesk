@@ -215,7 +215,7 @@ function state(session, value, code) {
   const message = messages[safeCode] ?? (safeCode?.startsWith('rdp-disconnected-') ? `RDP 连接已断开（系统代码 ${safeCode.slice('rdp-disconnected-'.length)}）。` : safeCode?.startsWith('activex-fatal-') ? `Windows RDP 控件发生错误（系统代码 ${safeCode.slice('activex-fatal-'.length)}）。` : undefined)
   if (session.id === fullscreenSession && value !== 'connected') restoreSessionWindow()
   session.state = value
-  if (value !== 'connected') { finishLogin(session); session.cardReferences = null; session.loginScope = null }
+  if (value !== 'connected') { finishLogin(session); session.cardReferences = null; session.loginScope = null; session.pinRetry = null; session.loginReferences = null }
   if (value !== 'connecting') clearTimeout(session.connectTimer)
   emit({ id: session.id, type: 'state', state: value, code: safeCode, message })
   refreshInputRouting()
@@ -425,13 +425,16 @@ function nativeEvent(session, event) {
       return
     }
     if (payload === 'cancel' || payload === 'ready') return
+    // Only the exact continuation of the last touch can skip the prompt throttle.
+    const retry = session.pinRetry?.payload === payload && Date.now() < session.pinRetry.expires ? session.pinRetry : undefined
     if (session.loginTicket || session.state !== 'connected' || !active(session) || !window.isFocused() ||
-        session.cardConsent || Date.now() < (session.nextLogin || 0)) {
+        session.cardConsent || (!retry && Date.now() < (session.nextLogin || 0))) {
       send(session, { type:'login-response', packet:nonce+':cancel' })
       return
     }
     session.nextLogin = Date.now() + 1500
-    const ticket = { nonce, payload, controller:new AbortController(), expires:Date.now()+90000 }
+    session.pinRetry = null
+    const ticket = { nonce, payload, retry, controller:new AbortController(), expires:Date.now()+90000 }
     session.loginTicket = ticket
     // If the active view is busy or has gone away, reject promptly.
     ticket.claimTimer = setTimeout(() => {
@@ -525,7 +528,7 @@ function setSuspended(value) {
   suspended = value
   if (value && controls) refreshInputRouting()
   for (const session of sessions.values()) {
-    if (value) { finishLogin(session); session.cardReferences = null }
+    if (value) { finishLogin(session); session.cardReferences = null; session.loginReferences = null; session.pinRetry = null }
     if (value && ['on', 'starting'].includes(session.cardStatus)) changeCard(session, false)
     // A hung STA (for example delayed file rendering) must not silently
     // keep its system clipboard subscription after the workspace locks.
@@ -703,9 +706,17 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
     return {
       payload:ticket.payload, endpoint:session.endpoint, signal:ticket.controller.signal,
       scope:session.loginScope ??= {},
+      retry:ticket.retry,
       valid, cancel() { if (ticket === session.loginTicket) finishLogin(session) },
       get sharing() { return session.cardStatus === 'on' },
       reference(publicKey) { return session.cardReferences?.get(publicKey) },
+      loginReference(publicKey) { return session.loginReferences?.get(publicKey) },
+      rememberLogin(ref) {
+        if (!valid() || ticket.waiting) throw new Error('远程登录请求已失效')
+        session.loginReferences ??= new Map()
+        session.loginReferences.set(ref.publicKey, ref)
+        if (session.loginReferences.size > 512) session.loginReferences.delete(session.loginReferences.keys().next().value)
+      },
       async matched(index) {
         if (!valid() || ticket.matched || !Number.isInteger(index) || index<0 || index>=128) throw new Error('登录钥匙匹配已失效')
         ticket.matched=true
@@ -719,6 +730,12 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
         if (!valid() || ticket.waiting || session.cardStatus !== 'on' || typeof handle !== 'string' ||
             handle.length > 1368 || !/^[A-Za-z0-9+/]+={0,2}$/.test(handle)) throw new Error('智能卡共享已关闭或凭据已失效')
         finishLogin(session, 'card:' + handle)
+      },
+      submitTouch(signature, retry) {
+        if (!valid() || ticket.retry || ticket.waiting || !Buffer.isBuffer(signature) || signature.length < 6 || signature.length > 90 ||
+            (signature[signature.length-5] & 5) !== 1 || !retry?.payload) throw new Error('远程登录请求或签名已失效')
+        session.pinRetry = { ...retry, expires:Date.now()+90000 }
+        finishLogin(session, 'touch:' + signature.toString('base64'))
       },
       submit(signature) {
         if (!valid() || ticket.waiting || !Buffer.isBuffer(signature) || signature.length < 6 || signature.length > 90 ||

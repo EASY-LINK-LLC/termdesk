@@ -174,6 +174,44 @@ it('requires a local PIN plus verified touch for the Mac approval operation',asy
  }
 })
 
+it('uses Mac references locally, asks for a PIN only on demand and requires UV after asking',async()=>{
+ Object.defineProperty(process,'platform',{value:'darwin'})
+ const {approveMacLogin}=await import('../src/main/fido')
+ const ref={...entry,publicKey:publicFixture(),deviceSerial:17}
+ const signal=new AbortController().signal
+ const remember=vi.fn()
+ const prompt=vi.fn((_keys:number[],submit:import('../src/main/fido').SubmitFidoPin)=>submit({action:'read',serial:17,pin:'test-only'}))
+ const sign=()=>approveMacLogin(ref.publicKey,'fixture',root,'runtime',signal,vi.fn(),prompt,undefined,{references:[ref],remember})
+ const response=(flags:number)=>({result:{signature:Buffer.alloc(69,flags).toString('base64'),reference:ref}})
+ const frames=child([response(1)])
+ expect(await sign()).toEqual(Buffer.alloc(69,1))
+ expect(frames).toHaveLength(1)
+ expect(frames[0]).toMatchObject({action:'login',references:[{handle:ref.handle,publicKey:ref.publicKey}]})
+ expect(prompt).not.toHaveBeenCalled()
+ expect(remember).not.toHaveBeenCalled()
+ child([response(0)])
+ await expect(sign()).rejects.toThrow('验证')
+ child([{serials:[17]},response(1)])
+ await expect(sign()).rejects.toThrow('验证')
+ expect(remember).not.toHaveBeenCalled()
+ child([{serials:[17]},response(5)])
+ expect(await sign()).toEqual(Buffer.alloc(69,5))
+ expect(remember).toHaveBeenCalledWith(ref)
+})
+
+it('can still submit a PIN when the matched backup requests UV after server acceptance',async()=>{
+ Object.defineProperty(process,'platform',{value:'darwin'})
+ const {approveMacLogin}=await import('../src/main/fido')
+ const candidates=['master','standby'].map(v=>({publicKey:publicFixture('ssh:'+v),challenge:v}))
+ const frames=child([{matchedIndex:1},{serials:[17]},{result:{signature:Buffer.alloc(69,5).toString('base64')}}])
+ const matched=vi.fn(async()=>{})
+ const result=await approveMacLogin('','',root,'runtime',new AbortController().signal,vi.fn(),
+  (_,submit)=>submit({action:'read',serial:17,pin:'test-only'}),{candidates,matched},{references:[entry],remember:vi.fn()})
+ expect(result).toEqual(Buffer.alloc(69,5))
+ expect(matched).toHaveBeenCalledExactlyOnceWith(1)
+ expect(frames.slice(1)).toEqual([{ready:true},{action:'read',serial:17,pin:'test-only'}])
+})
+
 function loginFixture(route:'mac'|'smartcard',utils:typeof import('ssh2').utils){
  const host=utils.parseKey(utils.generateKeyPairSync('ed25519').private)
  if(host instanceof Error)throw host
@@ -184,6 +222,34 @@ function loginFixture(route:'mac'|'smartcard',utils:typeof import('ssh2').utils)
   publicKey:publicFixture(),session:session.toString('base64'),hostKey:host.getPublicSSH().toString('base64'),
   signature:proof.toString('base64'),algorithm:host.type}
 }
+
+it('limits touch-only responses to a first Mac login and binds the one PIN retry to its session',async()=>{
+ const {utils}=await import('ssh2')
+ const {RdpElevation,loginPayload,pinRetryPayload,verifyLogin}=await import('../src/main/rdpLogin')
+ const {windowsLogin,windowsElevation}=await import('../src/main/fido')
+ const {sudoNamespace,sudoSigningData}=await import('../src/main/sudoAgent')
+ const login={...loginFixture('mac',utils),mode:'terminal' as const}
+ const {data}=verifyLogin(login,{})
+ const approvals=new RdpElevation(),scope={}
+ expect(approvals.resolve(scope,loginPayload(login),{}).touchFirst).toBe(true)
+ expect(approvals.resolve(scope,Buffer.from(JSON.stringify(login)).toString('base64'),{}).touchFirst).toBe(false)
+ expect(()=>approvals.resolve(scope,pinRetryPayload(login.session),{})).toThrow()
+ const signal=new AbortController().signal
+ const touch={result:{touchSignature:Buffer.alloc(69,1).toString('base64')}}
+ const run=(retry=false)=>windowsLogin(login,data,'mac',root,'runtime',signal,retry)
+ child([touch])
+ expect(await run()).toEqual(Buffer.alloc(69,1))
+ child([{result:{signature:touch.result.touchSignature}}])
+ await expect(run()).rejects.toThrow('验证')
+ child([touch])
+ await expect(run(true)).rejects.toThrow()
+ const packets=child([{result:{signature:Buffer.alloc(69,5).toString('base64')}}])
+ expect(await run(true)).toEqual(Buffer.alloc(69,5))
+ expect(packets).toEqual([{payload:pinRetryPayload(login.session)}])
+ const ns=sudoNamespace(Buffer.from(login.hostKey,'base64'),login.username)
+ child([touch])
+ await expect(windowsElevation(login,sudoSigningData(ns,Buffer.alloc(64)),root,'runtime',signal)).rejects.toThrow()
+})
 
 it('binds every elevation to its RDP desktop, SSH terminal, account, key and fresh challenge',async()=>{
  const {utils}=await import('ssh2')
@@ -290,7 +356,8 @@ it.each(['mac','smartcard'] as const)('routes %s login without collecting a Wind
  const card=route==='smartcard'?child([{result:{signature:signature.toString('base64')}}]):[]
  expect(await windowsLogin(request,data,route,root,'runtime',signal)).toEqual(signature)
  expect(launch.mock.calls[0][1]).toEqual(['--rdp-login'])
- expect(frames).toEqual([{payload:Buffer.from(JSON.stringify(request)).toString('base64')}])
+ const packet=route==='mac'?{purpose:'login',login:request}:request
+ expect(frames).toEqual([{payload:Buffer.from(JSON.stringify(packet)).toString('base64')}])
  expect(launch).toHaveBeenCalledTimes(route==='mac'?1:2)
  if(route==='smartcard'){
   expect(launch.mock.calls[1][1]).toContain('--rdp-touch')

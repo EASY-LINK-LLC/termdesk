@@ -7,7 +7,7 @@ export interface HardwareIdentity {
   remoteRoute?:'mac'|'smartcard'
   remoteMessage?:string
   remoteSelect?:(request:import('./rdpLogin').LoginRequest,signal:AbortSignal)=>Promise<HardwareIdentity>
-  remoteLogin?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal)=>Promise<Buffer>
+  remoteLogin?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal,pinRetry:boolean)=>Promise<Buffer>
   remoteSudo?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal)=>Promise<Buffer>
   beforePrompt?:()=>void
   select?:(pin:string|undefined,signal:AbortSignal)=>Promise<HardwareIdentity>
@@ -41,6 +41,7 @@ export class FidoAgent extends BaseAgent {
   get signed(){return this.completedSignature}
   private signedWithoutUV=false
   private pinRetry=false
+  get retryingWithPin(){return this.pinRetry}
   private offered=false
   nextAuthentication(methods:string[]|null, partial:boolean) {
     if (!this.offered) { this.offered=true; return 'agent' }
@@ -59,7 +60,8 @@ export class FidoAgent extends BaseAgent {
   }
   getStream?: (cb: GetStreamCallback) => void
   getIdentities(callback:IdentityCallback){
-    const select=this.selectRemote??this.identity.select
+    // A second public-key probe must offer exactly the identity already signed.
+    const select=this.pinRetry?undefined:this.selectRemote??this.identity.select
     if(!select){callback(null,[this.blob]);return}
     const signal=this.operation.signal
     const match=async()=>{
@@ -109,7 +111,11 @@ export class FidoAgent extends BaseAgent {
     const challenge=createHash('sha256').update(data).digest('base64')
     const sign=async()=>{
       this.beginPrompt()
-      if(this.signRequest)return this.signRequest(data,signal)
+      if(this.signRequest){
+        const signature=await this.signRequest(data,signal)
+        if(this.identity.remoteRoute==='mac')this.signedWithoutUV=(signature[signature.length-5]&4)===0
+        return signature
+      }
       if(this.matchedPin){
         const pin=this.matchedPin.toString()
         this.clearPin()

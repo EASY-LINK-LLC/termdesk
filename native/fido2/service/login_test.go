@@ -20,6 +20,11 @@ func frame(s string) []byte {
 }
 func TestLoginResponse(t *testing.T) {
 	sig := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{5}, 69))
+	touch := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 69))
+	frameData, err := decodeLoginResponse("nonce", frame("nonce:touch:"+touch))
+	if err != nil || !bytes.Contains(frameData, []byte(`"touchSignature"`)) {
+		t.Fatal("touch response must be distinct from verified signatures")
+	}
 	for _, v := range []struct {
 		wire  string
 		valid bool
@@ -27,6 +32,8 @@ func TestLoginResponse(t *testing.T) {
 		{"nonce:" + sig, true}, {"nonce:card:QQ==", true}, {"old:" + sig, false}, {"nonce:cancel", false},
 		{"nonce:match:0", true}, {"nonce:match:1", true}, {"nonce:match:127", true},
 		{"nonce:match:128", false}, {"nonce:match:-1", false}, {"nonce:match:01", false},
+		{"nonce:touch:" + sig, false}, {"nonce:touch:QQ==", false},
+		{"nonce:touch:" + base64.StdEncoding.EncodeToString(make([]byte, 69)), false},
 		{"other:match:1", false}, {"nonce:match:", false}, {"nonce:match:1:2", false},
 		{"nonce:card:", false}, {"nonce:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 69)), false},
 		{"nonce:" + sig + "\nnonce:" + sig, false},

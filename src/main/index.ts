@@ -30,13 +30,13 @@ import { RdpPortSettings } from './rdpPortSettings'
 import { createRdpService, type RdpRuntime } from './rdp'
 import { validateAccountInput } from './linuxAccount'
 import type { LinuxAccountInput, LinuxAccountResult } from '../shared/linuxAccount'
-import { RdpElevation,verifyLogin } from './rdpLogin'
+import { RdpElevation,verifyLogin,pinRetryPayload,type LoginRequest } from './rdpLogin'
 import { accountLoginHardware, listFidoCredentials, rememberRemoteKeys, rememberFidoCredentials, type StoredResidentCredential } from './fidoCredentials'
 import { outgoingPublicKeys, publicKeyPacket } from './rdpPublicKeys'
 import { accountLoginKeys, isFidoReference } from '../shared/vault'
 import { fidoDisplayName, remoteLoginLabels } from '../shared/fido'
 import type { HardwareIdentity } from './fidoAgent'
-import { approveMacLogin, windowsSelectLogin, windowsLogin, windowsElevation, matchFido, manageFido, signFido, waitForFido, type SubmitFidoPin } from './fido'
+import { approveMacLogin, windowsSelectLogin, windowsLogin, windowsElevation, matchFido, manageFido, signFido, waitForFido, type SubmitFidoPin, type LoginReference } from './fido'
 import { Vault } from './vault'
 import { takeVaultPrivateKey } from './vaultInput'
 import { SecureNative, workspaceChanged, validPair, type HardwareKey, type PivPrompt } from './secureNative'
@@ -274,12 +274,12 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
    if(!route||!entry.publicKey)throw new Error('远程登录钥匙无效')
    return {
    publicKey:entry.publicKey,remoteRoute:route,
-   remoteMessage:route==='mac'?'请在客户端确认登录，输入 PIN 并触摸钥匙':'请在客户端确认共享智能卡凭据并触摸钥匙',
+   remoteMessage:route==='mac'?'请在客户端确认登录并触摸钥匙，必要时输入 PIN':'请在客户端确认共享智能卡凭据并触摸钥匙',
    beforePrompt:()=>{if(keyCoolingDown(context,revision))throw new Error('YubiKey 正在准备，请稍后重试')},
-   remoteLogin:async(request,data,signal)=>{
+   remoteLogin:async(request,data,signal,pinRetry)=>{
     const access=securityRevision
     requireCurrent(context,revision,access)
-    const result=await windowsLogin(request,data,route,root,runtime,operationSignal(signal))
+    const result=await windowsLogin(request,data,route,root,runtime,operationSignal(signal),pinRetry)
     requireCurrent(context,revision,access)
     return result
    },
@@ -303,8 +303,10 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
     const selected=await windowsSelectLogin({...request,alternates},root,runtime,operationSignal(signal))
     requireCurrent(context,revision,access)
     const identity=remoteIdentity(entries[selected.index])
-    identity.remoteLogin=async(_,data)=>{
+    const login=identity.remoteLogin!
+    identity.remoteLogin=async(request,data,signal,pinRetry)=>{
       requireCurrent(context,revision,access)
+      if(pinRetry)return login(request,data,signal,true)
       const signature=await selected.sign(data)
       requireCurrent(context,revision,access)
       return signature
@@ -1168,7 +1170,9 @@ app.whenReady().then(async () => {
   guardedHandle('fido:approve-login', async (_event,id)=>{
    if(process.platform!=='darwin'||typeof id!=='string')throw new Error('无效的远程登录请求')
    const owner=securityOwner!,access=securityRevision
+   type PinRetry={payload:string;request:LoginRequest;trusted:boolean}
    const offer:{endpoint:string;payload:string;scope:object;signal:AbortSignal;sharing:boolean;valid():boolean;cancel():void;
+    retry?:PinRetry;submitTouch(signature:Buffer,retry:PinRetry):void;loginReference(key:string):LoginReference|undefined;rememberLogin(ref:LoginReference):void;
     matched(index:number):Promise<void>;reference(key:string):StoredResidentCredential|undefined;allowCard(handle:string):void;submit(signature:Buffer):void}=owner.context.rdp.invoke('login-offer',id)
    const controller=new AbortController()
    owner.fidoAbort=controller
@@ -1181,9 +1185,16 @@ app.whenReady().then(async () => {
    try{
     guard()
     const known=()=>JSON.parse(security.read('known-hosts-v1.json')??'{}')
-    const {group,elevation}=remoteElevation.resolve(offer.scope,offer.payload,known())
+    // A retry carries only a session ID. The foreground RDP ticket supplies
+    // the exact key, account and host proof from its previous touch.
+    const retry=offer.retry
+    const {group,elevation,touchFirst}=retry?
+     {group:[{request:retry.request,...verifyLogin(retry.request,known())}],elevation:false,touchFirst:false}:
+     remoteElevation.resolve(offer.scope,offer.payload,known())
     const {endpoint,fingerprint,trusted,request}=group[0]
-    if(!elevation&&signedSessions.has(request.session))throw new Error('该 SSH 会话已授权，请重新连接')
+    if(retry && (request.route!=='mac'||retry.trusted!==trusted||offer.payload!==pinRetryPayload(request.session)||!signedSessions.has(request.session)))
+     throw new Error('本次 SSH 登录验证已失效，请重新连接')
+    if(!retry&&!elevation&&signedSessions.has(request.session))throw new Error('该 SSH 会话已授权，请重新连接')
     const hasCard=group.some(item=>item.request.route==='smartcard')
     const card=group.every(item=>item.request.route==='smartcard')
     if(card&&!offer.sharing)throw new Error('请先在当前远程桌面的工具栏中开启「共享智能卡」')
@@ -1191,20 +1202,22 @@ app.whenReady().then(async () => {
     const target=request.username+'@'+endpoint
     const warning=trusted?'主机指纹与本机记录一致。':'本机未保存此地址的指纹。请通过可信渠道独立核对，无法核对请取消。'
     const scope=hasCard?'若匹配共享智能卡，将向 Windows 提供对应凭据 ID，允许通过已共享的读卡器请求触摸签名。远端可保留该 ID。仅对可信主机授权。':
-      '仅为本次 SSH 连接签名。请在本机输入 PIN 并触摸钥匙。'
+      touchFirst?'仅为本次 SSH 连接签名。请触摸钥匙，需要 PIN 时会在本机提示。':'仅为本次 SSH 连接签名。请在本机输入 PIN 并触摸钥匙。'
     const keyList=group.map(({key,request})=>remoteLoginLabels[request.route]+' · '+key.fingerprint).join('\n')
-    const answer=await dialog.showMessageBox(owner.context.window,elevation?{
-     type:'warning',message:'允许 '+target+' 本次提权？',
-     detail:['请求来自远程桌面 '+offer.endpoint+'。仅在你刚刚发起 su 或 sudo 时确认。Windows 可能获得 root 权限，客户端无法核实具体命令。',
-      '服务器指纹 '+fingerprint,warning,keyList,'请在 Mac 上输入 PIN 并触摸本次登录使用的钥匙。'].join('\n\n'),
-     buttons:['取消','授权本次提权'],cancelId:0,defaultId:0,signal:controller.signal
-    }:{
-     type:trusted?'question':'warning',message:'允许 '+offer.endpoint+' 登录 '+target+'？',
-     detail:['请求用途为 '+(request.mode==='sftp'?'SFTP':'SSH')+'，登录后 Windows 可使用此 SSH 会话。','服务器指纹 '+fingerprint,
-      warning,keyList,scope].join('\n\n'),
-     buttons:['取消',card?'允许智能卡触摸':trusted?'授权本次登录':'已核对指纹，授权本次登录'],cancelId:0,defaultId:0,signal:controller.signal
-    })
-    if(answer.response!==1)throw new Error(YUBIKEY_ERROR_PRESENTED)
+    if(!retry){
+     const answer=await dialog.showMessageBox(owner.context.window,elevation?{
+      type:'warning',message:'允许 '+target+' 本次提权？',
+      detail:['请求来自远程桌面 '+offer.endpoint+'。仅在你刚刚发起 su 或 sudo 时确认。Windows 可能获得 root 权限，客户端无法核实具体命令。',
+       '服务器指纹 '+fingerprint,warning,keyList,'请在 Mac 上输入 PIN 并触摸本次登录使用的钥匙。'].join('\n\n'),
+      buttons:['取消','授权本次提权'],cancelId:0,defaultId:0,signal:controller.signal
+     }:{
+      type:trusted?'question':'warning',message:'允许 '+offer.endpoint+' 登录 '+target+'？',
+      detail:['请求用途为 '+(request.mode==='sftp'?'SFTP':'SSH')+'，登录后 Windows 可使用此 SSH 会话。','服务器指纹 '+fingerprint,
+       warning,keyList,scope].join('\n\n'),
+      buttons:['取消',card?'允许智能卡触摸':trusted?'授权本次登录':'已核对指纹，授权本次登录'],cancelId:0,defaultId:0,signal:controller.signal
+     })
+     if(answer.response!==1)throw new Error(YUBIKEY_ERROR_PRESENTED)
+    }
     guard()
     const markUsed=()=>{
      if(signedSessions.size>=2048)signedSessions.delete(signedSessions.values().next().value!)
@@ -1220,7 +1233,7 @@ app.whenReady().then(async () => {
      if(verifyLogin(group[index].request,known()).trusted!==trusted)throw new Error('服务器信任记录已改变，请重新登录')
     }
     // Card handles stay on the client until the matching card is specifically approved.
-    const local=hasCard?listFidoCredentials(security).filter(entry=>!entry.remote):[]
+    const local=hasCard||touchFirst?listFidoCredentials(security).filter(entry=>!entry.remote):[]
     const reference=(publicKey:string)=>offer.reference(publicKey)??local.find(entry=>entry.publicKey===publicKey)
     if(hasCard && group.length>1){
      const candidates=group.flatMap(({key})=>{
@@ -1245,17 +1258,25 @@ app.whenReady().then(async () => {
     if(elevation)owner.elevationTarget=target
     const {touch}=beginKeyPrompt()
     const automatic=!hasCard&&group.length>1
+    const references=touchFirst?(automatic?group:[group[selected]]).flatMap(({key})=>{
+     const ref=offer.loginReference(key.publicKey)??reference(key.publicKey)
+     return ref?.handle?[ref]:[]
+    }):[]
     const signature=await approveMacLogin(key.publicKey,challenge,fidoRoot(),fidoRuntime(),controller.signal,touch,(serials,submit)=>{
      try{guard()}catch{cancel();return}
      owner.submitFidoPin=submit
      sendKeyPrompt(owner,{id:owner.promptId!,stage:'fido-devices',action:'read',serials,login:target})
-    },automatic?{candidates:group.map(({key,challenge})=>({publicKey:key.publicKey,challenge})),matched}:undefined)
+    },automatic?{candidates:group.map(({key,challenge})=>({publicKey:key.publicKey,challenge})),matched}:undefined,
+    touchFirst?{references,remember:ref=>{guard();offer.rememberLogin(ref)}}:undefined)
     guard()
     if(verifyLogin(group[selected].request,known()).trusted!==trusted)throw new Error('服务器信任记录已改变，请重新登录')
-    offer.submit(signature)
-    if(!elevation){
+    const signed=group[selected].request
+    if(touchFirst && (signature[signature.length-5]&4)===0){
+     offer.submitTouch(signature,{payload:pinRetryPayload(signed.session),request:signed,trusted})
+    }else offer.submit(signature)
+    if(!elevation&&!retry){
      markUsed()
-     remoteElevation.remember(offer.scope,chosen)
+     remoteElevation.remember(offer.scope,signed)
     }
    }finally{
     offer.signal.removeEventListener('abort',cancel)

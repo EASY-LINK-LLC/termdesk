@@ -2,6 +2,24 @@ import { expect, it, vi } from 'vitest'
 import { utils } from 'ssh2'
 import { FidoAgent } from '../src/main/fidoAgent'
 
+it('only retries a remote touch once when publickey authentication is still allowed',async()=>{
+  const publicKey=utils.generateKeyPairSync('ed25519').public
+  const key=utils.parseKey(publicKey)
+  if(key instanceof Error||Array.isArray(key))throw Error('fixture')
+  for(const [methods,partial,flags,retry] of [
+    [['publickey'],false,1,true],[['password'],false,1,false],[['publickey'],true,1,false],[['publickey'],false,5,false]
+  ] as const){
+    const agent=new FidoAgent({publicKey,remoteRoute:'mac',sign:vi.fn()},vi.fn(),vi.fn())
+    agent.signRequest=async()=>Buffer.alloc(69,flags)
+    expect(agent.nextAuthentication(null,false)).toBe('agent')
+    await new Promise<void>((resolve,reject)=>agent.sign(key,Buffer.alloc(32),error=>error?reject(error):resolve()))
+    expect(agent.nextAuthentication([...methods],partial)).toBe(retry?'agent':false)
+    expect(agent.retryingWithPin).toBe(retry)
+    if(retry)expect(agent.nextAuthentication(['publickey'],false)).toBe(false)
+    agent.cancel()
+  }
+})
+
 it('blocks a FIDO prompt before device selection and ignores a late result after cancellation', async () => {
   const publicKey = utils.generateKeyPairSync('ed25519').public
   let finish!: (data: Buffer) => void

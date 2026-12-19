@@ -396,6 +396,36 @@ test('login channel binds one approval to the foreground session and rejects lat
   assert.equal(replies()[0].packet,nonce+':cancel')
 })
 
+for (const step of ['retry','lock','wrong']) test('remote login touch continuation '+step,async t=>{
+  const mock=await bridge(t,await temporary(t))
+  const {id,child}=await mock.connect()
+  mock.native(child,{type:'state',state:'connected'})
+  const send=(nonce,payload)=>mock.native(child,{type:'login-request',packet:nonce.repeat(32)+':'+payload})
+  const claim=()=>mock.runtime.invoke('login-offer',id)
+  send('a','YQ==')
+  const ticket=claim(), sig=Buffer.alloc(69,1), retry={payload:'Yg==',request:{session:'fixture'}}
+  const ref={publicKey:'local',handle:'private'}
+  ticket.rememberLogin(ref)
+  assert.throws(()=>ticket.submitTouch(Buffer.alloc(69),retry))
+  ticket.submitTouch(sig,retry)
+  assert.equal(child.writes.filter(p=>p.type==='login-response')[0].packet,'a'.repeat(32)+':touch:'+sig.toString('base64'))
+  if(step==='lock'){
+    mock.runtime.setSuspended(true)
+    mock.runtime.setSuspended(false)
+  }
+  send('b',step==='wrong'?'Yw==':'Yg==')
+  if(step!=='retry'){assert.throws(claim);return}
+  const next=claim()
+  assert.equal(next.retry.request.session,'fixture')
+  assert.equal(next.loginReference('local'),ref)
+  assert.equal(next.reference('local'),undefined)
+  assert.throws(()=>next.submitTouch(sig,retry))
+  assert.throws(()=>next.submit(sig))
+  next.submit(Buffer.alloc(69,5))
+  send('c','Yg==')
+  assert.throws(claim)
+})
+
 for(const action of ['approve','cancel','lock','timeout'])test('remote login ticket '+action,async t=>{
   const mock=await bridge(t,await temporary(t))
   const {id,child}=await mock.connect()

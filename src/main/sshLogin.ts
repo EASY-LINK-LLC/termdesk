@@ -57,7 +57,7 @@ export class SshLogin {
       const {remoteLogin,remoteSudo}=agent.selectedIdentity
       if(!remoteLogin)throw new Error('无法验证 SSH 握手')
       const selected=request()
-      const signature=await remoteLogin(selected,data,signal)
+      const signature=await remoteLogin(selected,data,signal,agent.retryingWithPin)
       signal.throwIfAborted()
       if(selected.route==='mac'&&selected.mode==='terminal'&&remoteSudo){
         this.remoteSudo=(challenge,operation)=>remoteSudo(selected,challenge,operation)

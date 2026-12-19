@@ -119,12 +119,18 @@ func decodeLoginResponse(nonce string, line []byte) ([]byte, error) {
 	if card, ok := strings.CutPrefix(value, "card:"); ok {
 		kind = "cardId"
 		value = card
+	} else if touch, ok := strings.CutPrefix(value, "touch:"); ok {
+		kind = "touchSignature"
+		value = touch
 	}
 	raw, err := base64.StdEncoding.Strict().DecodeString(value)
 	if err != nil || len(raw) == 0 || len(raw) > 1024 {
 		return nil, invalid
 	}
 	if kind == "signature" && (len(raw) < 6 || len(raw) > 90 || raw[len(raw)-5]&5 != 5) {
+		return nil, invalid
+	}
+	if kind == "touchSignature" && (len(raw) < 6 || len(raw) > 90 || raw[len(raw)-5]&5 != 1) {
 		return nil, invalid
 	}
 	return json.Marshal(map[string]any{"result": map[string]string{kind: value}})

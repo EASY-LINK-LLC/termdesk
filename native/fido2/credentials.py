@@ -23,6 +23,11 @@ class UserError(Exception):
     pass
 
 
+class NoMatchingCredential(UserError):
+    def __init__(self):
+        super().__init__("当前 YubiKey 未匹配这台主机的登录钥匙")
+
+
 def capacity(manager):
     meta = manager.get_metadata()
     used, remaining = meta[R.EXISTING_CRED_COUNT], meta[R.MAX_REMAINING_COUNT]
@@ -186,7 +191,7 @@ def match_ssh(ctap, request, serial=None):
             return {"matched": known[0]["id"]}
         candidates = known or [item for item in candidates if item.get("deviceSerial") is None]
         if not candidates:
-            raise UserError("当前 YubiKey 未匹配这台主机的登录钥匙")
+            raise NoMatchingCredential()
     needs_pin = bool(ctap.info.options.get("alwaysUv"))
     if request.get("pin"):
         client = ClientPin(ctap)
@@ -228,7 +233,7 @@ def match_ssh(ctap, request, serial=None):
                 return {"matched": item["id"]}
         if needs_pin:
             return {"pinRequired": True}
-    raise UserError("当前 YubiKey 未匹配这台主机的登录钥匙")
+    raise NoMatchingCredential()
 
 
 def check_management(ctap):
@@ -300,6 +305,56 @@ def wait_for_pin(available):
         return ctap, serial, fields
 
 
+def confirm_match(index):
+    print(json.dumps({"matchedIndex": index}), flush=True)
+    if sys.stdin.buffer.readline() != b'{"ready":true}\n':
+        raise UserError("已取消 SSH 登录")
+
+
+def touch_login(available, request):
+    """Use only local references. A PIN fallback stays on the same open device."""
+    candidates = request.get("candidates", [request])
+    refs = {entry["publicKey"]: entry for entry in request["references"]}
+    bound = [refs[item["publicKey"]] for item in candidates if item["publicKey"] in refs]
+    if not bound:
+        return None
+    if len(available) == 1:
+        serial = next(iter(available))
+    else:
+        matches = {item.get("deviceSerial") for item in bound}.intersection(available)
+        if len(matches) != 1 or len(bound) != len(candidates):
+            raise UserError("请只插入本次要操作的一把 YubiKey")
+        serial = next(iter(matches))
+    _, ctap = available[serial]
+    if len(candidates) == 1:
+        entry = bound[0]
+        index = 0
+    else:
+        try:
+            selected = match_ssh(ctap, {"candidates": bound}, serial)
+        except NoMatchingCredential:
+            if len(bound) < len(candidates):
+                return None
+            raise
+        if selected.get("pinRequired"):
+            return None
+        entry = next(item for item in bound if item["id"] == selected["matched"])
+        index = next(i for i, item in enumerate(candidates) if item["publicKey"] == entry["publicKey"])
+    if entry.get("requiresPin") or ctap.info.options.get("alwaysUv") is True:
+        return None
+    if "candidates" in request:
+        confirm_match(index)
+        # If the device now asks for UV, do not select or announce a second key.
+        request.update(request.pop("candidates")[index])
+    if len(available) > 1:
+        # Restrict any following PIN prompt to the device selected above.
+        chosen = available[serial]
+        available.clear()
+        available[serial] = chosen
+    result = sign_ssh(ctap, {**entry, "challenge": request["challenge"]})
+    return None if result.get("pinRequired") else result
+
+
 def manage(ctap, request, serial=None):
     if request["action"] == "match":
         return match_ssh(ctap, request, serial)
@@ -319,6 +374,13 @@ def manage(ctap, request, serial=None):
     if request["action"] == "login":
         # Discover and use the matching resident key on this same connection.
         entries = credential_list(reader, serial)["entries"]
+        def sign_login(match, challenge):
+            result = sign_ssh(ctap, {**match, "pin": pin, "challenge": challenge})
+            if "references" in request and not match.get("requiresPin"):
+                result["reference"] = {key: match[key] for key in
+                                       ("id", "publicKey", "handle", "application", "deviceSerial") if key in match}
+            return result
+
         if "candidates" in request:
             # Keep the device open. Only the candidate index leaves before PK_OK.
             by_key = {entry["publicKey"]: entry for entry in entries if entry.get("publicKey")}
@@ -326,15 +388,13 @@ def manage(ctap, request, serial=None):
                 match = by_key.get(item["publicKey"])
                 if not match:
                     continue
-                print(json.dumps({"matchedIndex": index}), flush=True)
-                if sys.stdin.buffer.readline() != b'{"ready":true}\n':
-                    raise UserError("已取消 SSH 登录")
-                return sign_ssh(ctap, {**match, "pin": pin, "challenge": item["challenge"]})
+                confirm_match(index)
+                return sign_login(match, item["challenge"])
             raise UserError("当前 YubiKey 未匹配这台主机的登录钥匙")
         match = next((item for item in entries if item.get("publicKey") == request["publicKey"]), None)
         if not match:
             raise UserError("所选 YubiKey 上没有本次登录公钥")
-        return sign_ssh(ctap, {**match, "pin": pin, "challenge": request["challenge"]})
+        return sign_login(match, request["challenge"])
     if request["action"] == "read":
         return credential_list(reader, serial)
     if request["action"] != "create":
@@ -413,7 +473,13 @@ def main():
             management = request["action"] in ("read", "create", "login")
             devices = open_devices(stack, multiple=management)
             if management:
-                ctap, serial, fields = wait_for_pin(management_devices(devices))
+                available = management_devices(devices)
+                if request["action"] == "login" and "references" in request:
+                    result = touch_login(available, request)
+                    if result is not None:
+                        sys.stdout.write(json.dumps({"result": result}))
+                        return
+                ctap, serial, fields = wait_for_pin(available)
                 if request["action"] == "login":
                     request = {**request, "pin": fields["pin"]}
                 else:

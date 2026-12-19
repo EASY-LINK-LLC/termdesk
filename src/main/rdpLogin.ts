@@ -66,6 +66,14 @@ export function verifyLogin(request:LoginRequest, known:Record<string,string>) {
 
 export type LoginKey=Pick<LoginRequest,'route'|'publicKey'>
 export type LoginGroup=LoginRequest & {alternates?:LoginKey[]}
+// Only new Windows clients understand the explicit touch-only response.
+export function loginPayload(login:LoginGroup) {
+  const packet=login.route==='mac'||login.alternates?.some(key=>key.route==='mac')?{purpose:'login',login}:login
+  return Buffer.from(JSON.stringify(packet)).toString('base64')
+}
+export function pinRetryPayload(session:string) {
+  return Buffer.from(JSON.stringify({purpose:'login-pin',session})).toString('base64')
+}
 export function verifyLoginGroup(group:LoginGroup,known:Record<string,string>) {
   valid(group && typeof group==='object' && !Array.isArray(group))
   const {alternates,...first}=group
@@ -113,7 +121,11 @@ export class RdpElevation {
   resolve(scope:object,payload:string,known:Record<string,string>) {
     const packet=parseAuthorization(payload)
     valid(packet && typeof packet==='object')
-    if(!('purpose' in packet))return {elevation:false as const,group:verifyLoginGroup(packet as LoginGroup,known)}
+    if(!('purpose' in packet))return {elevation:false as const,touchFirst:false,group:verifyLoginGroup(packet as LoginGroup,known)}
+    if(packet.purpose==='login'){
+      valid(Object.keys(packet).length===2 && 'login' in packet)
+      return {elevation:false as const,touchFirst:true,group:verifyLoginGroup(packet.login as LoginGroup,known)}
+    }
     valid(packet.purpose==='sudo' && Object.keys(packet).sort().join(',')==='digest,purpose,session')
     const {session,digest}=packet as {session:string;digest:string;purpose:'sudo'}
     const terminal=this.sessions.get(scope)?.get(session)
@@ -125,6 +137,6 @@ export class RdpElevation {
     if(used.has(digest))throw new Error('本次提权请求已处理，请重新发起')
     if(used.size>=512)throw new Error('本次 SSH 会话授权次数已达上限，请重新登录')
     used.add(digest)
-    return {elevation:true as const,group:[{...verified,request,data,challenge:createHash('sha256').update(data).digest('base64')}]}
+    return {elevation:true as const,touchFirst:false,group:[{...verified,request,data,challenge:createHash('sha256').update(data).digest('base64')}]}
   }
 }

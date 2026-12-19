@@ -89,7 +89,56 @@ class DeviceCredentialsTest(unittest.TestCase):
         self.reader.enumerate_creds.return_value = [{fido.R.CREDENTIAL_ID: {"id": handles[1]}}]
         self.assertEqual(fido.manage(self.ctap, dict(request, pin="test-only")), {"matched": candidates[1]["id"]})
 
-    def test_mac_login_requires_a_matching_resident_key_and_local_pin(self):
+    def test_mac_login_uses_local_reference_without_pin_or_enumeration(self):
+        ref = dict(id="key", deviceSerial=17, publicKey="key", application="ssh:test", handle="ref")
+        request = dict(action="login", publicKey="key", challenge="hash", references=[ref])
+        devices = {17: (None, self.ctap), 21: (None, MagicMock())}
+        self.ctap.info.options = {}
+        with patch.object(fido, "sign_ssh", return_value={"signature": "signed"}) as sign:
+            self.assertEqual(fido.touch_login(devices, request), {"signature": "signed"})
+            sign.assert_called_once_with(self.ctap, {**ref, "challenge": "hash"})
+            fido.ClientPin.assert_not_called()
+            self.reader.enumerate_creds.assert_not_called()
+            for refs in ([], [{**ref, "requiresPin": True}], [{**ref, "publicKey": "other"}]):
+                self.assertIsNone(fido.touch_login(devices, dict(request, references=refs)))
+            self.ctap.info.options = {"alwaysUv": True}
+            self.assertIsNone(fido.touch_login(devices, request))
+            sign.assert_called_once()
+
+    def test_mac_touch_selects_backup_before_signing_and_pins_only_that_key_on_fallback(self):
+        devices = {22: (None, self.ctap)}
+        self.ctap.info.options = {"clientPin": True}
+        keys = ["first", "backup"]
+        refs = [dict(id=key, publicKey=key, deviceSerial=serial) for key, serial in zip(keys, [11, 22])]
+        candidates = [dict(publicKey=key, challenge=key+"-hash") for key in keys]
+        request = dict(action="login", candidates=candidates, references=refs)
+        with patch.object(fido, "sign_ssh", return_value={"pinRequired": True}) as sign, \
+                patch.object(sys, "stdin") as stdin, patch("builtins.print") as output:
+            self.assertIsNone(fido.touch_login(devices, dict(request, references=refs[:1])))
+            stdin.buffer.readline.return_value = b""
+            with self.assertRaisesRegex(fido.UserError, "取消"):
+                fido.touch_login(devices, request)
+            sign.assert_not_called()
+            output.reset_mock()
+            stdin.buffer.readline.return_value = b'{"ready":true}\n'
+            self.assertIsNone(fido.touch_login(devices, request))
+            output.assert_called_once_with('{"matchedIndex": 1}', flush=True)
+            sign.assert_called_once_with(self.ctap, {**refs[1], "challenge": "backup-hash"})
+            self.assertNotIn("candidates", request)
+            self.assertEqual(request["publicKey"], "backup")
+            with patch.object(fido, "credential_list", return_value={"entries": [refs[0]]}):
+                with self.assertRaisesRegex(fido.UserError, "没有本次登录公钥"):
+                    fido.manage(self.ctap, dict(request, pin="test-only"), 22)
+            sign.assert_called_once()
+
+    def test_mac_login_learns_only_the_matching_reference_after_pin(self):
+        ref = dict(id="key", publicKey="key", application="ssh:test", handle="ref", deviceSerial=17)
+        request = dict(action="login", publicKey="key", challenge="hash", references=[], pin="test-only")
+        with patch.object(fido, "credential_list", return_value={"entries": [dict(ref, name="name")]}), \
+                patch.object(fido, "sign_ssh", return_value={"signature": "signed"}):
+            self.assertEqual(fido.manage(self.ctap, request, 17), {"signature": "signed", "reference": ref})
+
+    def test_mac_pin_login_requires_a_matching_resident_key(self):
         request = dict(action="login", publicKey="fixture-public", pin="test-only", challenge="fixture")
         entry = dict(publicKey="fixture-public", handle="fixture-ref", application="ssh:demo")
         with patch.object(fido, "credential_list", return_value={"entries": [entry]}), patch.object(fido, "sign_ssh") as sign:

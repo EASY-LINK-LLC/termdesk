@@ -5,12 +5,13 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { rdpLocalOnly, type FidoRequest, type FidoSnapshot, type PublicKeyPreview } from '../shared/fido'
-import { elevationPayload, loginChannelErrors, verifyLogin, verifyLoginGroup, type LoginGroup, type LoginRequest } from './rdpLogin'
+import { elevationPayload, loginChannelErrors, loginPayload, pinRetryPayload, verifyLogin, verifyLoginGroup, type LoginGroup, type LoginRequest } from './rdpLogin'
 import { receivedPublicKey } from './rdpPublicKeys'
 import type { StoredResidentCredential } from './fidoCredentials'
 import { FidoPinRequired } from './fidoAgent'
 
-type SigningReply = {cardId:string} | {matched:string} | {deviceReady:true} | {signature:string} | {pinRequired:true}
+export type LoginReference=Pick<StoredResidentCredential,'id'|'application'|'publicKey'|'handle'|'deviceSerial'|'requiresPin'>
+type SigningReply = {cardId:string} | {matched:string} | {deviceReady:true} | {signature:string;reference?:LoginReference} | {touchSignature:string} | {pinRequired:true}
 type HelperReply = FidoSnapshot | SigningReply | {remoteKeys:unknown}
 type DiscoveryStage = 'waiting'|'connecting'|'pcsc'|'hid'|'reading'|'rdp-public'
 type DiscoveryProgress = (stage:DiscoveryStage)=>void
@@ -55,18 +56,32 @@ function checkedLoginSignature(result:HelperReply, uv:boolean) {
 }
 
 export async function approveMacLogin(publicKey:string,challenge:string,root:string,runtime:string,signal:AbortSignal,touch:()=>void,prompt:PinPrompt,
-  group?:{candidates:{publicKey:string;challenge:string}[];matched:(index:number)=>Promise<void>}) {
+  group?:{candidates:{publicKey:string;challenge:string}[];matched:(index:number)=>Promise<void>},
+  touchFirst?:{references:LoginReference[];remember:(ref:LoginReference)=>void}) {
   if(process.platform!=='darwin')throw new Error('请在支持授权的远程桌面客户端完成操作')
-  const request=group?{action:'login',candidates:group.candidates}:{action:'login',publicKey,challenge}
+  const references=touchFirst?.references.map(({id,application,publicKey,handle,deviceSerial,requiresPin})=>({id,application,publicKey,handle,deviceSerial,requiresPin}))
+  const request=group?{action:'login',candidates:group.candidates,references}:{action:'login',publicKey,challenge,references}
+  let requireUV=!touchFirst
+  let selected=group?undefined:publicKey
   const result=await runHelper(request,root,runtime,signal,touch,undefined,(serials,submit)=>{
+    requireUV=true
     prompt(serials,fields=>{
       if(fields.action!=='read'||!serials.includes(fields.serial))throw new Error('所选钥匙不可用')
       validatePin(fields)
       submit({action:'read',serial:fields.serial,pin:fields.pin})
     })
-  },undefined,group?.matched)
+  },undefined,group?async index=>{
+    await group.matched(index)
+    selected=group.candidates[index].publicKey
+  }:undefined)
   signal.throwIfAborted()
-  return checkedLoginSignature(result,true)
+  if(!selected)throw new Error('客户端未匹配登录钥匙')
+  const canTouch=references?.some(ref=>ref.publicKey===selected && ref.handle && !ref.requiresPin)
+  const signature=checkedLoginSignature(result,requireUV||!canTouch)
+  if(touchFirst && requireUV && 'signature' in result && result.reference?.publicKey===selected && result.reference.handle){
+    touchFirst.remember(result.reference)
+  }
+  return signature
 }
 
 export async function windowsElevation(request:LoginRequest,data:Buffer,root:string,runtime:string,signal:AbortSignal) {
@@ -77,14 +92,16 @@ export async function windowsElevation(request:LoginRequest,data:Buffer,root:str
   return checkedLoginSignature(result,true)
 }
 
-export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|'smartcard',root:string,runtime:string,signal:AbortSignal) {
+export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|'smartcard',root:string,runtime:string,signal:AbortSignal,pinRetry=false) {
   if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
   const verified=verifyLogin(request,{})
   if(request.route!==route||!verified.data.equals(data))throw new Error('SSH 登录请求与当前会话不匹配')
   const mac=route==='mac'
-  const input={payload:Buffer.from(JSON.stringify(request)).toString('base64')}
+  if(pinRetry&&!mac)throw new Error('智能卡不支持 PIN 重试')
+  const input={payload:pinRetry?pinRetryPayload(request.session):loginPayload(request)}
   const result=await runHelper(input,root,runtime,signal,()=>{},undefined,undefined,'--rdp-login')
   signal.throwIfAborted()
+  if(pinRetry)return checkedLoginSignature(result,true)
   return finishWindowsLogin(result,verified,mac,root,runtime,signal)
 }
 
@@ -93,7 +110,7 @@ export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|
 export async function windowsSelectLogin(group:LoginGroup,root:string,runtime:string,signal:AbortSignal) {
   if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
   const candidates=verifyLoginGroup(group,{})
-  const payload=Buffer.from(JSON.stringify(group)).toString('base64')
+  const payload=loginPayload(group)
   if(payload.length>16384)throw new Error('登录钥匙过多，请减少备用钥匙数量')
   let resolveIndex!:(index:number)=>void, rejectIndex!:(error:unknown)=>void, proceed!:()=>void
   const selected=new Promise<number>((resolve,reject)=>{resolveIndex=resolve;rejectIndex=reject})
@@ -120,6 +137,7 @@ export async function windowsSelectLogin(group:LoginGroup,root:string,runtime:st
 }
 
 async function finishWindowsLogin(result:HelperReply,verified:ReturnType<typeof verifyLogin>,mac:boolean,root:string,runtime:string,signal:AbortSignal){
+  if(mac && result && 'touchSignature' in result)return checkedLoginSignature({signature:result.touchSignature},false)
   if(mac)return checkedLoginSignature(result,true)
   if(!('cardId' in result)||typeof result.cardId!=='string')throw new Error('未授权共享智能卡')
   const raw=Buffer.from(result.cardId,'base64')
@@ -236,9 +254,11 @@ async function runHelper(request: object, root: string, runtime: string, signal:
         } catch (e) { reject(e) }
       })
 
+      let waitingForPin=false
       createInterface({input: child.stderr!}).on('line', line => {
         if (signal.aborted) return
-        if (line === 'touch') onTouch()
+        // A late progress event on stderr must not hide a PIN form from stdout.
+        if (line === 'touch' && !waitingForPin) onTouch()
         else if (service && line === 'rdp-public') onProgress?.(line)
         else if (line === 'connecting' || line === 'waiting' || line === 'reading' || line === 'pcsc' || line === 'hid') {
           onProgress?.(line)
@@ -263,7 +283,8 @@ async function runHelper(request: object, root: string, runtime: string, signal:
           if(seen||!match){child.kill('SIGKILL');return}
           seen=true
           void onMatch(Number(match[1])).then(()=>{
-            if(!signal.aborted && input.writable)send({ready:true},true)
+            // A touch-first device can request its PIN after SSH accepts the key.
+            if(!signal.aborted && input.writable)send({ready:true},!onPin)
           }).catch(()=>child.kill('SIGKILL'))
         })
       }
@@ -275,12 +296,14 @@ async function runHelper(request: object, root: string, runtime: string, signal:
           const serials = parseDeviceList(line)
           if (!serials) { child.kill('SIGKILL'); return }
           current = serials
+          waitingForPin=true
           probe ??= setInterval(() => {
             if (!signal.aborted && input.writable) send({check: true}, false)
           }, 1500)
           onPin(serials, fields => {
             if (current !== serials || signal.aborted || !input.writable) throw new Error('YubiKey 操作已结束')
             current = undefined
+            waitingForPin=false
             clearInterval(probe)
             send(fields, !onMatch)
           })

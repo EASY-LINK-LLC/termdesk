@@ -12,7 +12,7 @@ const props = defineProps<{ blocked: boolean }>()
 const instructions: Record<YubiKeyRole,string> = {
   primary: '请插入要登记的主钥匙。',
   backup: '请插入要登记的备用钥匙，主钥匙可保持连接。',
-  fido: '识别设备序列号后，即可输入 FIDO2 PIN。',
+  fido: '请插入 YubiKey，需要 PIN 时会提示输入。',
   original: '请插入任意一把已配对钥匙，验证后才能登记新钥匙。',
   removal: '请插入任意一把已配对的 YubiKey。',
   'new-primary': '请插入新的主钥匙，原钥匙可保持连接。',
@@ -86,7 +86,7 @@ async function receive(event: YubiKeyPromptEvent) {
     cancelling.value = false
     state.value = { id: event.id, role:state.value.role, stage: 'failed', message: event.message }
   } else if (event.stage === 'fido-devices') {
-    if(state.value.role!=='fido'||!['insert','connecting','choose'].includes(state.value.stage))return
+    if(state.value.role!=='fido'||!['insert','connecting','choose','touch'].includes(state.value.stage))return
     state.value.stage='choose'
     state.value.action=event.action
     state.value.login=event.login
