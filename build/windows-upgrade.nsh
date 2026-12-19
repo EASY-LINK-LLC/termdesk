@@ -1,5 +1,5 @@
 ; Reuse the original install location, service and opt-in uninstall rules.
-!include "${BUILD_RESOURCES_DIR}/installer.nsh"
+!include "termdesk-installer.nsh"
 
 !if "${APP_GUID}" != "8c9b31e1-1fc1-5f35-a430-0ec8d66e3f59"
   !error "TermDesk upgrade identity changed"
