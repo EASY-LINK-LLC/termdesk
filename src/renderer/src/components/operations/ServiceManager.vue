@@ -65,7 +65,7 @@ onBeforeUnmount(()=>{disposed=true})
     <div><h2>{{name}}</h2><small>已安装 {{version}}<template v-if="info"> · {{info.manager}}</template></small></div>
     <span class="op-state" :class="{running:info?.state==='running'}">{{loading&&!info?'读取中…':stateLabel}}</span>
   </div>
-  <RootSessionNotice v-if="root===false"/><p v-else-if="root===null" class="op-note">请回到空闲终端后刷新权限。</p>
+  <RootSessionNotice v-if="root===false"/><p v-else-if="root===null" class="op-note">请刷新 SSH 登录权限。</p>
   <div class="service-actions">
     <Button v-for="op in visibleActions" :key="op.id" size="sm" :class="op.id" :disabled="!allowed(op.id)" @click="op.id==='start'?apply(op.id):confirm=op.id"><component :is="op.icon"/>{{active===op.id?'执行中…':op.label}}</Button>
     <Button v-if="product==='supervisor'" size="sm" :disabled="busy" @click="emit('generate')"><FilePlus/>生成配置</Button>

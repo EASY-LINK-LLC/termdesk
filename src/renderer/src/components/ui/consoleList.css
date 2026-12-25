@@ -1,0 +1,18 @@
+.vm-foot>div,.vm-name,.state{display:flex;align-items:center;gap:8px}
+.vm-foot .button{height:32px;padding:0 12px;font-size:12px}
+.vm-foot svg{width:14px;height:14px}
+.vm-list{border:1px solid var(--toolbar-divider);border-radius:12px;overflow:hidden;background:var(--card)}
+.vm-filter{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;color:var(--muted-foreground);font-size:12px}
+.vm-filter>span{white-space:nowrap;font-variant-numeric:tabular-nums}
+.vm-list table{width:100%;border-collapse:collapse;table-layout:auto}
+.vm-list td,.vm-list th{text-align:left;padding:0 14px;font-size:13px;font-weight:400;height:56px;border-top:1px solid var(--toolbar-divider);white-space:nowrap}
+.vm-list th{height:35px;font-size:12px}
+.vm-list .tick{width:42px;padding-left:16px;padding-right:4px}
+.vm-list tr.chosen{background:color-mix(in srgb,var(--primary) 9%,var(--card))}
+.vm-name{gap:10px;color:var(--primary);max-width:100%;border-radius:4px}.vm-name:hover strong{text-decoration:underline}.vm-name:focus-visible{outline:2px solid var(--primary)}.vm-name strong{font-weight:550}.vm-name :deep(.system-icon){width:30px;height:30px;border-radius:8px}.vm-name :deep(img){width:19px;height:19px}
+.state{gap:7px}.state i{width:6px;height:6px;background:var(--success);border-radius:50%}.state i.off{background:var(--muted-foreground)}
+.vm-foot{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:14px 16px;border-top:1px solid var(--toolbar-divider);font-size:12px}.vm-foot b{font-weight:600}.vm-foot label{color:var(--muted-foreground)}.vm-foot :deep(.termdesk-select-trigger){width:112px;height:32px;font-size:12px}
+.vm-table{overflow:auto}
+.vm-empty{padding:18px;text-align:center;color:var(--muted-foreground)}
+.vm-name strong{max-width:30ch;overflow:hidden;text-overflow:ellipsis}
+.vm-foot{flex-wrap:wrap}

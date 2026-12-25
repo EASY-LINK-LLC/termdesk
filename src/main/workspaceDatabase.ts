@@ -1,4 +1,5 @@
 import { mergeBackupDocument, MergeKeys } from './mergeBackup'
+import { teamDocument, readTeamProfiles } from './team/profiles'
 import { vmrackDocument, readVmrackRecord } from './vmrack'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { lstatSync, mkdirSync } from 'node:fs'
@@ -13,7 +14,7 @@ import { fidoDocument, parseFidoCredentials } from './fidoCredentials'
 
 import { rdpKeysDocument, parseRdpKeyProfiles } from '../shared/rdpKeys'
 
-const files=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json', fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument] as const
+const files=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json', fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument, teamDocument] as const
 export type FileName=typeof files[number]
 type PasswordAuth={mode:'password';salt:string;key:Sealed}
 type HardwareAuth={mode:'yubikey';keys:Pair;key:string;names?:Sealed;primaryVacant?:true}
@@ -67,6 +68,7 @@ function checkContent(name:FileName,text:string){
  if(Buffer.byteLength(text)>16_000_000)throw new Error('工作区记录超过容量限制')
  if(name==='credentials-v1.json'||name==='snippets-v1.json')validateLegacy(text,name)
  else if(name===rdpKeysDocument)parseRdpKeyProfiles(text)
+ else if(name===teamDocument)readTeamProfiles(text)
  else if(name===vmrackDocument)readVmrackRecord(text)
  else if(name===rootPasswordDocument)parseRootPasswords(text)
  else if(name===fidoDocument)parseFidoCredentials(text)

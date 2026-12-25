@@ -4,6 +4,8 @@ import { publicKeyPreview } from './rdpPublicKeys'
 import { sudoChallenge, sudoNamespace, sudoSigningData } from './sudoAgent'
 
 export type HostProof = {session:string;hostKey:string;algorithm:string;signature:string}
+export type HostKeyProof = Omit<HostProof,'session'>
+export type ElevationProofs = [HostKeyProof, HostKeyProof]
 export type LoginRequest = HostProof & {route:'mac'|'smartcard';address:string;port:number;username:string;mode:'terminal'|'sftp';publicKey:string}
 export const invalidLogin = '无法验证 SSH 登录请求或服务器身份，已拒绝签名'
 // Only fixed diagnostics may cross the SSH agent error boundary.
@@ -94,14 +96,34 @@ function parseAuthorization(payload:string):unknown {
   } catch { throw new Error(invalidLogin) }
 }
 
-// The relay carries no command, arbitrary signing bytes, host or key selector.
-// Both ends derive the SSHSIG namespace from the approved terminal login.
-export function elevationPayload(login:LoginRequest,data:Buffer) {
-  const namespace=sudoNamespace(Buffer.from(login.hostKey,'base64'),login.username)
+// The terminal login fixes the session, account and primary host key. A different
+// enrollment key requires two OpenSSH proofs, rechecked independently on the Mac.
+function elevationHost(login:LoginRequest,proofs?:ElevationProofs) {
+  if(proofs===undefined)return Buffer.from(login.hostKey,'base64')
+  valid(Array.isArray(proofs) && proofs.length===2 && proofs[0]?.hostKey===login.hostKey &&
+    proofs[1]?.hostKey!==login.hostKey)
+  const session=bytes(login.session,88)
+  const verified=proofs.map(proof=>{
+    valid(proof && Object.keys(proof).sort().join(',')==='algorithm,hostKey,signature')
+    const {algorithm}=proof
+    valid(typeof algorithm==='string' && /^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|rsa-sha2-(256|512))$/.test(algorithm))
+    const key=bytes(proof.hostKey,4096)
+    const parsed=ssh2.utils.parseKey(key)
+    const rsa=algorithm.startsWith('rsa-')
+    valid(!(parsed instanceof Error) && !Array.isArray(parsed) && parsed.type===(rsa?'ssh-rsa':algorithm) && parsed.getPublicSSH().equals(key))
+    const data=Buffer.concat([field('hostkeys-prove-00@openssh.com'),field(session),field(key)])
+    valid(parsed.verify(data,bytes(proof.signature,2048),rsa?(algorithm==='rsa-sha2-256'?'sha256':'sha512'):undefined)===true)
+    return key
+  })
+  return verified[1]
+}
+
+export function elevationPayload(login:LoginRequest,data:Buffer,proofs?:ElevationProofs) {
+  const namespace=sudoNamespace(elevationHost(login,proofs),login.username)
   if(login.route!=='mac' || login.mode!=='terminal' || !sudoChallenge(data,namespace))
     throw new Error('提权请求与当前 SSH 登录不匹配')
   return Buffer.from(JSON.stringify({
-    purpose:'sudo',session:login.session,digest:data.subarray(-64).toString('base64')
+    purpose:'sudo',session:login.session,digest:data.subarray(-64).toString('base64'),proofs
   })).toString('base64')
 }
 
@@ -126,17 +148,19 @@ export class RdpElevation {
       valid(Object.keys(packet).length===2 && 'login' in packet)
       return {elevation:false as const,touchFirst:true,group:verifyLoginGroup(packet.login as LoginGroup,known)}
     }
-    valid(packet.purpose==='sudo' && Object.keys(packet).sort().join(',')==='digest,purpose,session')
-    const {session,digest}=packet as {session:string;digest:string;purpose:'sudo'}
+    valid(packet.purpose==='sudo' && ['digest,purpose,session','digest,proofs,purpose,session'].includes(Object.keys(packet).sort().join(',')))
+    const {session,digest,proofs}=packet as {session:string;digest:string;purpose:'sudo';proofs?:ElevationProofs}
     const terminal=this.sessions.get(scope)?.get(session)
     if(!terminal)throw new Error('找不到本次远程桌面中已授权的 SSH 终端，请重新登录')
     const {request,used}=terminal
     const verified=verifyLogin(request,known)
-    const namespace=sudoNamespace(Buffer.from(request.hostKey,'base64'),request.username)
+    const host=elevationHost(request,proofs)
+    const enrollmentFingerprint=proofs?'SHA256:'+createHash('sha256').update(host).digest('base64').replace(/=+$/,''):undefined
+    const namespace=sudoNamespace(host,request.username)
     const data=sudoSigningData(namespace,bytes(digest,88))
     if(used.has(digest))throw new Error('本次提权请求已处理，请重新发起')
     if(used.size>=512)throw new Error('本次 SSH 会话授权次数已达上限，请重新登录')
     used.add(digest)
-    return {elevation:true as const,touchFirst:false,group:[{...verified,request,data,challenge:createHash('sha256').update(data).digest('base64')}]}
+    return {elevation:true as const,touchFirst:false,group:[{...verified,request,data,enrollmentFingerprint,challenge:createHash('sha256').update(data).digest('base64')}]}
   }
 }

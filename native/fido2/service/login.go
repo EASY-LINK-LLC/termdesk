@@ -116,10 +116,7 @@ func decodeLoginResponse(nonce string, line []byte) ([]byte, error) {
 		return json.Marshal(map[string]int{"matchedIndex": n})
 	}
 	kind := "signature"
-	if card, ok := strings.CutPrefix(value, "card:"); ok {
-		kind = "cardId"
-		value = card
-	} else if touch, ok := strings.CutPrefix(value, "touch:"); ok {
+	if touch, ok := strings.CutPrefix(value, "touch:"); ok {
 		kind = "touchSignature"
 		value = touch
 	}

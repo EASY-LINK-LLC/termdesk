@@ -91,7 +91,7 @@ const stream=ref<'stdout'|'stderr'>('stdout'), follow=ref(true)
 const output=ref<HTMLPreElement>(), log=ref(''), logError=ref(''), reading=ref(false), loaded=ref(false)
 const name=computed(()=>current.value?.name)
 const selectedId=computed(()=>current.value?.id)
-const deferred=ref(false)
+
 let token:string|undefined, received=false
 const unsubscribe=window.termdesk?.ssh.onEvent(event=>{
   if(event.type!=='managed-log'||event.id!==props.session||event.token!==token)return
@@ -132,9 +132,9 @@ async function loadLog(){
   logRead=request.then(async text=>{
     if(version!==generation)return
     logError.value=''
-    deferred.value=text===null
+
     if(!text || typeof text==='string' || !text.following)token=undefined
-    if(text===null)return
+
     loaded.value=true
     if(typeof text==='string')log.value=text
     else if('lines' in text){
@@ -144,7 +144,7 @@ async function loadLog(){
     await nextTick()
     if(version===generation&&follow.value&&output.value)output.value.scrollTop=output.value.scrollHeight
   }).catch(e=>{
-    if(version===generation){token=undefined;deferred.value=false;logError.value=errorText(e)}
+    if(version===generation){token=undefined;logError.value=errorText(e)}
   })
   await logRead
   if(version!==generation)return
@@ -176,7 +176,7 @@ function onScroll(){
 }
 watch([selectedId,stream,lines],()=>{
   details.value=''
-  log.value='';logError.value='';follow.value=true;loaded.value=false;deferred.value=false
+  log.value='';logError.value='';follow.value=true;loaded.value=false
   void loadLog()
 })
 watch(suspended,paused=>{
@@ -237,7 +237,7 @@ onBeforeUnmount(()=>{disposed=true;cancelLog();unsubscribe?.()})
           </ActionTip>
         </div>
         <p v-if="logError" class="op-error" role="alert">{{logError}}</p>
-        <p v-else-if="deferred&&follow" class="op-note" role="status">此日志需要 root 权限，终端空闲后自动更新。</p>
+
         <pre ref="output" tabindex="0" class="process-log" :aria-label="name+' 日志'" :class="{empty:!log}" @scroll.passive="onScroll">{{log||(!loaded&&reading?'正在读取日志…':logError?'':docker?'暂无容器日志':stream==='stderr'?'暂无错误输出，错误日志可能已合并到标准输出':'暂无标准输出')}}</pre>
       </div>
     </template>

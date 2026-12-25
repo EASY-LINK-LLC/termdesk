@@ -19,7 +19,7 @@ const tuningCommand = pythonCommand(metricsProgram+'\n'+tuningProgram+'\n'+progr
 const softwareCommand = pythonCommand(officialSources+'\n'+softwareProgram)
 const supported = new Set(['serviceOverview','serviceAction','readSupervisorConfig','updateSupervisorConfig','writeSupervisorConfig','nginxOverview','nginxAction','nginxSiteRead','nginxSiteWrite','tuning','tuningLimits','applyTuning','softwareInventory','softwareVersions','performance','network','mounts','directories','services','supervisorProcessAction','supervisorLog','supervisorServices','unitConfig','journal','containers','databaseMetrics','dockerContainerAction','logs','firewall','apply','setZoneTarget'])
 export function isOpsKind(value:unknown):value is OpsKind {
-  return typeof value==='string' && (supported.has(value) || value==='stopManagedLog' || value==='softwareInstall' || value==='softwareRemove' || value==='dockerDatabase')
+  return typeof value==='string' && (supported.has(value) || value==='terminalStatus' || value==='stopManagedLog' || value==='softwareInstall' || value==='softwareRemove' || value==='dockerDatabase')
 }
 export function requestBody(kind: OpsKind, input: unknown, logFile?:string) {
   if (!supported.has(kind)) throw new Error('未知运维工具')
@@ -116,18 +116,6 @@ export function requestBody(kind: OpsKind, input: unknown, logFile?:string) {
   if (body.length>8192) throw new Error('运维请求过长')
   return body
 }
-export function managedTerminalScript(kind:'containers'|'databaseMetrics'|'dockerContainerAction'|'logs'|'supervisorProcessAction'|'supervisorLog'|'supervisorServices'|'readSupervisorConfig'|'updateSupervisorConfig'|'writeSupervisorConfig'|'serviceAction'|'softwareInventory'|'applyTuning'|'tuningLimits'|'nginxOverview'|'nginxAction'|'nginxSiteRead'|'nginxSiteWrite',input:unknown) {
-  const command = kind === 'softwareInventory' ? softwareCommand
-    : kind.startsWith('nginx') ? nginxCommand
-    : kind === 'applyTuning' || kind === 'tuningLimits' ? tuningCommand : operationCommand
-  return command + " <<'TD_OPERATION_INPUT'\n" + requestBody(kind,input) + '\nTD_OPERATION_INPUT\n'
-}
-export function directoryScanScript(input:unknown) {
-  const path = (input as Partial<OpsInput['directories']> | null)?.path
-  if (typeof path !== 'string' || !path.startsWith('/') || path.length > 4096 || path.includes('\0')) throw new Error('目录无效')
-  const body = requestBody('directories',{path})
-  return operationCommand + " <<'TD_DISK_INPUT'\n" + body + '\nTD_DISK_INPUT\n'
-}
 export function parseOperationResult<T>(output:string):T {
   const result = JSON.parse(output)
   if (typeof result.error === 'string') throw new Error(result.error)
@@ -140,6 +128,18 @@ type RemoteResponse = Omit<OpsResponse,'softwareInventory'|'tuning'|'supervisorS
   supervisorServices:SupervisorRow[]
   softwareInventory:Omit<OpsResponse['softwareInventory'],'terminalRoot'>
   tuning:Omit<OpsResponse['tuning'],'root'>
+}
+
+function operationProgram(kind:OpsKind) {
+  return kind==='performance'||kind==='network'||kind==='mounts' ? metricsCommand
+      : kind.startsWith('nginx') ? nginxCommand
+      : kind==='softwareVersions'||kind==='softwareInventory' ? softwareCommand
+      : ['tuning','tuningLimits','applyTuning'].includes(kind) ? tuningCommand : operationCommand}
+
+// The quoted heredoc contains exactly one JSON line, using the same validators
+// and remote programs as the independent channel.
+export function terminalOperationScript(kind:OpsKind,input:unknown,logFile?:string) {
+  return operationProgram(kind)+" <<'TD_OPERATION_INPUT'\n"+requestBody(kind,input,logFile)+"\nTD_OPERATION_INPUT\n"
 }
 
 export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unknown,signal:AbortSignal,logFile?:string):Promise<RemoteResponse[K]> {
@@ -169,10 +169,7 @@ export function runOperation<K extends OpsKind>(client:Client,kind:K,input:unkno
     signal.addEventListener('abort',cancel,{once:true})
     client.once('close',disconnect)
     if(signal.aborted){cancel();return}
-    const command = kind==='performance'||kind==='network'||kind==='mounts' ? metricsCommand
-      : kind.startsWith('nginx') ? nginxCommand
-      : kind==='softwareVersions'||kind==='softwareInventory' ? softwareCommand
-      : ['tuning','tuningLimits','applyTuning'].includes(kind) ? tuningCommand : operationCommand
+    const command = operationProgram(kind)
     client.exec(command,(err,stream)=>{
       if(err){finish(new Error('SSH 服务器未能打开工具通道'));return}
       channel=stream

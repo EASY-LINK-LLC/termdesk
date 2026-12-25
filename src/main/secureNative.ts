@@ -156,7 +156,9 @@ export class SecureNative {
      throw new Error('选择 YubiKey 超时，请重试')
     }
     const operation=action==='pair' && keys?.length?'pair-new':action
-    const result=await this.runHardware({...request,action:operation,target},active,remaining(),prompt?.touch)
+    const result=await this.runHardware({...request,action:operation,target},active,remaining(),line=>{
+     if(line==='pair-touch-ready')prompt?.touch()
+    })
     active.throwIfAborted()
     if(action==='pair'){
      const paired=result as HardwareKey
@@ -170,11 +172,35 @@ export class SecureNative {
    }
   }
  }
- private runHardware(request:object,signal:AbortSignal,timeout:number,touchReady?:()=>void):Promise<unknown>{
+ async manageCard(card:import('../shared/pivCard').CardRequest & {confirm:boolean},signal:AbortSignal,onTouch:(waiting:boolean)=>void){
+  signal.throwIfAborted()
+  this.verify()
+  let timer:ReturnType<typeof setTimeout>|undefined
+  let waiting=false
+  const show=()=>{
+   if(signal.aborted||waiting)return
+   waiting=true
+   onTouch(true)
+  }
+  const hide=()=>{
+   clearTimeout(timer)
+   if(waiting)onTouch(false)
+   waiting=false
+  }
+  try{
+   return await this.runHardware({action:'piv-card',card},signal,60000,line=>{
+    if(line==='piv-touch-always')show()
+    // A cached touch can complete the signature without another tap.
+    if(line==='piv-touch-cached')timer=setTimeout(show,250)
+    if(line==='piv-touch-done')hide()
+   }) as import('../shared/pivCard').CardStatus
+  }finally{hide()}
+ }
+ private runHardware(request:object,signal:AbortSignal,timeout:number,onProgress?:(line:string)=>void):Promise<unknown>{
   return new Promise((resolve,reject)=>{
    const child=spawn(this.executable,[],{cwd:dirname(this.executable),env:nativeEnvironment,windowsHide:true,stdio:['pipe','pipe','pipe']})
    const progress=createInterface({input:child.stderr})
-   progress.on('line',line=>{if(line==='pair-touch-ready'&&!signal.aborted)touchReady?.()})
+   progress.on('line',line=>{if(!signal.aborted)onProgress?.(line)})
    const chunks:Buffer[]=[]
    const cancel=()=>{child.kill('SIGKILL')}
    const timer=setTimeout(cancel,timeout)

@@ -15,3 +15,5 @@ const (
 func remoteLogin() error { return invalid }
 
 func runClient() error { return client() }
+
+func fidoMode() error { return invalid }

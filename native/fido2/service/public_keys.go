@@ -70,3 +70,23 @@ func readPublicKeys(nonce string, read func([]byte) (int, error)) ([]any, error)
 	}
 	return nil, invalid
 }
+
+func parseMode(nonce string, packet []byte) (string, error) {
+	for _, mode := range []string{"card", "client", "busy"} {
+		expected := nonce + ":" + mode + "\n"
+		if len(packet) != len(expected)*2 {
+			continue
+		}
+		match := true
+		for i := range expected {
+			if packet[2*i] != expected[i] || packet[2*i+1] != 0 {
+				match = false
+				break
+			}
+		}
+		if match {
+			return mode, nil
+		}
+	}
+	return "", invalid
+}

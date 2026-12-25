@@ -1,0 +1,57 @@
+.team-console-layout{min-height:0;flex:1}
+.console-head{flex:none}
+.console-head .account{flex:0 1 auto}
+.console-head .account-email{flex:0 2 auto}
+.console-head .button,.console-head .brand{flex:none}
+.console-head .region{gap:3px}
+.console-head .button{gap:7px}
+.console-nav button svg{flex:none}
+.console-nav button{font-size:13px;white-space:nowrap}
+.session-tab{position:relative}
+.session-tab .session-link{min-width:0;padding-right:26px;gap:7px}
+.session-link span,.session-link small,.account-names,.asset-name strong{
+  display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis
+}
+.session-link small{font-size:11px;color:var(--muted-foreground)}
+.session-tab .close-tab{
+  position:absolute;right:3px;top:50%;transform:translateY(-50%);
+  justify-content:center;width:22px;min-height:22px;padding:0;color:var(--muted-foreground)
+}
+.session-tab .close-tab svg{width:13px;height:13px}
+.session-tab .close-tab:hover{color:var(--foreground);background:var(--hover)}
+.team-sessions{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.console-content .vm-list th{color:color-mix(in srgb,var(--foreground) 72%,var(--muted-foreground));font-weight:600}
+.asset-name{display:flex;align-items:center;gap:10px}
+.asset-name strong{max-width:30ch;font-weight:550}
+.asset-name svg{width:17px;height:17px;flex:none;color:var(--primary)}
+.vm-list .connect-column{position:sticky;right:0;width:1%;text-align:center;background:var(--card)}
+.connect-column .button{height:30px;min-height:30px;padding:0 12px;gap:6px;font-size:12px}
+.connect-column svg{width:14px;height:14px}
+.account-names{max-width:25ch}
+.vm-list .host-pages{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:6px 14px;border-top:1px solid var(--toolbar-divider);font-size:12px;color:var(--muted-foreground)}
+.host-pages .button{height:28px;width:28px}
+.host-pages svg{width:15px;height:15px}
+.connection-form{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+.connection-form :deep(.team-field){display:grid;grid-template-columns:76px minmax(0,1fr);align-items:center;gap:12px;font-size:13px}
+.connection-form :deep(.team-field .input){width:100%;height:36px;min-height:36px;font-size:13px}
+@media(max-width:400px){
+  .connection-form :deep(.team-field){grid-template-columns:minmax(0,1fr);gap:6px}
+}
+@container(max-width:760px){
+  .console-head{padding:0 10px;gap:7px}
+  .console-head .button{width:32px;height:32px;padding:0}
+  .console-head .button span,.console-head .account-email{display:none}
+  .console-layout{grid-template-columns:138px minmax(0,1fr)}
+  .console-nav{padding-inline:5px}
+  .console-content{padding:16px}
+}
+@container(max-width:540px){
+  .console-layout{grid-template-columns:54px minmax(0,1fr)}
+  .console-nav h2,.console-nav button span,.console-head .brand{display:none}
+  .console-nav>div+div{margin-top:8px;padding-top:8px;border-top:1px solid var(--toolbar-divider)}
+  .console-nav button{justify-content:center}
+  .session-tab .session-link{padding:5px 0 5px 4px;justify-content:flex-start}
+  .session-tab .close-tab{right:0}
+  .console-content{padding:12px}
+  .vm-filter{flex-wrap:wrap}
+}

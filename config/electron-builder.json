@@ -29,6 +29,7 @@
     "category": "public.app-category.developer-tools",
     "artifactName": "TermDesk-${version}-mac-${arch}.${ext}",
     "extraResources": [
+      { "from": "node_modules/guacamole-common-js/LICENSE", "to": "rdp/guacamole-common-js-LICENSE" },
       { "from": "native/fido2/credentials.py", "to": "fido2/credentials.py" },
       { "from": "prototypes/rdp/file-plugin/TermDeskFiles.exe", "to": "rdp/TermDeskFiles.exe" },
       {
@@ -63,6 +64,7 @@
     "signExecutable": false,
     "artifactName": "TermDesk-${version}-windows-${arch}.${ext}",
     "extraResources": [
+      { "from": "node_modules/guacamole-common-js/LICENSE", "to": "rdp/guacamole-common-js-LICENSE" },
       { "from": "native/fido2/credentials.py", "to": "fido2/credentials.py" },
       { "from": "native/fido2/windows_reader.py", "to": "fido2/windows_reader.py" },
       { "from": "prototypes/rdp/file-plugin/TermDeskFiles.exe", "to": "rdp/TermDeskFiles.exe" },

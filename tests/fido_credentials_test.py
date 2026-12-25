@@ -1,5 +1,7 @@
 """Isolated CTAP boundary tests. No connected authenticator is accessed."""
 import base64
+import io
+import json
 import subprocess
 import hashlib
 import tempfile
@@ -35,6 +37,93 @@ class DeviceCredentialsTest(unittest.TestCase):
 
     def stock(self, used, remaining):
         self.reader.get_metadata.return_value = {fido.R.EXISTING_CRED_COUNT: used, fido.R.MAX_REMAINING_COUNT: remaining}
+
+    def pin_device(self, configured, minimum=4):
+        ctap = MagicMock()
+        ctap.info.options = {"clientPin": configured}
+        ctap.info.min_pin_length = minimum
+        ctap.info.extensions = ["credProtect"]
+        ctap.get_info.return_value = ctap.info
+        return ctap
+
+    def exchange(self, available, action, *packets):
+        source = io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in packets))
+        output = io.BytesIO()
+        with patch.object(sys, "stdin", SimpleNamespace(buffer=source)), patch.object(
+                sys, "stdout", SimpleNamespace(buffer=output)):
+            result = fido.wait_for_pin(available, action)
+        self.assertNotIn(b"test-only", output.getvalue())
+        return result, [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_new_pin_then_create_on_same_handle(self):
+        device, before, after = MagicMock(), self.pin_device(False, 6), self.pin_device(True, 6)
+        self.patch("device_serial", return_value=51)
+        connect = self.patch("Ctap2", side_effect=[before, after])
+        available = fido.management_devices([device], "create")
+        (ctap, serial, fields), frames = self.exchange(available, "create",
+            dict(serial=51, step="setup", newPin="test-only"), {"check": True},
+            dict(serial=51, step="continue", name="", username="dev"))
+        self.assertIs(ctap, after)
+        self.assertEqual(serial, 51)
+        self.assertEqual(fields["pin"], "test-only")
+        self.assertEqual(frames, [
+            {"devices": [dict(serial=51, pinSet=False, minimum=6)]},
+            {"devices": [dict(serial=51, pinSet=True, minimum=6, ready=True)]}])
+        self.assertEqual([call.args[0] for call in connect.call_args_list], [device, device])
+        fido.ClientPin.return_value.set_pin.assert_called_once_with("test-only")
+        before.make_credential.assert_not_called()
+        self.stock(0, 99)
+        self.reader.enumerate_rps.return_value = []
+        fido.manage(ctap, dict(fields, action="create"), serial)
+        after.make_credential.assert_called_once()
+
+    def test_configured_key_never_changes_pin(self):
+        self.patch("device_serial", return_value=51)
+        configured = self.pin_device(True)
+        for step in ("setup", "change"):
+            with self.assertRaises(fido.UserError):
+                self.exchange({51: (MagicMock(), configured)}, "create",
+                              dict(serial=51, step=step, pin="old-test-only", newPin="test-only"))
+        fido.ClientPin.assert_not_called()
+        configured.make_credential.assert_not_called()
+
+    def test_refuse_invalid_or_unsupported_pin_setup(self):
+        self.patch("device_serial", return_value=51)
+        before = self.pin_device(False, 6)
+        unsupported = self.pin_device(None)
+        unsupported.info.options.clear()
+        with self.assertRaises(fido.UserError):
+            fido.pin_info(unsupported, 51)
+        for action, new in [("read", "test-only"), ("login", "test-only"), ("create", "short"),
+                            ("create", "字"*22)]:
+            with self.assertRaises(fido.UserError):
+                self.exchange({51: (MagicMock(), before)}, action,
+                              dict(serial=51, step="setup", newPin=new))
+        before.get_info.return_value = self.pin_device(True).info
+        with self.assertRaises(fido.UserError):
+            self.exchange({51: (MagicMock(), before)}, "create",
+                          dict(serial=51, step="setup", newPin="test-only"))
+        fido.ClientPin.return_value.set_pin.assert_not_called()
+
+    def test_setup_requires_confirmation_and_cannot_follow_switch_or_removal(self):
+        self.patch("device_serial", return_value=51)
+        connect = self.patch("Ctap2")
+        for case in ("unconfirmed", "different", "discard", "unplug", "cancel"):
+            after = self.pin_device(case != "unconfirmed")
+            connect.return_value = after
+            steps = [dict(serial=51, step="setup", newPin="test-only")]
+            if case == "discard":
+                steps.append(dict(serial=51, step="discard"))
+            if case == "unplug":
+                after.get_info.side_effect = OSError()
+                steps.append({"check": True})
+            if case != "cancel":
+                steps.append(dict(serial=52 if case == "different" else 51,
+                                  step="continue", username="dev", name=""))
+            with self.assertRaises(fido.UserError):
+                self.exchange({51: (MagicMock(), self.pin_device(False)),
+                               52: (MagicMock(), self.pin_device(True))}, "create", *steps)
+            after.make_credential.assert_not_called()
 
     def test_management_keeps_both_usb_keys_until_selection(self):
         first, second, unrelated = MagicMock(), MagicMock(), MagicMock()
@@ -168,11 +257,39 @@ class DeviceCredentialsTest(unittest.TestCase):
                 fido.manage(self.ctap, request, 12)
                 sign.assert_called_once_with(self.ctap, {**entry, "pin": "test-only", "challenge": name+"-challenge"})
 
-    def test_card_login_refuses_pin_before_touching_a_reader(self):
-        with patch.object(sys, "platform", "win32"), ExitStack() as stack:
-            with self.assertRaises(fido.UserError):
-                fido.card_login(stack, dict(action="card-login", publicKey="test", application="ssh:test",
-                                             id="test", handle="test", challenge="test", pin="not-allowed"))
+    def test_shared_login_keeps_one_connection_for_resolution_and_signature(self):
+        entry = dict(publicKey="fixture", application="ssh:test", id="a"*64, handle="fixture")
+        request = {"entry": dict(publicKey="fixture", application="ssh:test", digest=entry["id"]),
+                   "challenge": "test-challenge"}
+        with patch.object(fido, "manage", return_value={"entries": [entry]}) as read, \
+                patch.object(fido, "sign_ssh", return_value={"signature": "test"}) as sign, \
+                patch.object(sys, "stdin") as stdin, patch("builtins.print") as output:
+            stdin.buffer.readline.return_value = b'{"pin":"test-only"}\n'
+            result = fido.sign_card(self.ctap, request)
+            read.assert_called_once_with(self.ctap, {"action": "read", "pin": "test-only"})
+            sign.assert_called_once_with(self.ctap, {**entry, "pin": "test-only", "challenge": "test-challenge"})
+            self.assertEqual(result["reference"], entry)
+            output.assert_called_once_with("card-pin", file=sys.stderr, flush=True)
+            request["entry"] = entry
+            fido.sign_card(self.ctap, request)
+            self.assertEqual(sign.call_args.args[1], {**entry, "challenge": "test-challenge"})
+            stdin.buffer.readline.assert_called_once()
+
+    def test_shared_key_matches_bound_public_key_and_digest_after_pin(self):
+        entry = dict(publicKey="fixture", application="ssh:test", id="a"*64, handle="fixture")
+        candidate = dict(publicKey="fixture", application="ssh:test", digest=entry["id"])
+        request = {"candidates": [dict(candidate, publicKey="other"), candidate]}
+        with patch.object(fido, "manage", return_value={"entries": [entry]}) as read:
+            self.assertEqual(fido.resolve_card_key(self.ctap, request), {"pinRequired": True})
+            read.assert_not_called()
+            request["pin"] = "test-only"
+            self.assertEqual(fido.resolve_card_key(self.ctap, request), {"reference": entry})
+            read.assert_called_once_with(self.ctap, {"action": "read", "pin": "test-only"})
+            candidate["digest"] = "b"*64
+            with self.assertRaises(fido.NoMatchingCredential):
+                fido.resolve_card_key(self.ctap, request)
+            del candidate["digest"]
+            self.assertEqual(fido.resolve_card_key(self.ctap, request), {"reference": entry})
 
     def test_serial_selects_bound_backup_without_probing(self):
         request = {"action": "match", "candidates": [

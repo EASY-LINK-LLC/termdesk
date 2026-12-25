@@ -8,13 +8,14 @@ export interface HardwareIdentity {
   remoteMessage?:string
   remoteSelect?:(request:import('./rdpLogin').LoginRequest,signal:AbortSignal)=>Promise<HardwareIdentity>
   remoteLogin?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal,pinRetry:boolean)=>Promise<Buffer>
-  remoteSudo?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal)=>Promise<Buffer>
+  remoteSudo?:(request:import('./rdpLogin').LoginRequest,data:Buffer,signal:AbortSignal,proofs?:import('./rdpLogin').ElevationProofs)=>Promise<Buffer>
   beforePrompt?:()=>void
   select?:(pin:string|undefined,signal:AbortSignal)=>Promise<HardwareIdentity>
   publicKey:string
   sudo?: boolean
   waitForDevice?: (signal: AbortSignal) => Promise<void>
   touchOnly?:boolean
+  signCard?:(challenge:string,signal:AbortSignal,requestPin:()=>Promise<string>,touch:()=>void,forcePin:boolean)=>Promise<Buffer>
   sign:(pin:string|undefined,challenge:string,signal:AbortSignal,onTouch:()=>void)=>Promise<Buffer>
 }
 
@@ -29,12 +30,16 @@ export class FidoAgent extends BaseAgent {
   private resolvePin?: (pin:string)=>void
   private started=false
   private waiting=false
+  private insertionShown=false
   get waitingForKey(){return this.waiting && !this.operation.signal.aborted}
   private beginPrompt(){
     this.operation.signal.throwIfAborted()
     this.identity.beforePrompt?.()
     this.waiting=true
-    this.promptInsert()
+    if(!this.insertionShown){
+      this.insertionShown=true
+      this.promptInsert()
+    }
   }
 
   private completedSignature=false
@@ -106,6 +111,12 @@ export class FidoAgent extends BaseAgent {
     if(this.started||this.operation.signal.aborted||typeof key!=='object'||Buffer.isBuffer(key)||!key.getPublicSSH().equals(this.blob)){
       done(new Error('YubiKey 签名请求已失效'));return
     }
+    const signal=this.operation.signal
+    void this.signLogin(data).then(signature=>{if(!signal.aborted)done(null,signature)},error=>{if(!signal.aborted)done(error)})
+  }
+  // The team proof channel validates the SSH request before calling this method.
+  async signLogin(data:Buffer):Promise<Buffer>{
+    if(this.started||this.operation.signal.aborted)throw new Error('YubiKey 签名请求已失效')
     this.started=true
     const signal=this.operation.signal
     const challenge=createHash('sha256').update(data).digest('base64')
@@ -121,6 +132,11 @@ export class FidoAgent extends BaseAgent {
         this.clearPin()
         return this.identity.sign(pin,challenge,signal,this.promptTouch)
       }
+      if(this.identity.signCard){
+        const signature=await this.identity.signCard(challenge,signal,()=>this.requestPin(),this.promptTouch,this.pinRetry)
+        this.signedWithoutUV=(signature[signature.length-5]&4)===0
+        return signature
+      }
       if(this.identity.touchOnly&&!this.pinRetry){
         try{
           const signature=await this.identity.sign(undefined,challenge,signal,this.promptTouch)
@@ -133,9 +149,13 @@ export class FidoAgent extends BaseAgent {
       signal.throwIfAborted()
       const pin=await this.requestPin()
       signal.throwIfAborted()
-      this.promptInsert()
       return this.identity.sign(pin,challenge,signal,this.promptTouch)
     }
-    void sign().finally(()=>{this.waiting=false}).then(signature=>{if(!signal.aborted){this.completedSignature=true;done(null,signature)}},error=>{if(!signal.aborted)done(error)})
+    try{
+      const signature=await sign()
+      signal.throwIfAborted()
+      this.completedSignature=true
+      return signature
+    }finally{this.waiting=false}
   }
 }

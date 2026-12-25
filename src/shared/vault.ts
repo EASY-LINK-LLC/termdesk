@@ -1,5 +1,5 @@
 import type { Host } from './model'
-export interface CredentialMeta { remote?:import('./fido').RemoteLogin; alternates?:string[]; revision?:number; id:string; name:string; username?:string; kind:'password'|'key'; fingerprint?:string; algorithm?:string; hasPassphrase:boolean; created:number; hosts:{primary?:boolean;id:string;name:string;address:string}[] }
+export interface CredentialMeta { alternates?:string[]; revision?:number; id:string; name:string; username?:string; kind:'password'|'key'; fingerprint?:string; algorithm?:string; hasPassphrase:boolean; created:number; hosts:{primary?:boolean;id:string;name:string;address:string}[] }
 export interface VaultInput { name:string; username:string; kind:'password'|'key'; password?:string; keyToken?:string; privateKey?:string; passphrase?:string }
 export interface VaultUpdateInput { expectedRevision?:number; name:string; username:string; password?:string; keyToken?:string; privateKey?:string; passphrase?:string }
 export interface VaultApi {
@@ -29,7 +29,7 @@ export function matchesAccountKey(entry: {kind:string; username?:string}, userna
   return !!username && entry.kind === 'key' && entry.username === username
 }
 
-// Host bindings support one software key or a group of hardware keys.
+// Keep all selected public keys on the server, but bind only one login method.
 export function accountLoginKeys(ids:string[]):string[] {
   const hardware = ids.filter(isFidoReference)
   return hardware.length ? hardware : ids.slice(0,1)
@@ -40,14 +40,24 @@ export function validFidoAlternates(primary:unknown, others:unknown):others is s
     && new Set([primary,...others]).size===others.length+1
 }
 
+export type HostAuthMethod = CredentialMeta['kind'] | 'fido'
+export const hostAuthOptions = [
+  { value: 'password', label: '密码' },
+  { value: 'key', label: 'SSH 密钥' },
+  { value: 'fido', label: 'YubiKey FIDO2' },
+]
+export function isHostAuthMethod(value:string):value is HostAuthMethod {
+  return hostAuthOptions.some(option=>option.value===value)
+}
+
+export function credentialMethod(item:Pick<CredentialMeta,'id'|'kind'>):HostAuthMethod {
+  return isFidoReference(item.id) ? 'fido' : item.kind
+}
+
 export function credentialOption(item:CredentialMeta) {
-  const kind=isFidoReference(item.id)?'fido' as const:item.kind
+  const kind=credentialMethod(item)
   const type=kind==='fido'?'YubiKey FIDO2':kind==='key'?'SSH 密钥':'密码'
   const name=item.name.trim() || item.username || '未命名凭据'
   const label=item.username && item.username!==name ? name+' · '+item.username : name
-  return {value:item.id,label,kind,description:label.includes(type)?label:label+' · '+type}
-}
-
-export function savedAuthLabel(id:string,kind:CredentialMeta['kind']) {
-  return isFidoReference(id) ? 'YubiKey FIDO2' : kind==='key' ? 'SSH 密钥' : '密码'
+  return {value:item.id,label,kind,username:item.username,fingerprint:item.fingerprint,description:label.includes(type)?label:label+' · '+type}
 }

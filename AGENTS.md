@@ -1,5 +1,12 @@
 # TermDesk 项目约定
 
+## 本地打包
+
+- 日常修改完成后，默认只验证本次变更及受影响的功能，不自动打包。仅在用户明确要求时打包，之前的打包要求不延续到后续任务。
+- 在 Apple Silicon Mac 上本地打包或重新打包 TermDesk 时，默认从 `termdesk/` 目录执行 `npm run package:local`，并行生成 Mac ARM64 应用和 Windows x64 安装包。
+- 保留并复用 `../.codex/termdesk/build/` 缓存、`out/` 和原生模块构建产物，避免重复编译。Windows 本地安装包默认不压缩。
+- 构建成功后提供产物路径，由用户自行替换。正式发布按 [发布文档](docs/RELEASE.md) 执行。
+
 ## 调试日志
 
 - 用户反馈故障时，先看当前项目的 `logs/termdesk-debug.log`（例如 `tail -n 200 logs/termdesk-debug.log`），必要时接着查看上一份 `logs/termdesk-debug.log.1`。按复现时间、窗口和会话定位，使用相同的 `request` 对照 IPC 开始、完成或失败。先查日志和对应实现，再请用户补充尚缺的复现信息。

@@ -158,17 +158,12 @@ function sendBounds(session, visible, focused) {
   const packet = { type: 'bounds', rect, visible, focused }
   if (controls) {
     if (visible) {
-      // Local fitting (DPI or title bar changes) is independent of the server.
-      // Only the parent window's content size authorizes a new display request.
-      const { width, height } = session.surface
-      if (!session.viewport || session.viewport.width !== width || session.viewport.height !== height || session.state !== 'connected') {
-        // Freeze the scale together with the physical pixels during local-only fitting.
-        const scale = Math.max(100, Math.min(500, Math.round(factor * 100)))
-        session.viewport = { width, height, pixels: { width: rect.width, height: rect.height }, scale }
-      }
-      packet.displayWidth = session.viewport.pixels.width
-      packet.displayHeight = session.viewport.pixels.height
-      packet.displayScale = session.viewport.scale
+      // The bounds handler has already filtered stale layouts and toolbar
+      // changes. A DPI or fullscreen change can alter pixels without resizing
+      // the logical window. Never keep the previous monitor's resolution.
+      packet.displayWidth = rect.width
+      packet.displayHeight = rect.height
+      packet.displayScale = Math.max(100, Math.min(500, Math.round(factor * 100)))
       if (session.state === 'connecting' && session.startupCovered) packet.startupCovered = true
     }
     const layout = JSON.stringify(packet)
@@ -192,6 +187,7 @@ function send(session, message) {
 function abort(session, code) {
   if (session.closing) return
   clearTimeout(session.cardTimer)
+  clearTimeout(session.modeProbe?.timer)
   session.cardConsent?.abort()
   finishLogin(session)
   clearPublicRequest(session)
@@ -245,6 +241,7 @@ function stop(session, announce = true) {
   if (session.id === fullscreenSession) restoreSessionWindow()
   if (session.closing) return
   clearTimeout(session.cardTimer)
+  clearTimeout(session.modeProbe?.timer)
   session.visible = false; session.focused = false; session.inputCaptured = false; session.dropAuthorized = false
   refreshInputRouting()
   session.files?.cancel(); session.fileSave?.abort(); clipboardController?.disposeSession(session); fileDrags?.cancelSession(session.id)
@@ -276,7 +273,7 @@ function applyBounds(session) {
   // permission without programmatically stealing focus from local toolbar buttons.
   const visible = displayed(session)
   keepDrawing(session, visible)
-  // The first focused bounds starts Connect synchronously in the helper.
+  // The helper starts Connect after the first focused layout settles.
   // Deliver the foreground grant first so CLIPRDR starts in automatic mode.
   if (controls && visible && session.state === 'connecting') refreshInputRouting()
   const focused = visible && (process.platform === 'win32' || !obstructed && session.focused && window.isFocused())
@@ -350,9 +347,38 @@ function clearPublicRequest(session) {
 }
 function cardStatus(session, status, message) {
   session.cardStatus = status
+  const probe = session.modeProbe
+  if (probe && status !== probe.status) {
+    // Never turn an unsuccessful attach into a client authorization.
+    const expected = probe.status === 'starting' ? 'on' : 'off'
+    probe.finish(status === expected && !message ? cardMode(session) : 'busy')
+  }
   emit({ id: session.id, type: 'smartcard', status, message })
 }
+function answerMode(session, nonce) {
+  const reply = mode => send(session, {type:'public-key-response', packet:nonce+':'+mode})
+  const status = session.cardStatus
+  if (!['starting','stopping'].includes(status) || session.modeProbe) return reply(cardMode(session))
+  // WTS waits four seconds. Let the in-flight RDPDR change settle first.
+  const finish = mode => {
+    clearTimeout(session.modeProbe.timer)
+    session.modeProbe = null
+    if (!session.closing) reply(mode)
+  }
+  session.modeProbe = {status, finish, timer:setTimeout(() => finish('busy'), 3000)}
+}
+function cardMode(session) {
+  if (session.cardConsent || ['starting', 'stopping'].includes(session.cardStatus)) return 'busy'
+  return session.cardStatus === 'on' ? 'card' : 'client'
+}
 function changeCard(session, attach) {
+  // Never complete a pending client approval after switching device access.
+  if (attach) {
+    if (session.publicRequest) send(session, { type:'public-key-response', packet:session.publicRequest.nonce+':cancel' })
+    clearPublicRequest(session)
+    finishLogin(session)
+    session.pinRetry = null
+  }
   clearTimeout(session.cardTimer)
   cardStatus(session, attach ? 'starting' : 'stopping')
   if (!send(session, { type: 'smartcard-share', enabled: attach })) return
@@ -371,7 +397,7 @@ async function shareCard(session) {
   try {
     const result = await dialog.showMessageBox(window, {
       type: 'question', message: '向 ' + session.endpoint + ' 共享智能卡？',
-      detail: '本次连接中的 Windows 应用可访问 Mac 的智能卡读卡器，包括之后插入的卡。请只向受信任的主机共享。锁屏或断开连接后自动关闭。\n\n如果只想在 TermDesk 查看 SSH 公钥，直接在 Windows 点击「读取钥匙」即可。',
+      detail: '本次连接中的 Windows 应用可访问 Mac 的智能卡读卡器，包括之后插入的卡。Windows 中的 TermDesk 将直接读卡，输入的 PIN 和读取的凭据信息可被远端获取。请只向受信任的主机共享。锁屏或断开连接后自动关闭。\n\n如果只想在 TermDesk 查看 SSH 公钥，直接在 Windows 点击「读取钥匙」即可。',
       buttons: ['取消', '共享智能卡'], defaultId: 0, cancelId: 0, signal: controller.signal
     })
     if (controller.signal.aborted || result.response !== 1 || !active(session) ||
@@ -428,7 +454,7 @@ function nativeEvent(session, event) {
     // Only the exact continuation of the last touch can skip the prompt throttle.
     const retry = session.pinRetry?.payload === payload && Date.now() < session.pinRetry.expires ? session.pinRetry : undefined
     if (session.loginTicket || session.state !== 'connected' || !active(session) || !window.isFocused() ||
-        session.cardConsent || (!retry && Date.now() < (session.nextLogin || 0))) {
+        cardMode(session) !== 'client' || (!retry && Date.now() < (session.nextLogin || 0))) {
       send(session, { type:'login-response', packet:nonce+':cancel' })
       return
     }
@@ -445,9 +471,19 @@ function nativeEvent(session, event) {
     return
   }
   if (event.type === 'public-key-request') {
+    // State only. No prompt, card probe, or credential data on this request.
+    if (process.platform === 'darwin' && session.state === 'connected' &&
+        typeof event.packet === 'string' && /^mode:[0-9a-f]{32}$/.test(event.packet)) {
+      answerMode(session, event.packet.slice(5))
+      return
+    }
     if (process.platform === 'darwin' && session.state === 'connected' && active(session) &&
         typeof event.packet === 'string' && /^get2?:[0-9a-f]{32}$/.test(event.packet)) {
       const nonce = event.packet.slice(-32)
+      if (cardMode(session) !== 'client') {
+        send(session, { type:'public-key-response', packet:nonce+':cancel' })
+        return
+      }
       if (session.publicRequest?.nonce === nonce) return
       clearPublicRequest(session)
       const ticket = { nonce, includeIdentity:event.packet.startsWith('get2:'), expires: Date.now() + 120000, controller: new AbortController() }
@@ -708,7 +744,6 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
       scope:session.loginScope ??= {},
       retry:ticket.retry,
       valid, cancel() { if (ticket === session.loginTicket) finishLogin(session) },
-      get sharing() { return session.cardStatus === 'on' },
       reference(publicKey) { return session.cardReferences?.get(publicKey) },
       loginReference(publicKey) { return session.loginReferences?.get(publicKey) },
       rememberLogin(ref) {
@@ -725,11 +760,6 @@ certificateTrust = trustStore || createCertificateTrustStore(trustFile)
           if (!send(session,{type:'login-response',packet:ticket.nonce+':match:'+index})) finishLogin(session)
         })
         if (!valid()) throw new Error('远程登录请求已失效')
-      },
-      allowCard(handle) {
-        if (!valid() || ticket.waiting || session.cardStatus !== 'on' || typeof handle !== 'string' ||
-            handle.length > 1368 || !/^[A-Za-z0-9+/]+={0,2}$/.test(handle)) throw new Error('智能卡共享已关闭或凭据已失效')
-        finishLogin(session, 'card:' + handle)
       },
       submitTouch(signature, retry) {
         if (!valid() || ticket.retry || ticket.waiting || !Buffer.isBuffer(signature) || signature.length < 6 || signature.length > 90 ||

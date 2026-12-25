@@ -5,14 +5,13 @@ import { securityState } from '../security'
 import { CornerDownLeft, ChevronDown, Eye, EyeOff, Folder, IdCard, Keyboard, KeyRound, PanelRightClose, Plug, Search, Server, Terminal, UserRound } from '@lucide/vue'
 import type { Host } from '../../../shared/model'
 import { yubikeyInsertPrompt, yubikeyTouchPrompt, type SessionState } from '../../../shared/ssh'
-import { savedAuthLabel, credentialOption, isFidoReference, type CredentialMeta } from '../../../shared/vault'
+import { hostAuthOptions, credentialMethod, isHostAuthMethod, type HostAuthMethod, credentialOption, isFidoReference, type CredentialMeta } from '../../../shared/vault'
 import { rdpConnectionHost, type ConnectionSetupRequest } from '../connectionSetup'
 import { notify } from '../tips'
 import Button from './ui/Button.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import DropdownMenu from './ui/DropdownMenu.vue'
 import Input from './ui/Input.vue'
-import HostAlternateKeys from './HostAlternateKeys.vue'
 import Select from './ui/Select.vue'
 import SearchableSelect from './ui/SearchableSelect.vue'
 
@@ -28,7 +27,6 @@ const props = withDefaults(defineProps<{
   secure: boolean
   canSave: boolean
   initialCredentialId?: string
-  jump?: boolean
   sftpOnly?: boolean
   groups?: GroupRow[]
 }>(), { message: '', credentialsLoading: false, initialCredentialId: '', sftpOnly: false, groups: () => [] })
@@ -37,7 +35,7 @@ const copyHost = (host: Host): Host => ({ ...host, tags: [...host.tags] })
 const draft = reactive(copyHost(props.host))
 const selectedProtocol=ref<'ssh'|'rdp'>('ssh'),rdpPort=ref(3389),rdpDomain=ref('')
 const rdpPortId=`connection-rdp-port-${useId()}`
-const step = ref<'protocol' | 'identity' | 'secret'>(props.jump?'identity':'protocol')
+const step = ref<'protocol' | 'identity' | 'secret'>('protocol')
 const selectedId = defineModel<string>('credentialId', { required: true })
 const identityQuery = ref(''), password = ref(''), passphrase = ref(''), keyName = ref('')
 const fidoPin=ref(''),pinField=ref<HTMLInputElement>()
@@ -46,6 +44,7 @@ function sendPin(){if(fidoPin.value){emit('pin',fidoPin.value);fidoPin.value=''}
 const reveal = ref(false), showLogs = ref(false), drawerOpen = ref(false), choosingKey = ref(false)
 const saveChoice = ref<boolean>()
 const editHost = reactive(copyHost(props.host)), editTags = ref(props.host.tags.join(', ')), editCredentialId = ref('')
+const editMethod=ref<HostAuthMethod>('password')
 const editAlternates=ref<string[]>([]), expectedKeys=ref<string[]>([])
 const editorFormId = `setup-edit-host-${useId()}`
 const usernameId = `connection-username-${useId()}`
@@ -81,12 +80,12 @@ const canRemember = computed(() => props.canSave && props.secure)
 const defaultSave = computed(() => canRemember.value && saveChoice.value !== false)
 const selectedCredential = computed(() => props.credentials.find(item => item.id === selectedId.value))
 const credentialUsable = (item: CredentialMeta, host: Host = draft) => isFidoReference(item.id) || Boolean(item.username?.trim()) || item.id === props.initialCredentialId && host.id === props.host.id && host.address === props.host.address && Number(host.port) === props.host.port && host.username === props.host.username && host.auth === props.host.auth && item.kind === host.auth
-const identities = computed(() => props.credentials.filter(item => credentialOption(item).description.toLowerCase().includes(identityQuery.value.trim().toLowerCase())))
+const identities = computed(() => props.credentials.filter(item =>
+  credentialOption(item).description.toLowerCase().includes(identityQuery.value.trim().toLowerCase())))
 const credentialOptions = computed(() => [
-  { value: '', label: '连接时输入' },
-  ...props.credentials.map(item => ({ ...credentialOption(item), disabled: !credentialUsable(item, editHost) }))
+  ...(editMethod.value==='fido'?[]:[{ value: '', label: '连接时输入' }]),
+  ...props.credentials.filter(item=>credentialMethod(item)===editMethod.value).map(item => ({ ...credentialOption(item), disabled: !credentialUsable(item, editHost) }))
 ])
-const authOptions = [{ value: 'password', label: '密码' }, { value: 'key', label: 'SSH 密钥' }]
 const groupOptions = computed(() => [{ value: '', label: '未分组' }, ...props.groups.map(row => ({ value: row.id, label: row.path }))])
 const hasIdentity = computed(() => Boolean(draft.username.trim()) && (!selectedId.value || Boolean(selectedCredential.value && credentialUsable(selectedCredential.value))))
 const portValid = computed(() => Number.isInteger(Number(selectedProtocol.value==='rdp'?rdpPort.value:draft.port)) && Number(selectedProtocol.value==='rdp'?rdpPort.value:draft.port) >= 1 && Number(selectedProtocol.value==='rdp'?rdpPort.value:draft.port) <= 65535)
@@ -136,20 +135,32 @@ async function chooseKey() {
 }
 function restart() {
   if (connecting.value) return
-  clearSecrets(); saveChoice.value = undefined; step.value = props.jump?'identity':'protocol'; showLogs.value = false; drawerOpen.value = false
+  clearSecrets(); saveChoice.value = undefined; step.value = 'protocol'; showLogs.value = false; drawerOpen.value = false
   emit('restart')
+}
+function closeEditor(event:KeyboardEvent){
+  if(event.defaultPrevented || event.target instanceof Element && event.target.closest('[aria-expanded="true"]'))return
+  event.stopPropagation()
+  drawerOpen.value=false
 }
 function edit() {
   Object.assign(editHost, copyHost(draft)); editTags.value = draft.tags.join(', '); editCredentialId.value = selectedId.value
   const bound=props.credentials.find(item=>item.id===props.initialCredentialId)
   expectedKeys.value=bound?[bound.id,...bound.alternates??[]]:[]
-  editAlternates.value=editCredentialId.value===bound?.id?[...bound.alternates??[]]:[]
+  editMethod.value=selectedCredential.value?credentialMethod(selectedCredential.value):editHost.auth
+  editAlternates.value=editMethod.value==='fido'&&editCredentialId.value===bound?.id?[...bound.alternates??[]]:[]
   drawerOpen.value = true; void nextTick(() => drawerField.value?.focus())
 }
-function editCredential(value: string) {
+function setEditMethod(value:string){
+  if(value===editMethod.value||!isHostAuthMethod(value))return
+  editCredential('',[])
+  editMethod.value=value
+  editHost.auth=value==='password'?'password':'key'
+}
+function editCredential(value: string, alternates:string[]) {
   const item = props.credentials.find(item => item.id === value)
-  if (value && (!item || !credentialUsable(item, editHost))) return
-  if(value!==editCredentialId.value)editAlternates.value=[...item?.alternates??[]]
+  if (value && (!item || credentialMethod(item)!==editMethod.value || !credentialUsable(item, editHost))) return
+  editAlternates.value=editMethod.value==='fido'?alternates:[]
   editCredentialId.value = value
   if (item) { editHost.username = item.username?.trim() || props.host.username; editHost.auth = item.kind }
 }
@@ -160,6 +171,7 @@ function applyEdit() {
   const tags = editTags.value.split(/[,，]/).map(item => item.trim()).filter(Boolean)
   if (tags.length > 20 || tags.some(item => item.length > 64)) { notify('标签最多 20 个，每个最多 64 字', 'error'); return }
   const credentialId = editCredentialId.value
+  if (!credentialId && editMethod.value==='fido') { notify('请选择已登记的 YubiKey FIDO2 凭据','error');return }
   if (credentialId && !props.credentials.some(item => item.id === credentialId && credentialUsable(item, editHost))) {
     notify('请选择可用的已保存凭据', 'error'); return
   }
@@ -169,7 +181,7 @@ function applyEdit() {
   drawerOpen.value = false
   showLogs.value = false
   if (credentialId) {
-    const keys=isFidoReference(credentialId)&&canRemember.value
+    const keys=editHost.auth==='key'&&canRemember.value
       ? {expected:[...expectedKeys.value],alternates:[...editAlternates.value]} : undefined
     emit('connect', { host: copyHost(draft), credentialId, keys, save: canRemember.value })
     return
@@ -242,7 +254,6 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
 
         <form v-else-if="step === 'identity'" class="setup-identity-form" @submit.prevent="submit()">
           <label class="setup-floating-field" :for="usernameId"><span>用户名</span><input :id="usernameId" ref="usernameField" v-model="draft.username" autocomplete="username" required maxlength="256" @input="changeUsername" @keydown.enter="enter($event, () => submit())" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
-          <label v-if="jump && !selectedId">认证方式<Select v-model="draft.auth" label="认证方式" :options="authOptions"/></label>
           <div class="setup-identity-search"><Search aria-hidden="true"/><input v-model="identityQuery" aria-label="搜索已保存凭据" placeholder="搜索已保存凭据" maxlength="256" autocorrect="off" autocapitalize="off" spellcheck="false"/><Keyboard aria-hidden="true"/></div>
           <div class="setup-identities" aria-label="已保存凭据">
             <button v-for="item in identities" :key="item.id" type="button" class="setup-identity-card" :class="{ selected: selectedId === item.id }" :disabled="!credentialUsable(item)" :aria-pressed="selectedId === item.id" :title="credentialUsable(item) ? item.name || item.username : '请先在密钥管理补充账号'" @click="chooseIdentity(item)">
@@ -252,7 +263,7 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
             <p v-else-if="!identities.length&&identityQuery" class="setup-hint">没有匹配的凭据</p>
             <Button v-if="!credentialsLoading" variant="ghost" class="setup-retry-credentials" @click="emit('retry-credentials')">刷新凭据</Button>
           </div>
-          <footer class="setup-footer"><Button variant="ghost" class="setup-secondary" @click="emit('close')">关闭</Button><Button variant="ghost" v-if="!jump" class="setup-secondary setup-edit-action" @click="edit">编辑</Button><div class="setup-split-button"><Button variant="primary" class="setup-primary" type="submit" :disabled="!hasIdentity || credentialsLoading">{{ primaryLabel }}</Button><DropdownMenu :items="splitActions" @select="submitAction"><Button variant="primary" class="setup-primary setup-menu-button" aria-label="选择连接和保存方式" :disabled="!hasIdentity || credentialsLoading"><ChevronDown/></Button></DropdownMenu></div></footer>
+          <footer class="setup-footer"><Button variant="ghost" class="setup-secondary" @click="emit('close')">关闭</Button><Button variant="ghost" class="setup-secondary setup-edit-action" @click="edit">编辑</Button><div class="setup-split-button"><Button variant="primary" class="setup-primary" type="submit" :disabled="!hasIdentity || credentialsLoading">{{ primaryLabel }}</Button><DropdownMenu :items="splitActions" @select="submitAction"><Button variant="primary" class="setup-primary setup-menu-button" aria-label="选择连接和保存方式" :disabled="!hasIdentity || credentialsLoading"><ChevronDown/></Button></DropdownMenu></div></footer>
         </form>
 
         <form v-else class="setup-secret-form" @submit.prevent="submit()">
@@ -265,7 +276,7 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
       </div>
     </main>
 
-    <aside v-if="drawerOpen" class="setup-host-editor" aria-label="编辑主机" @keydown.esc.stop="drawerOpen = false">
+    <aside v-if="drawerOpen" class="setup-host-editor" aria-label="编辑主机" @keydown.esc="closeEditor">
       <header>
         <span class="setup-host-icon" aria-hidden="true"><Server/></span>
         <h2>编辑主机</h2>
@@ -281,16 +292,9 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
         </section>
         <section>
           <h3>身份验证</h3>
-          <div class="editor-row"><label :for="editorFormId+'-credential'">登录凭据</label><SearchableSelect :id="editorFormId+'-credential'" :model-value="editCredentialId" :options="credentialOptions" label="已保存凭据" @update:model-value="editCredential"/></div>
-          <dl v-if="editCredentialId" class="editor-summary">
-            <div><dt>用户名</dt><dd>{{editHost.username}}</dd></div>
-            <div><dt>认证方式</dt><dd>{{savedAuthLabel(editCredentialId,editHost.auth)}}</dd></div>
-          </dl>
-          <template v-else>
-            <label class="editor-row">用户名<Input v-model="editHost.username" label="用户名" required maxlength="256"/></label>
-            <label class="editor-row">认证方式<Select :model-value="editHost.auth" :options="authOptions" label="认证方式" @update:model-value="value => { if (value === 'key' || value === 'password') editHost.auth = value }" /></label>
-          </template>
-          <HostAlternateKeys v-if="canRemember" v-model="editAlternates" class="editor-alternates" :primary="editCredentialId" :items="credentials"/>
+          <label class="editor-row">用户名<Input v-model="editHost.username" label="用户名" required maxlength="256" :readonly="Boolean(editCredentialId)"/></label>
+          <label class="editor-row">认证方式<Select :model-value="editMethod" :options="hostAuthOptions" label="认证方式" @update:model-value="setEditMethod"/></label>
+          <div class="editor-row"><label :for="editorFormId+'-credential'">登录凭据</label><SearchableSelect :key="editMethod" :id="editorFormId+'-credential'" :model-value="editCredentialId" :alternates="canRemember&&editMethod==='fido'?editAlternates:undefined" :options="credentialOptions" label="已保存凭据" @update:model-value="editCredential"/></div>
         </section>
         <section>
           <h3>通用</h3>
@@ -300,8 +304,8 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
         </section>
       </form>
       <footer>
-        <Button variant="primary" class="setup-primary" type="submit" :form="editorFormId" :disabled="connecting">
-          {{ editCredentialId ? (canRemember ? '保存并连接' : '仅连接') : (editHost.auth === 'password' ? '继续输入密码' : '继续选择私钥') }}<CornerDownLeft aria-hidden="true"/>
+        <Button variant="primary" class="setup-primary" type="submit" :form="editorFormId" :disabled="connecting || (editMethod==='fido'&&!editCredentialId)">
+          {{ !editCredentialId && editMethod==='fido' ? '请选择 YubiKey FIDO2' : editCredentialId ? (canRemember ? '保存并连接' : '仅连接') : (editHost.auth === 'password' ? '继续输入密码' : '继续选择私钥') }}<CornerDownLeft aria-hidden="true"/>
         </Button>
       </footer>
     </aside>
@@ -366,7 +370,7 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
 .setup-editor-fields > section { padding: 14px 0 15px; }
 .setup-editor-fields > section + section { border-top: 1px solid var(--editor-line); }
 .setup-editor-fields h3 { margin: 0 0 9px; font-size: 13px; line-height: 18px; font-weight: 600; }
-.setup-editor-fields label, .editor-summary { color: var(--editor-label); font-size: 12px; line-height: 16px; }
+.setup-editor-fields label { color: var(--editor-label); font-size: 12px; line-height: 16px; }
 .setup-editor-fields :deep(.input) {
   width: 100%;
   min-width: 0;
@@ -380,16 +384,10 @@ onBeforeUnmount(() => { disposed = true; keyRevision++; clearSecrets() })
 }
 .setup-editor-fields :deep(.input:focus-visible) { border-color: var(--setup-blue); outline: 2px solid color-mix(in srgb, var(--setup-blue) 30%, transparent); outline-offset: 0; }
 .editor-endpoint { display: grid; grid-template-columns: minmax(0, 1fr) min(117px, 40%); gap: 10px; }
-.editor-endpoint label, .editor-alternates { display: grid; gap: 4px; min-width: 0; }
+.editor-endpoint label { display: grid; gap: 4px; min-width: 0; }
 .editor-endpoint .input { font: 12.5px/18px ui-monospace, Menlo, Consolas, monospace; padding-inline: 10px; }
 .editor-row { display: grid; grid-template-columns: 73px minmax(0, 1fr); gap: 8px; align-items: center; }
 .editor-row + .editor-row { margin-top: 6px; }
-.editor-summary { display: flex; flex-wrap: wrap; gap: 4px 9px; margin: 9px 0 0 81px; }
-.editor-summary > div { display: flex; gap: 5px; min-width: 0; }
-.editor-summary > div + div { padding-inline-start: 9px; border-inline-start: 1px solid var(--editor-line); }
-.editor-summary dt { flex: none; }
-.editor-summary dd { margin: 0; color: var(--foreground); overflow-wrap: anywhere; }
-.editor-alternates { margin-top: 9px; }
 .editor-group { position: relative; }
 .editor-group > svg { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; color: var(--editor-label); pointer-events: none; }
 .editor-group :deep(.termdesk-select-trigger) { padding-inline-start: 32px; }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 
-const props = withDefaults(defineProps<{side?: 'left' | 'right'}>(), {side: 'left'})
+const props = withDefaults(defineProps<{side?: 'left' | 'right'; collapsed?: boolean}>(), {side: 'left'})
 const right = props.side === 'right'
 const preference = 'termdesk-sidebar-width'
 const minimum = right ? 260 : 160
@@ -61,7 +61,8 @@ onBeforeUnmount(() => { finish(); window.removeEventListener('resize', resize); 
 </script>
 
 <template>
-  <aside :class="right ? 'terminal-tools' : 'sidebar'" :style="{width:width+'px'}">
+  <aside :class="right ? 'terminal-tools' : 'sidebar'" :inert="collapsed"
+    :style="{width:width+'px', marginLeft:collapsed ? -width+'px' : undefined}">
     <slot/>
     <div ref="handle" class="sidebar-resizer" role="separator" :aria-label="right ? '调整终端工具栏宽度' : '调整左侧栏宽度'" title="拖动调整侧栏宽度"
       aria-orientation="vertical" :aria-valuemin="minimum" :aria-valuemax="maximum" :aria-valuenow="width"
@@ -72,6 +73,11 @@ onBeforeUnmount(() => { finish(); window.removeEventListener('resize', resize); 
 
 <style scoped>
 .sidebar,.terminal-tools{position:relative}
+.sidebar[inert]{visibility:hidden}
+@media (prefers-reduced-motion:no-preference){
+  .sidebar{transition:margin-left .18s ease-out}
+  .sidebar[inert]{transition:margin-left .18s ease-out,visibility 0s .18s}
+}
 .sidebar-resizer{position:absolute;inset-block:0;inset-inline-end:-4px;width:8px;z-index:1;cursor:col-resize;touch-action:none;user-select:none;-webkit-app-region:no-drag}
 .terminal-tools>.sidebar-resizer{inset-inline:0 auto}
 .sidebar-resizer::after{content:'';position:absolute;inset-block:0;left:3px;width:2px}

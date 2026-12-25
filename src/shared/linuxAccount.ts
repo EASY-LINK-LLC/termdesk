@@ -1,6 +1,6 @@
 export const ALREADY_INITIALIZED = '此主机已执行过一键初始化，请使用对应的单独功能。'
 export type RecoveryTool = 'accounts'|'port'|'policy'|'password'
-export const ROOT_SESSION_REQUIRED = '请在当前终端切换到 root 后刷新'
+export const ROOT_SESSION_REQUIRED = '请在当前终端切换到 root 后重试'
 
 export function initialSshPort(current: number) {
   return current === 22 ? 22232 : current
@@ -68,4 +68,4 @@ export function validLinuxUsername(value: unknown): value is string {
 
 export interface AuthorizedAccountKey { fingerprint:string; algorithm:string; restricted:boolean }
 export interface AccountKeySnapshot { revision:string; keys:AuthorizedAccountKey[] }
-export interface AccountKeyChange { revision:string; adminEnabled:boolean; remove:string[]; fingerprints:string[] }
+export interface AccountKeyChange { addedIds?:string[]; revision:string; adminEnabled:boolean; remove:string[]; fingerprints:string[] }

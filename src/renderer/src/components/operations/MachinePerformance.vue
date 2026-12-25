@@ -9,10 +9,10 @@ import { appendSample, historySeconds, measurements, type Snapshot } from '../..
 import PerformanceGraph from './PerformanceGraph.vue'
 import Disk from './Disk.vue'
 
-const props = defineProps<{ session:string; host:string; visible:boolean }>()
+const props = defineProps<{ session:string; host:string; visible:boolean; team?:boolean }>()
 const emit = defineEmits<{directory:[path:string]; file:[path:string]}>()
 const samples = shallowRef<Snapshot[]>([])
-// Keep the browser mounted when a pause or tab switch resets graph history.
+// Keep the disk browser mounted across pauses. The session owns sampling.
 const disks = shallowRef<Snapshot['disks']>()
 const latest = computed(() => samples.value.at(-1))
 const selected = ref('')
@@ -49,7 +49,9 @@ watch([() => props.visible && pageVisible.value, paused, retry], ([visible, stop
   async function poll() {
     const start = performance.now()
     try {
-      const next = await read(props.session, 'performance')
+      const next = props.team
+        ? await window.termdesk!.team!.performance(props.session)
+        : await read(props.session, 'performance')
       if (cancelled) return
       samples.value = appendSample(error.value ? [] : samples.value, next)
       disks.value = next.disks
@@ -59,7 +61,7 @@ watch([() => props.visible && pageVisible.value, paused, retry], ([visible, stop
       if (cancelled) return
       error.value = errorText(e)
       // Retry transient failures without overlapping the next sample.
-      timer = setTimeout(poll, 5000)
+      if (!props.team) timer = setTimeout(poll, 5000)
     }
   }
   void poll()
@@ -106,7 +108,7 @@ watch([() => props.visible && pageVisible.value, paused, retry], ([visible, stop
       <PerformanceGraph :points="points" :series="['received','sent']"/>
     </div>
     <div class="section-heading"><h3>磁盘使用率</h3></div>
-    <Disk v-if="disks" :session="session" :visible="visible && pageVisible" :live-mounts="disks"
+    <Disk v-if="disks" :session="session" :visible="visible && pageVisible" :live-mounts="disks" :summary-only="team"
       @directory="emit('directory',$event)" @file="emit('file',$event)"/>
     <span v-else>—</span>
   </section>

@@ -1,7 +1,8 @@
 import { PassThrough } from 'node:stream'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { manageFido, matchFido, signFido, waitForFido } from '../src/main/fido'
+import { createHash } from 'node:crypto'
+import { fidoMode, manageFido, matchFido, signCard, signFido, waitForFido } from '../src/main/fido'
 
 const { launch, exists } = vi.hoisted(() => ({ launch: vi.fn(), exists: vi.fn() }))
 vi.mock('electron', () => ({ app: { isPackaged: true } }))
@@ -28,7 +29,7 @@ function child(replies: object[], error = false) {
       const reply = replies.shift()
       if (!reply) return
       queueMicrotask(() => {
-        if ('serials' in reply || 'matchedIndex' in reply) stdout.write(JSON.stringify(reply)+'\n')
+        if ('serials' in reply || 'devices' in reply || 'matchedIndex' in reply) stdout.write(JSON.stringify(reply)+'\n')
         else {
           stderr.end('touch\n')
           stdout.end(JSON.stringify(reply))
@@ -105,6 +106,70 @@ it('sends the original create action and user fields only after device selection
   expect(launch).toHaveBeenCalledOnce()
 })
 
+it('confirms setup before accepting identity fields and never repeats the PIN in step two', async () => {
+  const empty = {serial:22, pinSet:false, minimum:6}
+  const existing = {serial:33, pinSet:true, minimum:4}
+  const frames = child([{devices:[empty, existing]}, {devices:[{...empty,pinSet:true,ready:true}, existing]},
+    {result:{entries:[],used:1,limit:99}}])
+  const setup = {action:'create',serial:22,step:'setup',newPin:'fixture'} as const
+  const finish = {action:'create',serial:22,step:'continue',name:'',username:'dev'} as const
+  await manageFido('create',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),(keys,submit,devices)=>{
+    expect(keys).toEqual([22,33])
+    if(!devices![0].ready){
+      expect(()=>submit(finish)).toThrow()
+      expect(()=>submit({...setup,serial:33})).toThrow()
+      expect(()=>submit({...setup,newPin:'short'})).toThrow()
+      submit(setup)
+      expect(()=>submit(setup)).toThrow()
+    }else{
+      expect(()=>submit({...finish,serial:33})).toThrow()
+      const extra = {...finish,pin:'ignored'}
+      submit(extra)
+    }
+  })
+  expect(frames).toEqual([{action:'create'},setup,finish])
+  expect(launch).toHaveBeenCalledOnce()
+})
+
+it('discards the setup state before switching to another device', async () => {
+  const empty = {serial:22, pinSet:false, minimum:4}
+  const existing = {serial:33, pinSet:true, minimum:4}
+  const configured = {...empty,pinSet:true}
+  const frames = child([{devices:[empty,existing]},{devices:[{...configured,ready:true},existing]},
+    {devices:[configured,existing]}, {result:{entries:[],used:1,limit:99}}])
+  await manageFido('create',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),(_,submit,devices)=>{
+    if(!devices![0].pinSet)return submit({action:'create',serial:22,step:'setup',newPin:'fixture'})
+    if(devices![0].ready)return submit({action:'create',serial:22,step:'discard'})
+    expect(()=>submit({action:'create',serial:22,step:'continue',username:'dev',name:''})).toThrow()
+    submit({action:'create',serial:33,pin:'other',username:'dev',name:''})
+  })
+  expect(frames[2]).toEqual({action:'create',serial:22,step:'discard'})
+  expect(frames[3]).toMatchObject({serial:33,pin:'other'})
+})
+
+it('only permits initial PIN setup during creation on an unconfigured key', async () => {
+  const signal=new AbortController().signal
+  expect(()=>manageFido('pin' as never,root,'runtime',signal,vi.fn(),vi.fn(),vi.fn())).toThrow()
+  expect(()=>manageFido('create',root,'runtime',signal,vi.fn(),vi.fn(),vi.fn(),'client')).toThrow()
+  expect(launch).not.toHaveBeenCalled()
+  const existing={action:'create',serial:10,pin:'fixture',username:'dev',name:''} as const
+  const frames=child([{devices:[{serial:10,pinSet:true,minimum:4}]},{result:{entries:[],used:1,limit:99}}])
+  await manageFido('create',root,'runtime',signal,vi.fn(),vi.fn(),(_,submit)=>{
+    expect(()=>submit({action:'create',serial:10,step:'setup',newPin:'fixture'})).toThrow()
+    expect(()=>submit({...existing,step:'change',newPin:'other'} as never)).toThrow()
+    submit(existing)
+  })
+  expect(frames).toEqual([{action:'create'},existing])
+  child([{serials:[10]}, {result:{entries:[],used:0,limit:99}}])
+  await manageFido('read',root,'runtime',signal,vi.fn(),vi.fn(),(_,submit)=>{
+    expect(()=>submit({action:'create',serial:10,step:'setup',newPin:'fixture'})).toThrow()
+    const read={action:'read',serial:10,pin:'fixture'} as const
+    const invalid={...read,step:'setup',newPin:'fixture'} as unknown as typeof read
+    expect(()=>submit(invalid)).toThrow()
+    submit(read)
+  })
+})
+
 function publicFixture(app='ssh:fixture') {
   const kind='sk-ssh-ed25519@openssh.com'
   const fields=[Buffer.from(kind),Buffer.alloc(32,7),Buffer.from(app)]
@@ -125,7 +190,7 @@ it('accepts remote public previews only for read and never prompts for a remote 
   child([{result:{remoteKeys:[key]}}])
   await expect(manageFido('create',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),pin)).rejects.toThrow('公钥列表无效')
   child([{error:'rdp-local-only'}])
-  await expect(waitForFido(root,'runtime',new AbortController().signal)).rejects.toThrow('仅支持接收 SSH 公钥')
+  await expect(waitForFido(root,'runtime',new AbortController().signal)).rejects.toThrow('开启智能卡共享')
   child([{error:'rdp-public-unavailable'}])
   await expect(manageFido('read',root,'runtime',new AbortController().signal,vi.fn(),vi.fn(),pin)).rejects.toThrow('公钥通道')
   child([{error:'rdp-public-cancelled'}])
@@ -342,28 +407,134 @@ it('distinguishes RDP transport failure from approval expiry and hides unknown h
  }
 })
 
-it.each(['mac','smartcard'] as const)('routes %s login without collecting a Windows PIN or changing routes',async route=>{
+it('only client authorization opens a signing channel',async()=>{
  const {utils}=await import('ssh2')
  const {windowsLogin}=await import('../src/main/fido')
  const {verifyLogin}=await import('../src/main/rdpLogin')
- const request=loginFixture(route,utils)
- const {data}=verifyLogin(request,{})
  const signal=new AbortController().signal
- await expect(windowsLogin(request,Buffer.alloc(1),route,root,'runtime',signal)).rejects.toThrow('会话不匹配')
+ const card=loginFixture('smartcard',utils)
+ await expect(windowsLogin(card,verifyLogin(card,{}).data,'smartcard',root,'runtime',signal)).rejects.toThrow('共享状态')
+ const request=loginFixture('mac',utils)
+ await expect(windowsLogin(request,Buffer.alloc(1),'mac',root,'runtime',signal)).rejects.toThrow('会话不匹配')
  expect(launch).not.toHaveBeenCalled()
- const signature=Buffer.alloc(69,route==='mac'?5:1)
- const frames=child([{result:route==='mac'?{signature:signature.toString('base64')}:{cardId:'QQ=='}}])
- const card=route==='smartcard'?child([{result:{signature:signature.toString('base64')}}]):[]
- expect(await windowsLogin(request,data,route,root,'runtime',signal)).toEqual(signature)
+ const signature=Buffer.alloc(69,5)
+ const frames=child([{result:{signature:signature.toString('base64')}}])
+ expect(await windowsLogin(request,verifyLogin(request,{}).data,'mac',root,'runtime',signal)).toEqual(signature)
  expect(launch.mock.calls[0][1]).toEqual(['--rdp-login'])
- const packet=route==='mac'?{purpose:'login',login:request}:request
- expect(frames).toEqual([{payload:Buffer.from(JSON.stringify(packet)).toString('base64')}])
- expect(launch).toHaveBeenCalledTimes(route==='mac'?1:2)
- if(route==='smartcard'){
-  expect(launch.mock.calls[1][1]).toContain('--rdp-touch')
-  expect(card[0]).not.toHaveProperty('pin')
-  expect(card[0].action).toBe('card-login')
+ expect(frames).toEqual([{payload:Buffer.from(JSON.stringify({purpose:'login',login:request})).toString('base64')}])
+ expect(launch).toHaveBeenCalledOnce()
+})
+
+function probe(mode:string){
+ launch.mockImplementationOnce((_exe,args,_options,finish)=>{
+  expect(args).toEqual(['--fido-mode'])
+  finish(null,mode,'')
+ })
+}
+
+it('queries live sharing, rejects unknown or transitioning state and never guesses from reader presence',async()=>{
+ const signal=new AbortController().signal
+ for(const mode of ['client','card','client','local']){
+  probe(mode)
+  expect(await fidoMode(root,'runtime',signal)).toBe(mode)
  }
+ for(const mode of ['busy','','unexpected']){
+  probe(mode)
+  await expect(fidoMode(root,'runtime',signal)).rejects.toThrow('共享状态')
+ }
+ expect(launch).toHaveBeenCalledTimes(7)
+})
+
+it.each(['read','create'] as const)('uses PC/SC for %s and handles the PIN in the interactive session',async action=>{
+ const signal=new AbortController().signal
+ probe('card')
+ const frames=child([{serials:[12]},{result:{entries:[],used:0,limit:99}}])
+ const fields=action==='create'?{action,serial:12,pin:'fixture',username:'dev',name:'master'} as const:
+   {action,serial:12,pin:'fixture'} as const
+ const mode=await fidoMode(root,'runtime',signal)
+ await manageFido(action,root,'runtime',signal,vi.fn(),vi.fn(),(_,submit)=>submit(fields),mode)
+ expect(frames).toEqual([{action},fields])
+ expect(launch.mock.calls[1][1]).toContain('--rdp-card')
+ expect(launch).toHaveBeenCalledTimes(2)
+})
+
+it('sends only a public read when sharing is disabled and never collects a Windows PIN',async()=>{
+ const signal=new AbortController().signal
+ probe('client')
+ const mode=await fidoMode(root,'runtime',signal)
+ const pin=vi.fn()
+ const frames=child([{result:{remoteKeys:[publicFixture()]}}])
+ await manageFido('read',root,'runtime',signal,vi.fn(),vi.fn(),pin,mode)
+ expect(frames).toEqual([{action:'read'}])
+ expect(pin).not.toHaveBeenCalled()
+ expect(launch.mock.calls[1][1]).toEqual(['--client'])
+ expect(launch.mock.calls[1][2].timeout).toBeGreaterThan(120000)
+ expect(()=>manageFido('create',root,'runtime',signal,vi.fn(),vi.fn(),pin,mode)).toThrow('开启智能卡共享')
+ expect(launch).toHaveBeenCalledTimes(2)
+})
+
+it('does not initiate client authorization after a card failure or change of state',async()=>{
+ const signal=new AbortController().signal
+ probe('card')
+ child([{error:'未检测到 YubiKey'}])
+ await expect(signFido(entry,undefined,'test',root,'runtime',signal,vi.fn(),true)).rejects.toThrow('未检测到')
+ probe('client')
+ await expect(waitForFido(root,'runtime',signal,true)).rejects.toThrow('已改变')
+ expect(launch).toHaveBeenCalledTimes(3)
+ expect(launch.mock.calls[1][1]).toContain('--rdp-card')
+})
+
+it.each(['card','client'])('keeps one PC/SC worker through PIN and touch, rechecking mode (%s)',async mode=>{
+ const signal=new AbortController().signal
+ const raw=Buffer.from('fixture'),id=createHash('sha256').update(raw).digest('hex')
+ const saved={...entry,id,handle:undefined,publicKey:publicFixture()}
+ const reference={...saved,handle:raw.toString('base64')}
+ const stages:string[]=[],remember=vi.fn()
+ probe('card')
+ const kill=vi.fn()
+ launch.mockImplementationOnce((_exe,args,_options,finish)=>{
+  expect(args.at(-1)).toBe('--rdp-card')
+  const stdin=new PassThrough(),stdout=new PassThrough(),stderr=new PassThrough()
+  stdin.on('data',buf=>{
+   const frame=JSON.parse(buf.toString())
+   if(frame.action==='card-sign'){stderr.write('card-pin\n');return}
+   expect(mode).toBe('card')
+   expect(frame).toEqual({pin:'test-only'})
+   stderr.end('touch\n')
+   finish(null,JSON.stringify({result:{reference,signature:Buffer.alloc(69,5).toString('base64')}}),'')
+  })
+  return {stdin,stdout,stderr,kill}
+ })
+ probe(mode)
+ const request=signCard(saved,'challenge',root,'runtime',signal,async()=>{stages.push('pin');return 'test-only'},
+  ()=>stages.push('touch'),false,remember)
+ if(mode==='card'){
+  await expect(request).resolves.toHaveLength(69)
+  expect(stages).toEqual(['pin','touch'])
+  expect(remember).toHaveBeenCalledWith(expect.objectContaining({id,handle:reference.handle}))
+ }else{
+  await expect(request).rejects.toThrow('已改变')
+  expect(kill).toHaveBeenCalledOnce()
+  expect(remember).not.toHaveBeenCalled()
+ }
+ expect(launch.mock.calls.map(call=>call[1].at(-1))).toEqual(['--fido-mode','--rdp-card','--fido-mode'])
+})
+
+it('matches a public-only backup on the card before signing without sending a request to the Mac',async()=>{
+ const signal=new AbortController().signal
+ const raw=Buffer.from('fixture')
+ const backup={...entry,id:createHash('sha256').update(raw).digest('hex'),publicKey:publicFixture(),handle:undefined}
+ const reference={...backup,handle:raw.toString('base64')}
+ probe('card')
+ const frames=child([{result:{reference}}])
+ const matched=await matchFido([entry,backup],'test-only',root,'runtime',signal,true)
+ expect(matched).toMatchObject(reference)
+ expect(frames[0].action).toBe('resolve')
+ probe('card')
+ const signed=child([{result:{signature:Buffer.alloc(69,5).toString('base64')}}])
+ await signFido(matched,'test-only','test',root,'runtime',signal,vi.fn(),true)
+ expect(signed[0]).toMatchObject({action:'sign',handle:reference.handle,pin:'test-only'})
+ expect(launch.mock.calls.map(call=>call[1].at(-1))).toEqual(['--fido-mode','--rdp-card','--fido-mode','--rdp-card'])
 })
 
 it('sends only confirmed display fields and uses the same account and digest after saving',async()=>{
@@ -393,7 +564,7 @@ it('sends only confirmed display fields and uses the same account and digest aft
  }
 })
 
-it('keeps legacy smart-card selection, skips incomplete previews and never rewrites identical reads',async()=>{
+it('preserves legacy smart-card IDs, skips incomplete previews and never rewrites identical reads',async()=>{
  const {remoteCredential,rememberRemoteKeys,listFidoCredentials}=await import('../src/main/fidoCredentials')
  const legacy=remoteCredential(publicFixture(),'devops','smartcard')
  let data=JSON.stringify({version:1,entries:[legacy]})
@@ -416,10 +587,11 @@ it('keeps an RDP login available when the same device was previously read at the
  const store={read:()=>data,write:vi.fn((_name:string,value:string)=>{data=value})}
  const key={...local,credentialIdHash:local.id,fingerprint:'fixture'}
  const result=rememberRemoteKeys(store,[key])
- expect(result.savedIds).not.toContain(local.id)
- expect(listFidoCredentials(store)).toEqual([local,expect.objectContaining({id:result.savedIds[0],remote:'mac'})])
+ expect(result.savedIds).toEqual([local.id])
+ expect(()=>rememberRemoteKeys(store,[{...key,credentialIdHash:'b'.repeat(64)}])).toThrow('摘要')
+ expect(listFidoCredentials(store)).toEqual([local])
  expect(rememberRemoteKeys(store,[key])).toEqual(result)
- expect(store.write).toHaveBeenCalledTimes(1)
+ expect(store.write).not.toHaveBeenCalled()
 })
 
 it.each([0,1])('offers only the matched remote key at position %d and waits for the matching login bytes',async matchedIndex=>{
@@ -463,4 +635,36 @@ it('waits for remote SSH acceptance between matching a Mac resident key and sign
  proceed()
  expect(await result).toHaveLength(69)
  expect(frames[2]).toEqual({ready:true})
+})
+
+it('rechecks both SSH host key proofs on the Mac before accepting an alternate enrollment key',async()=>{
+ const {utils}=await import('ssh2')
+ const {RdpElevation,elevationPayload}=await import('../src/main/rdpLogin')
+ const {sudoNamespace,sudoSigningData}=await import('../src/main/sudoAgent')
+ const field=(data:Buffer)=>{const size=Buffer.alloc(4);size.writeUInt32BE(data.length);return Buffer.concat([size,data])}
+ const session=Buffer.alloc(32,17)
+ function makeProof(){
+  const key=utils.parseKey(utils.generateKeyPairSync('ed25519').private)
+  if(key instanceof Error)throw key
+  const sign=(data:Buffer)=>{const sig=key.sign(data);if(sig instanceof Error)throw sig;return sig.toString('base64')}
+  const host=key.getPublicSSH()
+  const proof={hostKey:host.toString('base64'),algorithm:key.type,signature:sign(Buffer.concat([
+   field(Buffer.from('hostkeys-prove-00@openssh.com')),field(session),field(host)]))}
+  return {host,proof,signature:sign(session)}
+ }
+ const primary=makeProof(),other=makeProof()
+ const request={...loginFixture('mac',utils),...primary.proof,signature:primary.signature,session:session.toString('base64'),mode:'terminal' as const}
+ const data=sudoSigningData(sudoNamespace(other.host,request.username),Buffer.alloc(64,4))
+ const approvals=new RdpElevation(),scope={}
+ approvals.remember(scope,request)
+ expect(()=>elevationPayload(request,data)).toThrow()
+ const payload=elevationPayload(request,data,[primary.proof,other.proof])
+ const fields=JSON.parse(Buffer.from(payload,'base64').toString())
+ for(const proofs of [[other.proof,primary.proof],[primary.proof],null,
+  [{...primary.proof,signature:primary.signature},other.proof],[primary.proof,{...other.proof,signature:other.signature}]]){
+  const changed=Buffer.from(JSON.stringify({...fields,proofs})).toString('base64')
+  expect(()=>approvals.resolve(scope,changed,{})).toThrow()
+ }
+ expect(approvals.resolve(scope,payload,{}).group[0].data).toEqual(data)
+ expect(()=>approvals.resolve(scope,payload,{})).toThrow('已处理')
 })

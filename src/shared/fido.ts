@@ -1,6 +1,4 @@
-export type RemoteLogin = 'mac'|'smartcard'
 export interface ResidentCredential {
-  remote?:RemoteLogin
   credentialIdHash?:string
   id: string
   publicKey?: string
@@ -8,13 +6,8 @@ export interface ResidentCredential {
   name: string
   username: string
 }
-// Keep the existing route identifiers and stored credential names for compatibility.
-export const remoteLoginLabels:Record<RemoteLogin,string>={mac:'客户端授权',smartcard:'共享智能卡'}
 export function publicKeyName(application:string){
   return application.replace(/^ssh:termdesk-([a-f0-9]{8})[a-f0-9]{24}$/, 'YubiKey $1')
-}
-export function fidoDisplayName(entry:ResidentCredential){
-  return entry.remote && !entry.credentialIdHash ? publicKeyName(entry.application)+' · '+remoteLoginLabels[entry.remote] : entry.name
 }
 export interface FidoSnapshot {
   used: number
@@ -35,13 +28,28 @@ export interface RemoteReadResult {
   savedIds:string[]
   previews:PublicKeyPreview[]
 }
-export const rdpLocalOnly = '远程桌面仅支持接收 SSH 公钥。请在插入 YubiKey 的本机创建凭据或签名。'
-export type FidoRequest = {serial:number; pin:string} & ({action:'read'} | {action:'create'; name:string; username:string})
+export const rdpLocalOnly = '请先开启智能卡共享，或在插入 YubiKey 的本机创建凭据。'
+export const modeError='无法确认智能卡共享状态，请更新两端 TermDesk 并重新连接远程桌面'
+export const modeBusy='智能卡共享状态正在切换，请稍后重试'
+export const modeChanged='智能卡共享状态已改变，请重新发起操作'
+export type FidoAction = 'read'|'create'
+export interface FidoDevice {
+  serial:number
+  pinSet:boolean
+  minimum:number
+  ready?:true
+}
+export type FidoRequest = {serial:number} & (
+  | {action:'read'; step?:never; pin:string}
+  | {action:'create'; step?:never; pin:string; name:string; username:string}
+  | {action:'create'; step:'setup'; newPin:string}
+  | {action:'create'; step:'continue'; name:string; username:string}
+  | {action:'create'; step:'discard'}
+)
 export interface FidoApi {
   approveLogin(session:string):Promise<void>
-  setLoginRoute(id:string,route:RemoteLogin):Promise<string>
   list():Promise<ResidentCredential[]>
   removeLocal(id:string):Promise<boolean>
-  manage(action:FidoRequest['action'],shareToSession?:string):Promise<void|RemoteReadResult>
+  manage(action:FidoAction,shareToSession?:string):Promise<void|RemoteReadResult>
   submitPin(id:string,request:FidoRequest):Promise<void>
 }

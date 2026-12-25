@@ -4,43 +4,95 @@ import { app } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { rdpLocalOnly, type FidoRequest, type FidoSnapshot, type PublicKeyPreview } from '../shared/fido'
+import { rdpLocalOnly, modeError, modeBusy, modeChanged, type FidoDevice, type FidoRequest, type FidoSnapshot, type PublicKeyPreview } from '../shared/fido'
 import { elevationPayload, loginChannelErrors, loginPayload, pinRetryPayload, verifyLogin, verifyLoginGroup, type LoginGroup, type LoginRequest } from './rdpLogin'
 import { receivedPublicKey } from './rdpPublicKeys'
 import type { StoredResidentCredential } from './fidoCredentials'
 import { FidoPinRequired } from './fidoAgent'
 
 export type LoginReference=Pick<StoredResidentCredential,'id'|'application'|'publicKey'|'handle'|'deviceSerial'|'requiresPin'>
-type SigningReply = {cardId:string} | {matched:string} | {deviceReady:true} | {signature:string;reference?:LoginReference} | {touchSignature:string} | {pinRequired:true}
+type SigningReply = {reference:LoginReference} | {matched:string} | {deviceReady:true} | {signature:string;reference?:LoginReference} | {touchSignature:string} | {pinRequired:true}
 type HelperReply = FidoSnapshot | SigningReply | {remoteKeys:unknown}
 type DiscoveryStage = 'waiting'|'connecting'|'pcsc'|'hid'|'reading'|'rdp-public'
 type DiscoveryProgress = (stage:DiscoveryStage)=>void
 export type SubmitFidoPin = (request:FidoRequest)=>void
-type PinPrompt = (serials:number[],submit:SubmitFidoPin)=>void
+type PinPrompt = (serials:number[],submit:SubmitFidoPin,devices?:FidoDevice[])=>void
 
-function validatePin(request:FidoRequest) {
-  if (!request || !['read','create'].includes(request.action) || typeof request.pin !== 'string' || !request.pin || Buffer.byteLength(request.pin)>63)
+function validatePin(request:{pin:string}) {
+  if (typeof request.pin !== 'string' || !request.pin || Buffer.byteLength(request.pin)>63)
     throw new Error('请输入有效的 FIDO2 PIN')
-  if (request.action==='create' && (typeof request.name!=='string' || typeof request.username!=='string' || !request.username.trim() || [request.name,request.username].some(v=>Buffer.byteLength(v)>64)))
-    throw new Error('请输入账号，名称与账号各最多 64 字节')
 }
 
-export function manageFido(action:FidoRequest['action'], root:string, runtime:string, signal:AbortSignal, onTouch:()=>void, onProgress:DiscoveryProgress, onPin:PinPrompt):Promise<FidoSnapshot|{remoteKeys:PublicKeyPreview[];used?:never}> {
+// Rebuild every packet. Read and login prompts cannot submit PIN mutations.
+function submission(request:FidoRequest,devices?:FidoDevice[]):FidoRequest {
+  const {action,serial,step}=request
+  if(action==='read'){
+    if(step!==undefined)throw new Error('无效的读取操作')
+    validatePin(request)
+    return {action,serial,pin:request.pin}
+  }
+  const device=devices?.find(d=>d.serial===serial)
+  const ready=devices?.find(d=>d.ready)
+  if(ready && (ready.serial!==serial || (step!=='continue'&&step!=='discard')))
+    throw new Error('请先切换 YubiKey')
+  if(step==='setup'){
+    const {newPin}=request
+    if(!device||device.pinSet)throw new Error('请重新核对 FIDO2 PIN 状态')
+    if(typeof newPin!=='string'||Array.from(newPin).length<device.minimum||Buffer.byteLength(newPin)>63||newPin.includes('\0'))
+      throw new Error('新 PIN 不符合钥匙的长度要求')
+    return {action,serial,step,newPin}
+  }
+  if(device?.pinSet===false||(step!==undefined&&!device?.ready))throw new Error('请重新核对 FIDO2 PIN 状态')
+  if(step==='discard')return {action,serial,step}
+  if (typeof request.name!=='string'||typeof request.username!=='string'||!request.username.trim()||[request.name,request.username].some(v=>Buffer.byteLength(v)>64))
+    throw new Error('请输入账号，名称与账号各最多 64 字节')
+  const {name,username}=request
+  if(step==='continue')return {action,serial,step,name,username}
+  validatePin(request)
+  return {action,serial,pin:request.pin,name,username}
+}
+
+export type FidoMode = 'local' | 'client' | 'card'
+
+// Only the client knows whether an empty reader list means sharing is off
+// or an enabled reader failed. Never infer this from USB discovery.
+export async function fidoMode(root:string,runtime:string,signal:AbortSignal):Promise<FidoMode> {
+  if(process.platform==='win32' && hardwareBusy)throw new Error('另一项 YubiKey 操作正在进行，请在完成后重试')
+  return queryMode(root,runtime,signal)
+}
+async function queryMode(root:string,runtime:string,signal:AbortSignal):Promise<FidoMode> {
+  signal.throwIfAborted()
+  if(process.platform!=='win32')return 'local'
+  if(!app.isPackaged){
+    if(/^RDP-/i.test(process.env.SESSIONNAME??''))throw new Error('请使用远程 Windows 中已安装的 TermDesk')
+    return 'local'
+  }
+  const {executable}=resolveHelper(root,runtime)
+  return new Promise((resolve,reject)=>{
+    execFile(executable,['--fido-mode'],{signal,timeout:6000,windowsHide:true,maxBuffer:1024,encoding:'utf8'},(err,mode)=>{
+      if(signal.aborted)return reject(new Error('已取消 YubiKey 操作'))
+      if(!err && (mode==='local'||mode==='client'||mode==='card'))return resolve(mode)
+      reject(new Error(!err&&mode==='busy'?modeBusy:modeError))
+    })
+  })
+}
+
+export function manageFido(action:FidoRequest['action'], root:string, runtime:string, signal:AbortSignal, onTouch:()=>void, onProgress:DiscoveryProgress, onPin:PinPrompt, mode:FidoMode='local'):Promise<FidoSnapshot|{remoteKeys:PublicKeyPreview[];used?:never}> {
   if(action!=='read'&&action!=='create')throw new Error('无效的 YubiKey 操作')
-  return runHelper({action},root,runtime,signal,onTouch,onProgress,(serials,submit)=>{
+  if(mode==='client'&&action!=='read')throw new Error(rdpLocalOnly)
+  return runHelper({action},root,runtime,signal,onTouch,onProgress,mode==='client'?undefined:(serials,submit,devices)=>{
     onPin(serials,request=>{
       if(request?.action!==action)throw new Error('YubiKey 操作已改变')
       if(!serials.includes(request.serial))throw new Error('所选 YubiKey 已不可用，请重新选择')
-      validatePin(request)
-      const {serial,pin}=request
-      submit(request.action==='read'?{action:'read',serial,pin}:{action:'create',serial,pin,name:request.name,username:request.username})
-    })
-  }).then(result=>{
+      submit(submission(request,devices))
+    },devices)
+  },mode==='card'?'--rdp-card':undefined).then(result=>{
     if (result && 'remoteKeys' in result) {
       const keys = result.remoteKeys
-      if (process.platform !== 'win32' || action !== 'read' || !Array.isArray(keys) || !keys.length || keys.length > 128) throw new Error('远程桌面公钥列表无效')
+      if (mode==='card'||process.platform !== 'win32' || action !== 'read' || !Array.isArray(keys) || !keys.length || keys.length > 128) throw new Error('远程桌面公钥列表无效')
       return {remoteKeys:keys.map(receivedPublicKey)}
     }
+    if (mode==='client')throw new Error(modeChanged)
     if (!result || !('entries' in result) || !Array.isArray(result.entries)) throw new Error('无法读取 YubiKey 返回的数据')
     return result
   })
@@ -84,9 +136,9 @@ export async function approveMacLogin(publicKey:string,challenge:string,root:str
   return signature
 }
 
-export async function windowsElevation(request:LoginRequest,data:Buffer,root:string,runtime:string,signal:AbortSignal) {
+export async function windowsElevation(request:LoginRequest,data:Buffer,root:string,runtime:string,signal:AbortSignal,proofs?:import('./rdpLogin').ElevationProofs) {
   if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
-  const payload=elevationPayload(request,data)
+  const payload=elevationPayload(request,data,proofs)
   const result=await runHelper({payload},root,runtime,signal,()=>{},undefined,undefined,'--rdp-login')
   signal.throwIfAborted()
   return checkedLoginSignature(result,true)
@@ -96,13 +148,12 @@ export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|
   if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
   const verified=verifyLogin(request,{})
   if(request.route!==route||!verified.data.equals(data))throw new Error('SSH 登录请求与当前会话不匹配')
-  const mac=route==='mac'
-  if(pinRetry&&!mac)throw new Error('智能卡不支持 PIN 重试')
+  if(route!=='mac')throw new Error(modeChanged)
   const input={payload:pinRetry?pinRetryPayload(request.session):loginPayload(request)}
   const result=await runHelper(input,root,runtime,signal,()=>{},undefined,undefined,'--rdp-login')
   signal.throwIfAborted()
   if(pinRetry)return checkedLoginSignature(result,true)
-  return finishWindowsLogin(result,verified,mac,root,runtime,signal)
+  return finishWindowsLogin(result)
 }
 
 // Hold the same foreground RDP request open between key discovery and PK_OK.
@@ -110,6 +161,7 @@ export async function windowsLogin(request:LoginRequest,data:Buffer,route:'mac'|
 export async function windowsSelectLogin(group:LoginGroup,root:string,runtime:string,signal:AbortSignal) {
   if(process.platform!=='win32'||!app.isPackaged)throw new Error('请使用远程 Windows 中已安装的 TermDesk')
   const candidates=verifyLoginGroup(group,{})
+  if(candidates.some(({request})=>request.route!=='mac'))throw new Error(modeChanged)
   const payload=loginPayload(group)
   if(payload.length>16384)throw new Error('登录钥匙过多，请减少备用钥匙数量')
   let resolveIndex!:(index:number)=>void, rejectIndex!:(error:unknown)=>void, proceed!:()=>void
@@ -132,27 +184,17 @@ export async function windowsSelectLogin(group:LoginGroup,root:string,runtime:st
     proceed()
     const result=await reply
     signal.throwIfAborted()
-    return finishWindowsLogin(result,verified,verified.request.route==='mac',root,runtime,signal)
+    return finishWindowsLogin(result)
   }}
 }
 
-async function finishWindowsLogin(result:HelperReply,verified:ReturnType<typeof verifyLogin>,mac:boolean,root:string,runtime:string,signal:AbortSignal){
-  if(mac && result && 'touchSignature' in result)return checkedLoginSignature({signature:result.touchSignature},false)
-  if(mac)return checkedLoginSignature(result,true)
-  if(!('cardId' in result)||typeof result.cardId!=='string')throw new Error('未授权共享智能卡')
-  const raw=Buffer.from(result.cardId,'base64')
-  if(!raw.length||raw.length>1024||raw.toString('base64')!==result.cardId)throw new Error('无效的智能卡凭据')
-  const id=createHash('sha256').update(raw).digest('hex')
-  raw.fill(0)
-  const signed=await runHelper({action:'card-login',application:verified.key.application,publicKey:verified.key.publicKey,
-    challenge:verified.challenge,id,handle:result.cardId},root,runtime,signal,()=>{},undefined,undefined,'--rdp-touch')
-  signal.throwIfAborted()
-  if('pinRequired' in signed)throw new Error('智能卡触摸未完成，请检查共享或改用 客户端授权')
-  return checkedLoginSignature(signed,false)
+function finishWindowsLogin(result:HelperReply){
+  if(result && 'touchSignature' in result)return checkedLoginSignature({signature:result.touchSignature},false)
+  return checkedLoginSignature(result,true)
 }
 
-export async function signFido(entry:StoredResidentCredential, pin:string|undefined, challenge:string, root:string, runtime:string, signal:AbortSignal, onTouch:()=>void) {
-  const result=await runHelper({action:'sign',id:entry.id,handle:entry.handle,application:entry.application,publicKey:entry.publicKey,pin,challenge},root,runtime,signal,onTouch)
+export async function signFido(entry:StoredResidentCredential, pin:string|undefined, challenge:string, root:string, runtime:string, signal:AbortSignal, onTouch:()=>void,card=false) {
+  const result=await runHelper({action:'sign',id:entry.id,handle:entry.handle,application:entry.application,publicKey:entry.publicKey,pin,challenge},root,runtime,signal,onTouch,undefined,undefined,card?'--rdp-card':undefined)
   if (result && 'pinRequired' in result && result.pinRequired) throw new FidoPinRequired()
   if (!result || !('signature' in result) || typeof result.signature!=='string') throw new Error('YubiKey 签名无效')
   const signature=Buffer.from(result.signature,'base64')
@@ -160,21 +202,58 @@ export async function signFido(entry:StoredResidentCredential, pin:string|undefi
   return signature
 }
 
-export async function matchFido(entries:StoredResidentCredential[],pin:string|undefined,root:string,runtime:string,signal:AbortSignal) {
+export async function signCard(entry:StoredResidentCredential,challenge:string,root:string,runtime:string,
+  signal:AbortSignal,requestPin:()=>Promise<string>,touch:()=>void,forcePin:boolean,remember:(entry:LoginReference)=>void) {
+  const {id,handle,publicKey,application,requiresPin}=entry
+  const digest=entry.remote?entry.credentialIdHash:id
+  let prompted=false
+  const result=await runHelper({action:'card-sign',entry:{id,handle,publicKey,application,requiresPin,digest},challenge,forcePin},
+    root,runtime,signal,touch,undefined,undefined,'--rdp-card',undefined,()=>{
+      prompted=true
+      return requestPin()
+    })
+  signal.throwIfAborted()
+  const signature=checkedLoginSignature(result,prompted||forcePin||!!requiresPin||!handle)
+  if(!handle && 'signature' in result && result.reference){
+    const ref=result.reference
+    if(!prompted || ref.application!==application || ref.publicKey!==publicKey || !ref.handle || ref.handle.length>1368 ||
+       (digest && digest!==ref.id) || createHash('sha256').update(Buffer.from(ref.handle,'base64')).digest('hex')!==ref.id)
+      throw new Error('共享读卡器返回的凭据无效')
+    remember({id:ref.id,handle:ref.handle,publicKey,application,requiresPin:ref.requiresPin})
+  }
+  return signature
+}
+
+export async function matchFido(entries:StoredResidentCredential[],pin:string|undefined,root:string,runtime:string,signal:AbortSignal,card=false):Promise<StoredResidentCredential> {
+  if(card && entries.some(entry=>!entry.handle)){
+    const candidates=entries.map(({application,publicKey,remote,id,credentialIdHash})=>({
+      application,publicKey,digest:remote?credentialIdHash:id
+    }))
+    const result=await runHelper({action:'resolve',candidates,pin},root,runtime,signal,()=>{},undefined,undefined,'--rdp-card')
+    if('pinRequired' in result)throw new FidoPinRequired()
+    const ref='reference' in result && result.reference
+    if(!ref || !ref.handle || !ref.publicKey || ref.handle.length>1368 ||
+       createHash('sha256').update(Buffer.from(ref.handle,'base64')).digest('hex')!==ref.id)
+      throw new Error('共享读卡器返回的凭据无效')
+    const index=candidates.findIndex(key=>key.application===ref.application && key.publicKey===ref.publicKey &&
+      (!key.digest||key.digest===ref.id))
+    if(index<0)throw new Error('当前 YubiKey 未匹配这台主机的登录钥匙')
+    return {...entries[index],id:ref.id,handle:ref.handle,requiresPin:ref.requiresPin}
+  }
   const candidates=entries.map(({id,handle,application,requiresPin,deviceSerial})=>({id,handle,application,requiresPin,deviceSerial}))
-  const result=await runHelper({action:'match',candidates,pin},root,runtime,signal,()=>{})
+  const result=await runHelper({action:'match',candidates,pin},root,runtime,signal,()=>{},undefined,undefined,card?'--rdp-card':undefined)
   if ('pinRequired' in result)throw new FidoPinRequired()
   const entry='matched' in result && entries.find(item=>item.id===result.matched)
   if(!entry)throw new Error('当前 YubiKey 未匹配这台主机的登录钥匙')
   return entry
 }
 
-export async function waitForFido(root:string,runtime:string,signal:AbortSignal) {
-  const result=await runHelper({action:'detect'},root,runtime,signal,()=>{})
+export async function waitForFido(root:string,runtime:string,signal:AbortSignal,card=false) {
+  const result=await runHelper({action:'detect'},root,runtime,signal,()=>{},undefined,undefined,card?'--rdp-card':undefined)
   if (!result || !('deviceReady' in result) || !result.deviceReady) throw new Error('未检测到 YubiKey')
 }
 
-// Console operations use the Windows service client. An approved PC/SC touch
+// Console operations use the Windows service client. Shared PC/SC access
 // runs without elevation inside its RDP session, never in the service.
 function resolveHelper(root: string, runtime: string) {
   const windows = process.platform === 'win32'
@@ -198,12 +277,18 @@ function resolveHelper(root: string, runtime: string) {
   return { executable, args: ['-I', '-B', join(root, 'credentials.py')], service: false }
 }
 
-function parseDeviceList(line: string): number[] | undefined {
+function parseDeviceList(line: string): {serials:number[];devices?:FidoDevice[]} | undefined {
   try {
-    const { serials } = JSON.parse(line)
+    const packet=JSON.parse(line)
+    const devices:FidoDevice[]|undefined=packet.devices
+    if(devices!==undefined&&(!Array.isArray(devices)||devices.some(d=>!d||typeof d.pinSet!=='boolean'||
+       !Number.isInteger(d.minimum)||d.minimum<4||d.minimum>63||
+       (d.ready!==undefined&&(d.ready!==true||!d.pinSet)))||
+       devices.filter(d=>d.ready).length>1))return
+    const serials=devices?devices.map(d=>d.serial):packet.serials
     if (Array.isArray(serials) && serials.length > 0 &&
         serials.every(n => Number.isSafeInteger(n) && n > 0) &&
-        new Set(serials).size === serials.length) return serials
+        new Set(serials).size === serials.length) return {serials,devices}
   } catch {
     // Invalid device lists terminate this request without exposing helper output.
   }
@@ -211,11 +296,15 @@ function parseDeviceList(line: string): number[] | undefined {
 
 let hardwareBusy = false
 async function runHelper(request: object, root: string, runtime: string, signal: AbortSignal,
-  onTouch: () => void, onProgress?: DiscoveryProgress, onPin?: PinPrompt, channel?:'--rdp-login'|'--rdp-touch', onMatch?:(index:number)=>Promise<void>): Promise<HelperReply> {
+  onTouch: () => void, onProgress?: DiscoveryProgress, onPin?: PinPrompt, channel?:'--rdp-login'|'--rdp-card', onMatch?:(index:number)=>Promise<void>,
+  cardPin?:()=>Promise<string>): Promise<HelperReply> {
+  const card=channel==='--rdp-card'
+  // Management was just routed by the caller. A login or sudo operation
+  // can reach this point much later, e.g. after waiting for a PIN.
+  if(card && !onPin && await fidoMode(root,runtime,signal)!=='card')throw new Error(modeChanged)
   if (hardwareBusy) throw new Error('另一项 YubiKey 操作正在进行，请在完成后重试')
-  const card=channel==='--rdp-touch'
   const { executable, args, service } = card ?
-    {executable:join(runtime,'Scripts','python.exe'),args:['-I','-B',join(root,'credentials.py'),'--rdp-touch'],service:false} :
+    {executable:join(runtime,'Scripts','python.exe'),args:['-I','-B',join(root,'credentials.py'),'--rdp-card'],service:false} :
     resolveHelper(root, runtime)
   signal.throwIfAborted()
   hardwareBusy = true
@@ -226,12 +315,12 @@ async function runHelper(request: object, root: string, runtime: string, signal:
   try {
     return await new Promise<HelperReply>((resolve, reject) => {
       const child = execFile(executable, channel && !card?[channel]:args, {
-        signal:relay?.signal??signal, timeout: relay?96000:onPin ? 180000 : 90000, killSignal: 'SIGKILL',
+        signal:relay?.signal??signal, timeout: relay?96000:(onPin||onProgress) ? 180000 : 90000, killSignal: 'SIGKILL',
         maxBuffer: 512 * 1024, encoding: 'utf8', windowsHide: true,
       }, (error, stdout, stderr) => {
         if (signal.aborted) return reject(new Error('已取消 YubiKey 操作'))
         if (error) {
-          if(channel) return reject(new Error('远程登录组件不可用，请更新两端 TermDesk 并重连 RDP'))
+          if(channel && !card) return reject(new Error('远程登录组件不可用，请更新两端 TermDesk 并重连 RDP'))
           if (service && !error.killed) {
             return reject(new Error('TermDesk YubiKey 服务连接失败，请检查服务是否运行，并在本机已解锁的 Windows 桌面重试。'))
           }
@@ -243,7 +332,6 @@ async function runHelper(request: object, root: string, runtime: string, signal:
         try {
           // Device list updates precede the final, unterminated result.
           const reply = JSON.parse(stdout.slice(stdout.lastIndexOf('\n') + 1))
-          if(channel==='--rdp-touch' && reply.error)throw new Error('智能卡触摸未完成，请检查共享或改用 客户端授权')
           if(relay && reply.error)throw new Error(loginChannelErrors.get(reply.error) ?? loginChannelErrors.get('rdp-login-unavailable'))
           if (service && reply.error === 'rdp-local-only') throw new Error(rdpLocalOnly)
           if (service && reply.error === 'rdp-public-unavailable') throw new Error('当前远程桌面没有公钥通道。请确认客户端支持公钥转发，更新两端的 TermDesk 并重新连接。')
@@ -254,11 +342,19 @@ async function runHelper(request: object, root: string, runtime: string, signal:
         } catch (e) { reject(e) }
       })
 
-      let waitingForPin=false
+      let waitingForPin=false, cardPinRequested=false
       createInterface({input: child.stderr!}).on('line', line => {
         if (signal.aborted) return
         // A late progress event on stderr must not hide a PIN form from stdout.
-        if (line === 'touch' && !waitingForPin) onTouch()
+        if (line==='card-pin' && card && cardPin && !cardPinRequested) {
+          waitingForPin=cardPinRequested=true
+          void cardPin().then(async pin=>{
+            if(await queryMode(root,runtime,signal)!=='card')throw new Error(modeChanged)
+            signal.throwIfAborted()
+            waitingForPin=false
+            send({pin},true)
+          }).catch(error=>{child.kill('SIGKILL');reject(error)})
+        } else if (line === 'touch' && !waitingForPin) onTouch()
         else if (service && line === 'rdp-public') onProgress?.(line)
         else if (line === 'connecting' || line === 'waiting' || line === 'reading' || line === 'pcsc' || line === 'hid') {
           onProgress?.(line)
@@ -292,9 +388,10 @@ async function runHelper(request: object, root: string, runtime: string, signal:
         // stdout is private to this invocation. Never log the serial or the PIN.
         let current: number[] | undefined
         createInterface({input: child.stdout!}).on('line', line => {
-          if (signal.aborted || !input.writable || !line.startsWith('{"serials":')) return
-          const serials = parseDeviceList(line)
-          if (!serials) { child.kill('SIGKILL'); return }
+          if (signal.aborted || !input.writable || !(line.startsWith('{"serials":')||line.startsWith('{"devices":'))) return
+          const list = parseDeviceList(line)
+          if (!list) { child.kill('SIGKILL'); return }
+          const {serials,devices}=list
           current = serials
           waitingForPin=true
           probe ??= setInterval(() => {
@@ -305,11 +402,13 @@ async function runHelper(request: object, root: string, runtime: string, signal:
             current = undefined
             waitingForPin=false
             clearInterval(probe)
-            send(fields, !onMatch)
-          })
+            probe=undefined
+            const intermediate=fields.action==='create'&&(fields.step==='setup'||fields.step==='discard')
+            send(fields, !onMatch&&!intermediate)
+          },devices)
         })
       }
-      send(request, !onPin && !onMatch)
+      send(request, !onPin && !onMatch && !cardPin)
       if(relay){
         // Give the current-session bridge time to withdraw its Mac prompt on EOF.
         stopRelay=()=>{

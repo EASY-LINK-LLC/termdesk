@@ -3,7 +3,7 @@ import { notify } from '../../tips'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { dockerEngineVersion, softwareNames, type SoftwareCatalog, type SoftwareChoice, type SoftwareId } from '../../../../shared/software'
 import type { OpsResponse } from '../../../../shared/operations'
-import { terminalRootRequired } from '../../../../shared/ssh'
+import { ROOT_SESSION_REQUIRED } from '../../../../shared/linuxAccount'
 import RootSessionNotice from '../RootSessionNotice.vue'
 import { read, errorText } from './client'
 import ToolHeader from './ToolHeader.vue'
@@ -16,7 +16,8 @@ import Select from '../ui/Select.vue'
 import Button from '../ui/Button.vue'
 
 const props=defineProps<{session:string;product:SoftwareId;visible:boolean;backLabel:string;inventory?:OpsResponse['softwareInventory'];inventoryError:string}>()
-const emit=defineEmits<{back:[];terminal:[];refresh:[];configFile:[path:string]}>()
+const emit=defineEmits<{back:[];refresh:[];configFile:[path:string]}>()
+const removalCommand=ref('')
 const configOpen=ref(false),removeOpen=ref(false),removal=ref<string[]>([])
 const installed=computed(()=>props.inventory?.products[props.product]??{})
 const versionsOpen=ref(false)
@@ -57,7 +58,6 @@ async function install(){
       installOutput.value=(installOutput.value+event.text).slice(-8192)
   })
   try{
-    emit('terminal')
     await read(props.session,'softwareInstall',{product:props.product,manager,choice:{...choice,packages:{...choice.packages}}})
     if(disposed)return
     versionsOpen.value=false
@@ -68,22 +68,26 @@ async function install(){
 }
 function submissionError(e:unknown){
   const text=errorText(e)
-  if(text===terminalRootRequired)emit('refresh')
+  if(text===ROOT_SESSION_REQUIRED)emit('refresh')
   else notify(text,'error')
 }
 function reviewRemoval(){
+  removalCommand.value=''
   removal.value=Object.keys(installed.value)
   removeOpen.value=true
 }
-async function remove(){
+async function copyRemovalCommand(){
+  if(!removalCommand.value)return
+  try{await navigator.clipboard.writeText(removalCommand.value);notify('已复制卸载命令')}
+  catch{notify('复制失败，请手动选择命令复制','error')}
+}
+async function prepareRemoval(){
   if(!props.inventory?.terminalRoot||!removal.value.length||submitting.value)return
   const packages=Object.fromEntries(removal.value.map(name=>[name,installed.value[name]]))
   submitting.value=true;error.value=''
-  removeOpen.value=false
   try{
-    await read(props.session,'softwareRemove',{product:props.product,manager:props.inventory.manager,packages})
-    notify('已提交卸载。请在终端核对包管理器列出的变更，结束后刷新。','info')
-    emit('terminal')
+    const result=await read(props.session,'softwareRemove',{product:props.product,manager:props.inventory.manager,packages})
+    if(!disposed && removeOpen.value)removalCommand.value=result.command
   }catch(e){submissionError(e)}
   finally{submitting.value=false}
 }
@@ -111,7 +115,7 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
   <ToolHeader :title="softwareNames[product]" :back-label="versionsOpen?'返回管理页':backLabel" refresh-label="刷新软件版本" :refreshing="loading" :busy="submitting" @back="versionsOpen?versionsOpen=false:emit('back')" @refresh="emit('refresh');refresh()"/>
   <div class="software-form">
     <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
-    <p v-else-if="inventory?.terminalRoot===null" class="op-note">请回到空闲终端后刷新权限。</p>
+
     <div v-if="product!=='docker'||Object.keys(installed).length" class="software-actions"><Button v-if="product!=='docker'" size="sm" @click="configOpen=true">生成配置</Button><Button v-if="Object.keys(installed).length" size="sm" :disabled="submitting||!inventory?.terminalRoot" @click="reviewRemoval">卸载…</Button></div>
     <p v-if="product==='docker'" class="op-note">包含 Docker Compose 插件</p>
     <p v-if="loading" class="op-note" role="status">正在同步官方软件源并查询版本…</p>
@@ -135,14 +139,16 @@ watch([()=>props.product,()=>props.session,needsCatalog],([,,needed])=>{
   </template>
   <NginxConfigDialog v-if="visible&&configOpen&&product==='nginx'" :session="session" @close="configOpen=false"/>
   <SoftwareConfig v-else-if="visible&&configOpen" :key="session" :session="session" :root="inventory?.terminalRoot" :product="product" @close="configOpen=false"/>
-  <Dialog :open="visible&&removeOpen" :title="'卸载 '+softwareNames[product]" description="选择要卸载的软件包。运行中的服务可能停止，包管理器会在终端列出受影响的依赖。" @update:open="removeOpen=false">
-    <div class="software-remove"><label v-for="(version,name) in installed" :key="name"><input v-model="removal" type="checkbox" :value="name"/><span>{{name}}</span><code>{{version}}</code></label></div>
-    <template #footer><Button @click="removeOpen=false">取消</Button><Button variant="destructive" :disabled="!inventory?.terminalRoot||!removal.length||submitting" @click="remove">确认卸载</Button></template>
+  <Dialog :open="visible&&removeOpen" :title="'卸载 '+softwareNames[product]" description="仅生成命令。执行卸载前请核对软件包和依赖，相关服务可能停止。" @update:open="removeOpen=false">
+    <p v-if="removalCommand">请核对目标主机和软件包，自行执行以下命令。完成后刷新列表。</p>
+    <code v-if="removalCommand" class="removal-command">{{removalCommand}}</code>
+    <div v-else class="software-remove"><label v-for="(version,name) in installed" :key="name"><input v-model="removal" :disabled="submitting" type="checkbox" :value="name"/><span>{{name}}</span><code>{{version}}</code></label></div>
+    <template #footer><Button @click="removeOpen=false">{{removalCommand?'关闭':'取消'}}</Button><Button v-if="!removalCommand" :disabled="!inventory?.terminalRoot||!removal.length||submitting" @click="prepareRemoval">生成卸载命令</Button><Button v-else @click="copyRemovalCommand">复制命令</Button></template>
   </Dialog>
 </template>
 
 <style scoped>
-.software-actions,.software-remove label{display:flex;align-items:center;gap:8px}.software-remove label{padding:6px 0;overflow-wrap:anywhere}.software-remove code{margin-left:auto}.software-form{display:grid;gap:12px}
+.removal-command{display:block;overflow-wrap:anywhere;user-select:all}.software-actions,.software-remove label{display:flex;align-items:center;gap:8px}.software-remove label{padding:6px 0;overflow-wrap:anywhere}.software-remove code{margin-left:auto}.software-form{display:grid;gap:12px}
 .software-form label{display:grid;gap:6px}
 .software-form h3{margin:0 0 6px}
 .software-form .op-note,.software-form .op-actions{margin:0}

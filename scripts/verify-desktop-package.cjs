@@ -1,4 +1,5 @@
 const { extractFile, listPackage } = require('@electron/asar')
+const { createHash } = require('node:crypto')
 const { join } = require('node:path')
 const { statSync, readFileSync } = require('node:fs')
 const packWindowsFido = require('./pack-windows-fido.cjs')
@@ -14,6 +15,13 @@ module.exports = async function verifyDesktopPackage(context) {
   // ASAR splits internal directories using the build host's path separator.
   const archive = join(resources, 'app.asar')
   const main = extractFile(archive, join('out', 'main', 'index.js'))
+  const root = context.packager.projectDir
+  const signer = join(resources, 'security', windows ? 'termdesk-team.exe' : 'termdesk-team')
+  const targetHash = JSON.parse(readFileSync(join(root, 'src/main/team/signer-resources.json'), 'utf8'))[windows ? 'win32-x64' : 'darwin-arm64']
+  if (createHash('sha256').update(readFileSync(signer)).digest('hex') !== targetHash || !main.includes(targetHash))
+    throw new Error('团队签署组件与本次主进程不匹配，请重新构建签署组件及桌面。')
+  if (!readFileSync(join(resources, 'rdp', 'guacamole-common-js-LICENSE')).equals(readFileSync(join(root, 'node_modules/guacamole-common-js/LICENSE'))))
+    throw new Error('团队桌面协议组件许可文件与本地依赖不匹配。')
   // Vitest can synthesize CommonJS named exports that native ESM cannot link.
   // Check the final main-process imports before producing either installer.
   const ssh2 = await import('ssh2')
@@ -41,7 +49,6 @@ module.exports = async function verifyDesktopPackage(context) {
   }
   if (!windows) return
   if (!main.includes('termdesk-yubikey.exe')) throw new Error('Windows 主进程未接入 YubiKey 服务。')
-  const root = context.packager.projectDir
   for (const [source, name] of [
     ['native/windows/out/termdesk-rdp-host.exe', 'termdesk-rdp-host.exe'],
     ['file-plugin/TermDeskFiles.exe', 'TermDeskFiles.exe']

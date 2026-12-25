@@ -56,7 +56,7 @@ func (s *service) operation(c *connection, ch string, p params) (any, error) {
 		}
 		return nil, nil
 	}
-	if ch == "ssh:create-account" || ch == "ssh:retry-account-key" || ch == "ssh:operation" || ch == "ssh:terminal-account-root" || ch == "ssh:root-policy" || ch == "ssh:list-linux-users" || ch == "ssh:remove-linux-user" || ch == "ssh:configure-login-account" || ch == "ssh:enable-account-su" {
+	if ch == "ssh:create-account" || ch == "ssh:retry-account-key" || ch == "ssh:operation" || ch == "ssh:root-policy" || ch == "ssh:list-linux-users" || ch == "ssh:remove-linux-user" || ch == "ssh:configure-login-account" || ch == "ssh:enable-account-su" {
 		if c.mode != "terminal" {
 			return nil, errors.New("请先连接 SSH 终端")
 		}

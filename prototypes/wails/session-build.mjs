@@ -27,11 +27,14 @@ export function sessionModules(b,cwd){
  b.onResolve({filter:/^account-store$/},()=>({path:'account-store',namespace:'account'}))
  b.onLoad({filter:/.*/,namespace:'account'},()=>{
    const tree=parse('vault')
+   const fido=parse('fidoCredentials')
+   const validate=fido.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='validateLoginGroup')
    const cls=tree.statements.find(n=>ts.isClassDeclaration(n)&&n.name.text==='Vault')
    const names=['accountPublicKeys','hardware','saveRotatedRoot','saveSshPort']
    const imports=tree.statements.filter(n=>ts.isImportDeclaration(n)&&['./hostEndpoint','../shared/model','./hostRootPasswords','../shared/vault'].includes(n.moduleSpecifier.text))
    const account=tree.statements.find(n=>ts.isVariableStatement(n)&&n.declarationList.declarations[0].name.text==='account')
    return {loader:'ts',resolveDir:main,contents:imports.map(n=>n.getText(tree)).join('\n')+'\n'+account.getText(tree)+`
+     ${validate.getText(fido)}
      export class AccountStore{
        serial(fn){return fn()}
        database={
@@ -48,19 +51,20 @@ export function sessionModules(b,cwd){
  b.onLoad({filter:/.*/,namespace:'actions'},()=>{
    const tree=parse('ssh')
    const cls=tree.statements.find(n=>ts.isClassDeclaration(n)&&n.name.text==='SshSessions')
-   const methods=['operation','checkOperationTarget','checkTerminalRevision','supervisorRows','listLinuxUsers','removeLinuxUser','configureLoginAccount','runElevatedAccount','rootLoginPolicy','terminalAccountRoot','enableAccountSu','createAccount','runTerminalMigration','retryAccountKey']
+   const methods=['operation','withRootTerminal','checkOperationTarget','checkTerminalRevision','supervisorRows','listLinuxUsers','removeLinuxUser','configureLoginAccount','runElevatedAccount','rootLoginPolicy','enableAccountSu','createAccount','runTerminalMigration','retryAccountKey']
    const members=methods.map(name=>cls.members.find(n=>n.name?.text===name).getText(tree))
    const imports=tree.statements.filter(n=>ts.isImportDeclaration(n)&&!n.importClause?.isTypeOnly&&
-     ['./operations','./terminalAccount','./linuxAccount','./firewallActivation','./terminalFirewall','./softwareInstall','./rootLoginPolicy','../shared/ssh','node:crypto'].includes(n.moduleSpecifier.text))
+     ['./operations','./terminalOperations','./terminalAccount','./linuxAccount','./firewallActivation','./softwareInstall','./rootLoginPolicy','../shared/ssh','../shared/linuxAccount','node:crypto'].includes(n.moduleSpecifier.text))
    const contents=imports.map(node=>node.getText(tree)).join('\n')+ `
    import {program} from './managedLog'
    const followManagedLog=(_client,source)=>sessionFollow(program,JSON.stringify(source))
+   const accountNamespace=(_session,user)=>sessionNamespace(user)
    const sudoNamespace=(_hostKey,user)=>sessionNamespace(user)
    export class SessionActions {
      constructor(private session:any){}
      get(){return this.session}
+     setInputLock(_session,value){sessionInputLock(value)}
      emit(event){sessionEvent(JSON.stringify(event))}
-     write(_id,value){this.session.channel.write(value)}
      async accountSession(){
        const foreground=await this.checkOperationTarget(this.session)
        return {client:this.session.client,foreground,operations:this.session.accounts}

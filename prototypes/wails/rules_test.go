@@ -32,7 +32,7 @@ func TestRules(t *testing.T) {
 }
 
 func TestAccountReaders(t *testing.T) {
-	for _, op := range []string{"ssh:is-root-session", "ssh:list-linux-users", "ssh:terminal-account-root", "ssh:initialization-used", "ssh:root-policy"} {
+	for _, op := range []string{"ssh:is-root-session", "ssh:list-linux-users", "ssh:initialization-used", "ssh:root-policy"} {
 		t.Run(op, func(t *testing.T) {
 			calls := 0
 			_, err := evaluate("sessionRules", object{"action": op}, func(vm *goja.Runtime) error {
@@ -65,7 +65,9 @@ func TestOriginalOperations(t *testing.T) {
 		{"performance", "1000", `{"data":{"cpu":1}}`, true},
 		{"softwareInventory", "0", `{"data":{"databases":{}}}`, true},
 		{"serviceAction", "1000", "", false},
-		{"performance", "nested-ssh", "", false},
+		{"performance", "nested-ssh", `{"data":{"cpu":1}}`, true},
+		{"firewall", "nested-ssh", "", false},
+		{"softwareInventory", "nested-ssh", "", false},
 	} {
 		t.Run(tc.kind+tc.uid, func(t *testing.T) {
 			calls := 0
@@ -96,12 +98,15 @@ func TestOriginalAccountMaintenance(t *testing.T) {
 	input := object{"username": "fixture", "mode": "maintenance", "sudo": false, "rootPolicy": "yes"}
 	for _, verified := range []bool{false, true} {
 		operations := 0
-		_, err := evaluate("sessionRules", object{"action": "actions", "actionName": "ssh:create-account", "kind": "account", "host": host, "verified": verified, "params": []any{input}}, func(vm *goja.Runtime) error {
+		_, err := evaluate("sessionRules", object{"action": "actions", "actionName": "ssh:create-account", "kind": "account", "host": host, "params": []any{input}}, func(vm *goja.Runtime) error {
 			vm.Set("sessionCheck", func() {})
 			vm.Set("sessionStatus", func() string { return `{"state":"connected","revision":0}` })
 			vm.Set("sessionNamespace", func(user string) string { return "termdesk-sudo-" + strings.Repeat("1", 64) })
 			return vm.Set("sessionRead", func(cmd, script string, limit, ms int) string {
 				operations++
+				if !verified {
+					return `{"code":0,"output":"1000"}`
+				}
 				output := "0"
 				if operations >= 3 {
 					output = "yes"
@@ -117,37 +122,56 @@ func TestOriginalAccountMaintenance(t *testing.T) {
 
 func TestTerminalTool(t *testing.T) {
 	calls := 0
-	s := &service{key: randomBytes(32)}
-	c := &connection{s: s, ctx: context.Background(), state: "connected"}
-	c.line = "# "
-	raw, err := evaluate("sessionRules", object{"action": "actions", "actionName": "ssh:operation", "kind": "directories", "input": object{"path": "/tmp"}, "host": object{"username": "fixture"}}, func(vm *goja.Runtime) error {
+	_, err := evaluate("sessionRules", object{"action": "actions", "actionName": "ssh:operation", "kind": "directories", "input": object{"path": "/tmp"}, "host": object{"username": "fixture"}}, func(vm *goja.Runtime) error {
+		vm.Set("sessionCheck", func() {})
+		vm.Set("sessionStatus", func() string { return `{"state":"connected","revision":0}` })
+		return vm.Set("sessionExec", func() string {
+			calls++
+			return string(encode(object{"code": 0, "output": `{"error":"Permission denied"}`}))
+		})
+	})
+	if err == nil || calls != 1 {
+		t.Fatal("unexpected scan fallback", calls, err)
+	}
+}
+
+func TestElevatedTerminalLock(t *testing.T) {
+	c := &connection{s: &service{}, ctx: context.Background(), state: "connected"}
+	c.line = "root# "
+	locked := false
+	writes := 0
+	raw, err := evaluate("sessionRules", object{"action": "actions", "actionName": "ssh:operation", "kind": "setZoneTarget", "input": object{"zone": "public", "target": "DROP", "previous": "default", "confirmReload": true}, "host": object{"username": "fixture"}}, func(vm *goja.Runtime) error {
 		if err := c.actionVM(vm, c.ctx, 0, &job{}); err != nil {
 			return err
 		}
-		vm.Set("sessionRead", func(cmd, script string, limit, ms int) string {
-			answer := "0"
-			if strings.Contains(cmd, "mktemp") {
-				answer = "/tmp/termdesk-account.000000000000"
+		vm.Set("sessionInputLock", func(value bool) {
+			if locked == value {
+				t.Fatal("unexpected lock transition")
 			}
-			return string(encode(object{"code": 0, "output": answer}))
+			locked = value
+		})
+		vm.Set("sessionRead", func(cmd, script string) string {
+			output := "0"
+			if strings.Contains(cmd, "mktemp") {
+				output = "/tmp/termdesk-op.0123456789ab"
+			}
+			if strings.Contains(cmd, "SSH_CONNECTION") {
+				output = "192.0.2.1 1111 192.0.2.2 22"
+			}
+			return string(encode(object{"code": 0, "output": output}))
 		})
 		return vm.Set("sessionTerminal", func(cmd string, ms int, ready func(), step func(string) string) {
-			calls++
+			writes++
 			marker := regexp.MustCompile("TD_[a-f0-9]{32}").FindString(cmd)
-			if marker == "" {
-				t.Fatal("missing marker")
+			if !locked || marker == "" || ms <= 0 || strings.Contains(cmd, "DROP") {
+				t.Fatal("unsafe dispatch")
 			}
 			ready()
-			text := "ignored echo\r\n" + marker + "\r\n" + marker + "|{\"data\":\"中文\"}\r\n" + marker + "|" + marker + ":0\r\n"
-			cut := strings.Index(text, "中") + 1
-			step(base64.StdEncoding.EncodeToString([]byte(text[:cut])))
-			reply := step(base64.StdEncoding.EncodeToString([]byte(text[cut:])))
-			if !strings.Contains(reply, `"done":true`) {
-				t.Fatal("marker not consumed")
-			}
+			reply := "\r\n" + marker + "\r\n" + marker + "|{\"data\":{\"target\":\"DROP\"}}\r\n" + marker + "|" + marker + ":0\r\nroot# "
+			step(base64.StdEncoding.EncodeToString([]byte(reply)))
 		})
 	})
-	if err != nil || calls != 1 || !bytes.Contains(raw, []byte("中文")) {
-		t.Fatal("terminal adapter", calls, err)
+	if err != nil || locked || writes != 1 || !bytes.Contains(raw, []byte("DROP")) {
+		t.Fatal("elevated operation", err, locked, writes)
 	}
 }

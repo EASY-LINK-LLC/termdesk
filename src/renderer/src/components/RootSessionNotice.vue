@@ -6,8 +6,8 @@ import { LockKeyhole } from '@lucide/vue'
   <div class="account-permission" role="status">
     <LockKeyhole aria-hidden="true"/>
     <div>
-      <strong>需要当前终端的 root 权限</strong>
-      <p>在当前终端执行 su，回到空白的 root 提示符后点击右上角刷新权限。</p>
+      <strong>需要当前终端具备 root 权限</strong>
+      <p>请在当前终端执行 su 或 sudo -i，回到空白的 root 提示符。</p>
     </div>
   </div>
 </template>

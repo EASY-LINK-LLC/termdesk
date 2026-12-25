@@ -49,6 +49,7 @@ try {
       onEvent:f=>{onEvent=f;return ()=>{}},
       cancelScan:async()=>{window.cancelled++;window.finishScan?.()},
       operation:async(id,kind,input)=>{
+  if(kind==='terminalStatus')return {restricted:false,root:false}
         if(kind==='mounts'){window.mountReads++;return structuredClone(window.disks)}
         if(kind==='directories'){
           window.scans.push(input.path)

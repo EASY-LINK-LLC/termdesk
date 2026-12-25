@@ -7,7 +7,7 @@ import {errorText} from './operations/client'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 import ActionTip from './ui/ActionTip.vue'
-import Input from './ui/Input.vue'
+import VmrackSearch from './VmrackSearch.vue'
 import Select from './ui/Select.vue'
 
 const props=defineProps<{api:VmrackApi;revision:string;account:string;initial?:PurchaseOrder}>()
@@ -96,7 +96,7 @@ onBeforeUnmount(()=>{listEpoch++;detailEpoch++})
   <section class="orders" aria-label="订单列表">
     <div class="tools">
       <form @submit.prevent="!invalid&&lookup(query.trim())">
-        <Input v-model="query" label="订单号" placeholder="输入购买订单号" inputmode="numeric" :aria-invalid="invalid"/>
+        <VmrackSearch v-model="query" label="订单号" placeholder="输入购买订单号" inputmode="numeric" :aria-invalid="invalid"/>
         <Button size="sm" type="submit" :disabled="looking||invalid||!query.trim()"><Search/>查询订单</Button>
         <small v-if="invalid" class="error">请输入 1 至 20 位有效订单号</small>
       </form>
@@ -157,9 +157,9 @@ header,.tools,footer,.empty{display:flex;align-items:center;gap:10px}
 header,.tools{justify-content:space-between;flex-wrap:wrap}
 header{margin-bottom:16px}
 .orders{background:var(--card);border:1px solid var(--toolbar-divider);border-radius:12px;overflow:hidden;font-size:13px}
-.tools,footer{padding:12px 16px}
-form{display:grid;grid-template-columns:minmax(154px,220px) auto;gap:6px 8px}
-form small{grid-column:1/-1}form :deep(input),form .button,footer :deep([role=combobox]){height:32px;min-height:32px;font-size:12px}
+.tools{padding:14px 16px}footer{padding:12px 16px}
+form{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;flex:1 1 430px;min-width:0}
+form small{flex-basis:100%}form .button,footer :deep([role=combobox]){height:32px;min-height:32px;font-size:12px}
 .tools>span,footer,th,dt{font-size:12px;color:var(--muted-foreground)}
 .scroll{overflow:auto}
 table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap;font-variant-numeric:tabular-nums}

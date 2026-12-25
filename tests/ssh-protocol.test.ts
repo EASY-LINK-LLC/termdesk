@@ -109,7 +109,7 @@ it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'loc
  ['terminal',true,'mac'],['terminal',true,'mac','standby'],['terminal',true,'mac','no-forward'],
  ['terminal',false,'mac'],['sftp',false,'mac'],['terminal',true,'mac','retry'],['sftp',true,'mac','retry'],
  ['sftp',true,'mac'],['terminal',false,'smartcard'],['sftp',false,'smartcard'],
- ['terminal',true,'mac','verify'],['terminal',false,'smartcard','verify'],['terminal',true,'mac','cancel'],['terminal',true,'mac','mismatch']
+ ['terminal',true,'mac','verify'],['terminal',true,'smartcard'],['sftp',true,'smartcard'],['terminal',true,'mac','cancel'],['terminal',true,'mac','mismatch']
  ] as const)('authenticates %s with verify-required=%s via %s %s',async(mode,requireUV,route,check?:string)=>{
  const [local,remote]=pair()
  const rp='ssh:integration-test', algorithm='sk-ssh-ed25519@openssh.com'
@@ -159,7 +159,7 @@ it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'loc
    return Buffer.concat([sign(null,Buffer.concat([hash(rp),flagsCounter,Buffer.from(challenge,'base64')]),user.privateKey),flagsCounter])
   }}
   const match=vi.fn(async()=>{expect(trusted).toBe(true);return selected})
-  if(route!=='local'){
+  if(route==='mac'){
    const loginIdentity:HardwareIdentity={
     publicKey:selected.publicKey,remoteRoute:route,remoteMessage:'远程授权',sign:async()=>{throw Error('local signing forbidden')},
     remoteLogin:async(request,data,signal,retry)=>{
@@ -250,12 +250,15 @@ it.each([['terminal',false,'local'],['sftp',false,'local'],['terminal',true,'loc
    if(mode==='sftp')expect(await sessions.getSftp(id)).toBeTruthy()
    return
   }
-  sessions.connect(id,{},undefined,{publicKey:'placeholder AAAA',select:match,sign:async()=>{throw Error('absent key')}})
+  // Shared reader signatures use the same interactive PIN and SSH agent
+  // as console devices. Only the client path above can request Mac approval.
+  sessions.connect(id,{},undefined,{publicKey:'placeholder AAAA',sudo:route==='smartcard',select:match,sign:async()=>{throw Error('absent key')}})
   await vi.waitFor(()=>expect(events.filter(e=>e.type==='state').at(-1)).toMatchObject({state:'connected'}),{timeout:2500})
   expect(match).toHaveBeenCalledTimes(1)
+  expect(forwarded).toBe(route==='smartcard'&&mode==='terminal')
   expect(accepted).toBe(true)
   const stages=events.filter(e=>e.type==='state').map(e=>e.message)
-  expect(stages).toContain('等待插入 YubiKey')
+  expect(stages.filter(s=>s.includes('插入'))).toEqual(['等待插入 YubiKey'])
   expect(stages.indexOf('等待触摸 YubiKey')).toBeGreaterThan(stages.indexOf('等待插入 YubiKey'))
   expect(pinAttempts).toEqual(requireUV?[undefined,'test-pin']:[undefined])
   expect(events.filter(e=>e.type==='fido-pin')).toHaveLength(requireUV?1:0)
@@ -320,4 +323,46 @@ it.each(['accepted','wrong-host','wrong-account','signed-login','software-login'
   else await expect(result).rejects.toThrow(mode==='wrong-host'?'指纹':mode==='key-disabled'?'不支持公钥':'未确认公钥')
   expect(signed).toBe(false)
  } finally {spy.mockRestore();local.destroy();remote.destroy();server.close()}
+})
+
+it.each(['terminal','sftp'] as const)('stops after the single software key is refused on the verified %s transport',async mode=>{
+ const [clientSocket,serverSocket]=pair()
+ const host=utils.generateKeyPairSync('ed25519')
+ const first=utils.generateKeyPairSync('ed25519')
+ const second=utils.generateKeyPairSync('ed25519',{cipher:'aes256-cbc',passphrase:'test',rounds:1})
+ const accepted=utils.parseKey(second.private,'test')
+ if(accepted instanceof Error)throw accepted
+ const offered:boolean[]=[]
+ const server=new Server({hostKeys:[host.private]},connection=>{
+  connection.on('error',()=>{}).on('authentication',ctx=>{
+   if(ctx.method!=='publickey'||ctx.username!=='test')return ctx.reject()
+   const match=ctx.key.data.equals(accepted.getPublicSSH())
+   if(!ctx.signature)offered.push(match)
+   if(match && (!ctx.signature||accepted.verify(ctx.blob!,ctx.signature,ctx.hashAlgo)===true))ctx.accept()
+   else ctx.reject(['publickey'])
+  })
+  connection.on('ready',()=>connection.on('session',accept=>{
+   const session=accept()
+   session.on('pty',ok=>ok?.()).on('shell',open=>open())
+  }))
+ })
+ server.injectSocket(serverSocket as Socket)
+ const events:SshEvent[]=[],verifyHost=vi.fn(async()=>true)
+ const stored:string[]=[]
+ const sessions=new SshSessions(event=>events.push(event),verifyHost,undefined,undefined,undefined,undefined,{
+  storeElevationKey:(_,pem)=>{stored.push(createHash('sha256').update(pem).digest('hex'))},
+  clearElevationKey:vi.fn(),assertUnlocked:vi.fn(),withElevationKey:vi.fn()
+ })
+ const id=sessions.create({id:'memory',name:'test',address:'192.0.2.1',port:22,username:'test',auth:'key',tags:[],group:'',favorite:false,note:''},mode)
+ const connect=Client.prototype.connect
+ const spy=vi.spyOn(Client.prototype,'connect').mockImplementation(function(this:Client,cfg:ConnectConfig){
+   return connect.call(this,{...cfg,sock:clientSocket})
+ })
+ try{
+  sessions.connect(id,{},Buffer.from(first.private))
+  await vi.waitFor(()=>expect(events.some(e=>e.type==='state'&&e.state==='error')).toBe(true),{timeout:3000})
+  expect(offered).toEqual([false])
+  expect(verifyHost).toHaveBeenCalledOnce()
+  expect(stored).toHaveLength(mode==='terminal'?1:0)
+ }finally{spy.mockRestore();sessions.closeAll();clientSocket.destroy();serverSocket.destroy();server.close()}
 })

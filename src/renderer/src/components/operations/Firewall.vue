@@ -4,7 +4,7 @@ import {computed,ref,useId,watch} from 'vue'
 import {LockKeyhole,Plus,RefreshCw,ShieldCheck} from '@lucide/vue'
 import {zoneTargets,isZoneTarget,type OpsInput,blocksCurrentSsh,listPort,templateTypeLabel,newRule,parseRule,ruleLabel,type FirewallRule,type FirewallTemplate,type OpsResponse} from '../../../../shared/operations'
 import RootSessionNotice from '../RootSessionNotice.vue'
-import { terminalRootRequired } from '../../../../shared/ssh'
+import { ROOT_SESSION_REQUIRED } from '../../../../shared/linuxAccount'
 import Button from '../ui/Button.vue'
 import Select from '../ui/Select.vue'
 import Dialog from '../ui/Dialog.vue'
@@ -13,15 +13,15 @@ import {firewallZones,firewalldRows,firewalldOutboundRows,templateRow,ufwRows} f
 import ListPortFields from './ListPortFields.vue'
 import RuleFields from './RuleFields.vue'
 import {read,errorText,readFirewallStatus} from './client'
-const props=defineProps<{visible:boolean;session:string;host:string;templates:FirewallTemplate[]}>()
+const props=defineProps<{shellRoot?:boolean;visible:boolean;session:string;host:string;templates:FirewallTemplate[]}>()
 const info=ref<OpsResponse['firewall']>(),error=ref(''),drafts=ref<FirewallRule[]>([])
 const templateOpen=ref(false)
 const templateForm=ref<HTMLDivElement>()
 const chosen=ref(''),editor=ref(false),review=ref(false),form=ref(newRule()),formError=ref(''),busy=ref(false),loading=ref(false)
-const needsRoot=computed(()=>info.value?.terminalOnly && info.value.active==null)
+const needsRoot=computed(()=>props.shellRoot===false || (info.value?.permissionDenied && info.value.active==null))
 const ruleFormId=useId()
 const managerLabel=computed(()=>info.value?.manager==='ufw'?'UFW':info.value?.manager ?? '—')
-const canReview=computed(()=>!busy.value && !loading.value && info.value?.active!=null)
+const canReview=computed(()=>!needsRoot.value && !busy.value && !loading.value && info.value?.active!=null)
 const direction=ref<'in'|'out'|'forward'>('in')
 const panelZone=ref(''), scope=ref(''), portText=ref(''), protocol=ref<FirewallRule['protocol']>('tcp')
 const zones=computed(()=>firewallZones(info.value?.zoneStatus || (info.value?.manager==='firewalld'?info.value.status:'' ) || ''))
@@ -87,7 +87,7 @@ function selectTarget(value:string) {
 }
 async function applyTarget() {
   const change=targetChange.value
-  if (!targetReview.value || busy.value || !change || !info.value?.active || info.value.terminalOnly) return
+  if (needsRoot.value || !targetReview.value || busy.value || !change || !info.value?.active || info.value.permissionDenied) return
   busy.value=true
   try {
     await read(props.session,'setZoneTarget',{...change})
@@ -101,10 +101,16 @@ async function applyTarget() {
     busy.value=false
   }
 }
+let revision=0
 async function refresh(){
+ const current=++revision
  loading.value=true
- try{info.value=await readFirewallStatus(props.session);error.value=''}
- catch(e){info.value=undefined;error.value=errorText(e)}finally{loading.value=false}
+ try{
+   const status=await readFirewallStatus(props.session,props.shellRoot)
+   if(current===revision){info.value=status;error.value=''}
+ }catch(e){
+   if(current===revision){info.value=undefined;error.value=errorText(e)}
+ }finally{if(current===revision)loading.value=false}
 }
 function stage(items:FirewallRule[]){
  const rules=items.map(parseRule)
@@ -141,9 +147,9 @@ async function apply(){
  if(!canReview.value||!review.value||!info.value||!drafts.value.length)return
  busy.value=true;error.value='';notify('正在应用防火墙规则…','info')
  try{
-   const enable=!info.value.active, useTerminal=!!info.value.terminalOnly
+   const enable=!info.value.active
    review.value=false
-   const result=await read(props.session,'apply',{enable,useTerminal,manager:info.value.manager,zone:info.value.zone,allowPolicyReload:needsReload.value,rules:drafts.value.map(r=>({...r}))})
+   const result=await read(props.session,'apply',{enable,manager:info.value.manager,zone:info.value.zone,allowPolicyReload:needsReload.value,rules:drafts.value.map(r=>({...r}))})
    drafts.value.splice(0,result.done)
    review.value=false
    await refresh()
@@ -152,11 +158,17 @@ async function apply(){
    else notify(summary)
  }catch(e){
    review.value=false;await refresh()
-   if(errorText(e)!==terminalRootRequired || !needsRoot.value)notify(errorText(e)+'。请核对远端规则后再试。','error')
+   if(errorText(e)!==ROOT_SESSION_REQUIRED || !needsRoot.value)notify(errorText(e)+'。请核对远端规则后再试。','error')
  }finally{busy.value=false}
 }
-watch(()=>props.visible,visible=>{
- if(visible && !busy.value && !loading.value)void refresh()
+watch([()=>props.visible,()=>props.shellRoot],([visible,root],[,previous])=>{
+ if(root!==previous){
+   revision++
+   info.value=undefined
+   error.value=''
+   review.value=targetReview.value=false
+ }
+ if(visible)void refresh()
 },{immediate:true})
 </script>
 <template>
@@ -170,7 +182,7 @@ watch(()=>props.visible,visible=>{
    <dl class="fw-facts">
      <div><dt>管理工具</dt><dd>{{managerLabel}}</dd></div>
      <div v-if="info?.zone"><dt>查看区域</dt><dd><Select v-if="zoneOptions.length>1" :model-value="zoneInfo?.name" :options="zoneOptions" label="查看区域及绑定网卡" @update:model-value="panelZone=$event"/><template v-else>{{zoneOptions[0]?.label || info.zone}}</template></dd></div>
-     <div v-if="defaults"><dt>{{info?.manager==='firewalld'?'区域策略':'默认策略'}}</dt><dd><Select v-if="info?.manager==='firewalld' && isZoneTarget(defaults)" :model-value="defaults" :options="targetOptions" label="区域策略" :disabled="busy||loading||!info.active||info.terminalOnly||!zoneInfo" @update:model-value="selectTarget"/><template v-else>{{defaults}}</template></dd></div>
+     <div v-if="defaults"><dt>{{info?.manager==='firewalld'?'区域策略':'默认策略'}}</dt><dd><Select v-if="info?.manager==='firewalld' && isZoneTarget(defaults)" :model-value="defaults" :options="targetOptions" label="区域策略" :disabled="busy||loading||needsRoot||!info.active||info.permissionDenied||!zoneInfo" @update:model-value="selectTarget"/><template v-else>{{defaults}}</template></dd></div>
    </dl>
    <div v-if="info" class="fw-connection"><LockKeyhole aria-hidden="true"/><span>当前 SSH 连接</span><code>{{info.peer}} → {{host}}:{{info.port}} / TCP</code></div>
  </div>

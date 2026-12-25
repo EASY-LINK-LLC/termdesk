@@ -9,7 +9,7 @@ import DropdownMenu from '../ui/DropdownMenu.vue'
 import { size, usage } from '../../../../shared/capacity'
 import { read, errorText } from './client'
 
-const props = defineProps<{ title?:string; session: string; visible: boolean; liveMounts?:OpsResponse['mounts'] }>()
+const props = defineProps<{ title?:string; summaryOnly?:boolean; session: string; visible: boolean; liveMounts?:OpsResponse['mounts'] }>()
 const emit = defineEmits<{ back:[]; directory: [path: string]; file: [path: string] }>()
 type Mount = OpsResponse['mounts'][number]
 const mounts = ref<Mount[]>([])
@@ -54,7 +54,7 @@ async function load() {
   finally { loading.value = false }
 }
 async function scan(target: string, nextTrail = trail.value, mount = activeMount.value) {
-  if (busy.value || !target) return
+  if (props.summaryOnly || busy.value || !target) return
   const origin = activeMount.value
   busy.value = true
   error.value = ''
@@ -77,7 +77,7 @@ async function scan(target: string, nextTrail = trail.value, mount = activeMount
   finally { busy.value = false }
 }
 function chooseMount(m: Mount) {
-  if (busy.value || loading.value) return
+  if (props.summaryOnly || busy.value || loading.value) return
   void scan(m.path, [], m.path)
 }
 function openInSftp() {
@@ -95,14 +95,14 @@ async function cancel() {
   catch (e) { if (!disposed) notify(errorText(e),'error') }
 }
 watch(() => props.visible, visible => { if (!visible && busy.value) void cancel() })
-onMounted(() => { if (!props.liveMounts) void load() })
+onMounted(() => { if (!props.summaryOnly && !props.liveMounts) void load() })
 onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
 </script>
 
 <template>
   <div class="disk-panel">
     <ToolHeader v-if="title" :title="title" refresh-label="刷新磁盘占用" :refreshing="loading || busy" @back="emit('back')" @refresh="load"/>
-    <button v-if="single" type="button" class="mount-card surface" :disabled="busy" :title="'扫描挂载点 '+single.path" @click="chooseMount(single)">
+    <component v-if="single" :is="summaryOnly?'div':'button'" class="mount-card surface" :disabled="busy" :title="summaryOnly?single.path:'扫描挂载点 '+single.path" @click="chooseMount(single)">
       <span class="card-top">
         <span class="drive-icon"><HardDrive /></span>
         <span class="mount-label"><small>挂载点</small><strong class="mono" :title="single.path">{{ single.path }}</strong></span>
@@ -110,24 +110,24 @@ onBeforeUnmount(() => { disposed = true; if (busy.value) void cancel() })
       </span>
       <span class="rail" aria-hidden="true"><i :class="{ high: usage(single) >= 85 }" :style="{width: usage(single)+'%'}" /></span>
       <span class="card-meta"><span>已用 <b>{{ size(single.used) }}</b> / {{ size(single.total) }}</span><span>inode 使用率 <b>{{ single.inodes }}%</b></span></span>
-    </button>
+    </component>
     <template v-else-if="mounts.length">
       <div class="mount-grid column-head"><span>挂载点</span><span>已用 / 总容量</span><span class="right">inode 使用率</span></div>
       <div class="mount-list surface" role="group" aria-label="挂载点">
-        <button v-for="m in mounts" :key="m.path" class="mount-grid mount-row" :aria-pressed="activeMount === m.path" :disabled="busy" @click="chooseMount(m)">
+        <component v-for="m in mounts" :key="m.path" :is="summaryOnly?'div':'button'" class="mount-grid mount-row" :aria-pressed="summaryOnly?undefined:activeMount === m.path" :disabled="busy" @click="chooseMount(m)">
           <span class="mount-name"><HardDrive /><strong class="mono" :title="m.path">{{ m.path }}</strong></span>
           <span class="volume">
             <span class="amount"><span>{{ size(m.used) }} / {{ size(m.total) }}</span><b>{{ usage(m).toFixed(1) }}%</b></span>
             <span class="rail" aria-hidden="true"><i :class="{high: usage(m) >= 85}" :style="{width: usage(m)+'%'}" /></span>
           </span>
           <span class="inode right"><span>inode </span>{{ m.inodes }}%</span>
-          <Check v-if="activeMount === m.path" class="check" />
-        </button>
+          <Check v-if="!summaryOnly && activeMount === m.path" class="check" />
+        </component>
       </div>
     </template>
     <p v-else-if="loading || !error" class="op-note">{{ loading ? '正在读取挂载点…' : '没有可扫描的挂载点' }}</p>
 
-    <template v-if="path">
+    <template v-if="path && !summaryOnly">
       <div class="disk-toolbar">
         <strong class="directory-path mono" :title="path"><Folder /><span>{{ path }}</span></strong>
         <Button v-if="trail.length" size="sm" class="up-button" aria-label="上一级" title="上一级" :disabled="busy" @click="scan(trail.at(-1)!,trail.slice(0,-1))"><CornerRightUp /><span>上一级</span></Button>

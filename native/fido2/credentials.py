@@ -239,11 +239,24 @@ def match_ssh(ctap, request, serial=None):
 def check_management(ctap):
     if not CredentialManagement.is_supported(ctap.info):
         raise UserError("此钥匙不支持列出驻留凭据")
+    if ctap.info.options.get("clientPin") is None:
+        raise UserError("此钥匙不支持 FIDO2 PIN")
     if not ctap.info.options.get("clientPin"):
-        raise UserError("请先在 Yubico Authenticator 中设置 FIDO2 PIN")
+        raise UserError("请先在「新增 FIDO2」中设置 PIN")
 
 
-def management_devices(devices):
+def pin_info(ctap, serial):
+    info = ctap.info
+    configured = info.options.get("clientPin")
+    if type(configured) is not bool:
+        raise UserError("此钥匙不支持 FIDO2 PIN")
+    minimum = getattr(info, "min_pin_length", None) or 4
+    if type(minimum) is not int or not 4 <= minimum <= 63:
+        raise UserError("无法确认 FIDO2 PIN 长度要求")
+    return {"serial": serial, "pinSet": configured, "minimum": minimum}
+
+
+def management_devices(devices, action="read"):
     # A single key may be visible via both PC/SC and HID. Prefer the first
     # usable connection and keep that handle for the entire operation.
     available = {}
@@ -255,7 +268,12 @@ def management_devices(devices):
                 raise UserError("无法读取 YubiKey 序列号，请检查设备接口后重新读取")
             if serial not in available:
                 ctap = Ctap2(device)
-                check_management(ctap)
+                if action == "create":
+                    pin_info(ctap, serial)
+                    if not CredentialManagement.is_supported(ctap.info) or "credProtect" not in ctap.info.extensions:
+                        raise UserError("此钥匙不支持受保护的 SSH 驻留凭据")
+                else:
+                    check_management(ctap)
                 available[serial] = (device, ctap)
         except UserError as error:
             failure = error
@@ -266,22 +284,48 @@ def management_devices(devices):
     return available
 
 
-def send_devices(available):
+def send_devices(available, action="read", ready=None):
     if not available:
         raise UserError("YubiKey 已断开，请重新插入后再试")
-    sys.stdout.buffer.write(json.dumps({"serials": sorted(available)}).encode("ascii") + b"\n")
+    if action == "create":
+        devices = [pin_info(available[s][1], s) for s in sorted(available)]
+        for item in devices:
+            if item["serial"] == ready:
+                item["ready"] = True
+        update = {"devices": devices}
+    else:
+        update = {"serials": sorted(available)}
+    sys.stdout.buffer.write(json.dumps(update).encode("ascii") + b"\n")
     sys.stdout.buffer.flush()
 
 
-def wait_for_pin(available):
+def setup_pin(device, ctap, serial, new):
+    state = pin_info(ctap, serial)
+    if state["pinSet"] or ctap.get_info().options.get("clientPin") is not False:
+        raise UserError("FIDO2 PIN 状态已变化，请重新读取钥匙")
+    if not isinstance(new, str) or len(new) < state["minimum"] or len(new.encode()) > 63 or "\0" in new:
+        raise UserError("新 PIN 不符合钥匙的长度要求")
+    ClientPin(ctap).set_pin(new)
+    # Ctap2.info is cached. Build a fresh view on the same open transport.
+    try:
+        refreshed = Ctap2(device)
+        if refreshed.info.options.get("clientPin") is True:
+            return refreshed
+    except Exception:
+        pass
+    raise UserError("PIN 已提交，未确认设备状态。请重新读取钥匙，勿重复设置")
+
+
+def wait_for_pin(available, action="read"):
     """Only authenticate the exact device chosen in this prompt."""
-    send_devices(available)
+    send_devices(available, action)
+    ready = pending = None
     while True:
         line = sys.stdin.buffer.readline()
         if not line:
             raise UserError("已取消 YubiKey 操作")
         fields = json.loads(line)
-        if fields.get("check"):
+        if fields == {"check": True}:
             before = len(available)
             for serial, (_, ctap) in list(available.items()):
                 try:
@@ -289,11 +333,20 @@ def wait_for_pin(available):
                 except Exception:
                     del available[serial]
             if len(available) != before:
-                send_devices(available)
+                if ready not in available:
+                    ready = pending = None
+                send_devices(available, action, ready)
             continue
         serial = fields.get("serial")
         if type(serial) is not int or serial not in available:
             raise UserError("所选 YubiKey 已不可用，请重新读取钥匙")
+        step = fields.get("step")
+        if ready is not None and (serial != ready or step not in ("continue", "discard")):
+            raise UserError("请重新选择 YubiKey")
+        if step == "discard" and ready == serial:
+            ready = pending = None
+            send_devices(available, action)
+            continue
         device, ctap = available[serial]
         try:
             if device_serial(device) != serial:
@@ -302,6 +355,24 @@ def wait_for_pin(available):
             raise
         except Exception:
             raise UserError("YubiKey 已断开，请重新插入后再试")
+        if action == "create" and step == "setup":
+            ctap = setup_pin(device, ctap, serial, fields.get("newPin"))
+            available[serial] = (device, ctap)
+            # Only this worker and this handle can finish the second step.
+            ready, pending = serial, fields.pop("newPin")
+            send_devices(available, action, ready)
+            del fields, line
+            continue
+        if step == "continue" and action == "create" and ready == serial:
+            fields["pin"] = pending
+        elif step is not None:
+            raise UserError("PIN 设置步骤已失效，请重新读取钥匙")
+        if action == "create":
+            if not pin_info(ctap, serial)["pinSet"] or ctap.get_info().options.get("clientPin") is not True:
+                raise UserError("请先设置 FIDO2 PIN")
+            if any(not isinstance(fields.get(k), str) or len(fields[k].encode()) > 64
+                   for k in ("name", "username")) or not fields["username"].strip():
+                raise UserError("请输入账号，名称与账号各最多 64 字节")
         return ctap, serial, fields
 
 
@@ -423,7 +494,7 @@ def manage(ctap, request, serial=None):
         raise UserError("凭据已创建，请重新读取 YubiKey 查看")
 
 
-def open_devices(stack, multiple=False):
+def open_devices(stack, multiple=False, redirected=False):
     if sys.platform == "win32":
         # Isolated Python (-I) excludes the script directory from sys.path.
         import runpy
@@ -436,7 +507,7 @@ def open_devices(stack, multiple=False):
                 print(stage, file=sys.stderr, flush=True)
                 last = stage
 
-        return module["open_windows_devices"](stack, progress, UserError, multiple)
+        return module["open_windows_devices"](stack, progress, UserError, multiple, redirected=redirected)
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
         devices = []
@@ -454,32 +525,65 @@ def open_devices(stack, multiple=False):
     raise UserError("未检测到可用的 YubiKey，请检查连接和 FIDO2 接口")
 
 
-def card_login(stack, request):
-    if sys.platform != "win32" or set(request) != {"action", "publicKey", "application", "id", "handle", "challenge"} or request["action"] != "card-login":
-        raise UserError("智能卡登录请求无效")
-    import runpy
-    module = runpy.run_path(os.path.join(os.path.dirname(__file__), "windows_reader.py"))
-    return sign_ssh(Ctap2(module["open_redirected_card"](stack, UserError)), request)
+def resolve_card_key(ctap, request):
+    # Older authorized reads stored only the public key and (optionally)
+    # the credential ID digest. Resolve just the selected SSH identity.
+    if not request.get("pin"):
+        return {"pinRequired": True}
+    snapshot = manage(ctap, {"action": "read", "pin": request["pin"]})
+    by_key = {entry["publicKey"]: entry for entry in snapshot["entries"] if entry.get("handle")}
+    for item in request["candidates"]:
+        entry = by_key.get(item["publicKey"])
+        if (entry and item["application"] == entry["application"]
+                and (not item.get("digest") or item["digest"] == entry["id"])):
+            return {"reference": entry}
+    raise NoMatchingCredential()
+
+
+def sign_card(ctap, request):
+    """Resolve a public-only entry and sign on the same redirected connection."""
+    entry = request["entry"]
+    if entry.get("handle") and not request.get("forcePin") and not entry.get("requiresPin"):
+        result = sign_ssh(ctap, {**entry, "challenge": request["challenge"]})
+        if not result.get("pinRequired"):
+            return result
+    print("card-pin", file=sys.stderr, flush=True)
+    pin = json.loads(sys.stdin.buffer.readline())["pin"]
+    if not isinstance(pin, str) or not 0 < len(pin.encode()) <= 63:
+        raise UserError("请输入有效的 FIDO2 PIN")
+    resolve = not entry.get("handle")
+    if resolve:
+        entry = resolve_card_key(ctap, {"pin": pin, "candidates": [entry]})["reference"]
+    result = sign_ssh(ctap, {**entry, "pin": pin, "challenge": request["challenge"]})
+    if resolve:
+        result["reference"] = {k: entry[k] for k in
+                               ("id", "application", "publicKey", "handle", "requiresPin") if k in entry}
+    return result
 
 
 def main():
     try:
         request = json.loads(sys.stdin.buffer.readline())
         with ExitStack() as stack:
-            if sys.argv[1:] == ["--rdp-touch"]:
-                result = card_login(stack, request)
+            redirected = sys.argv[1:] == ["--rdp-card"]
+            if redirected and (sys.platform != "win32" or request["action"] not in
+                               ("read", "create", "detect", "match", "resolve", "sign", "card-sign")):
+                raise UserError("智能卡操作无效")
+            management = request["action"] in ("read", "create", "login")
+            devices = open_devices(stack, multiple=management, redirected=redirected)
+            if redirected and request["action"] in ("resolve", "card-sign"):
+                operation = sign_card if request["action"] == "card-sign" else resolve_card_key
+                result = operation(Ctap2(devices[0]), request)
                 sys.stdout.write(json.dumps({"result": result}))
                 return
-            management = request["action"] in ("read", "create", "login")
-            devices = open_devices(stack, multiple=management)
             if management:
-                available = management_devices(devices)
+                available = management_devices(devices, request["action"])
                 if request["action"] == "login" and "references" in request:
                     result = touch_login(available, request)
                     if result is not None:
                         sys.stdout.write(json.dumps({"result": result}))
                         return
-                ctap, serial, fields = wait_for_pin(available)
+                ctap, serial, fields = wait_for_pin(available, request["action"])
                 if request["action"] == "login":
                     request = {**request, "pin": fields["pin"]}
                 else:
@@ -496,8 +600,10 @@ def main():
         reply = {"error": str(error)}
     except CtapError as error:
         messages = {"PIN_INVALID": "FIDO2 PIN 错误", "PIN_BLOCKED": "FIDO2 PIN 已锁定",
+                    "PIN_POLICY_VIOLATION": "新 PIN 不符合这把钥匙的 PIN 策略",
+                    "PIN_CHANGE_REQUIRED": "请先使用 Yubico Authenticator 更改 FIDO2 PIN",
                     "PIN_AUTH_BLOCKED": "请重新插拔 YubiKey 后再试",
-                    "NO_CREDENTIALS": "当前 YubiKey 上没有所选 SSH 凭据", "OPERATION_DENIED": "YubiKey 操作已取消",
+                    "NO_CREDENTIALS": "当前 YubiKey 上没有所选 SSH 凭据", "OPERATION_DENIED": "YubiKey 拒绝了操作，请在提示时触摸钥匙并检查设备策略",
                     "KEY_STORE_FULL": "YubiKey 存储已满", "ACTION_TIMEOUT": "等待触摸超时"}
         reply = {"error": messages.get(error.code.name, "YubiKey 未完成操作，请重新读取设备")}
     except Exception:

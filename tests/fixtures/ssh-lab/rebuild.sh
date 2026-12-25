@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-}" in ''|--login) ;; *) echo "Usage: $0 [--login]" >&2; exit 2 ;; esac
-dc=(docker compose -f compose.yaml)
+export COMPOSE_IGNORE_ORPHANS=1
+dc=(docker compose -p opsdesk -f compose.yaml)
 "${dc[@]}" config -q
 # Confirm the baseline is locally available before replacing any running container.
 for image in $("${dc[@]}" config --images); do docker image inspect "$image" >/dev/null; done

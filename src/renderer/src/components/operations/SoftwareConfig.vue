@@ -69,7 +69,7 @@ function save(){
   <Dialog :open="true" :busy="busy" :wide="product==='supervisor'" :title="softwareNames[product]+' 配置'" @update:open="emit('close')">
     <template v-if="product==='supervisor'">
       <SupervisorConfigEditor v-model="value" v-model:filename="filename" :busy="busy" :default-name="supervisor.filename?.replace(/\.conf$/, '')" :filename-error="filenameError" :issues="supervisor.issues"/>
-      <p v-if="!root" class="op-note">写入服务器需要当前终端的 root 权限，请切换到 root 后刷新服务状态。</p>
+      <p v-if="!root" class="op-note">写入服务器需要当前终端具备 root 权限。</p>
     </template>
     <div v-else class="host-form">
       <label v-if="!file">{{configFields[product].label}}<Input v-model="value" :label="configFields[product].label"/></label>

@@ -135,6 +135,8 @@ func run() error {
 		return err
 	}
 	switch os.Args[1] {
+	case "--fido-mode":
+		return fidoMode()
 	case "--rdp-login":
 		return remoteLogin()
 	case "--client":

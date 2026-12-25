@@ -1,14 +1,77 @@
 # TermDesk 当前交接
 
-更新于 2026-12-19。**当前版本为 0.2.21，Windows 安装升级和实体钥匙联测待验收。** 自 0.2.16 起，Mac 和 Windows 均使用根目录的 Electron + Node.js 实现，Wails 留作历史对照。
+更新于 2026-12-25。**最近的 Windows 测试包可验证硬件钥匙转发。左上角收起图标和多主机切换优化仅在源码中。** 日常修改默认只做相关验证，用户明确要求时才重新打包。本轮未替换已安装应用，未提交、推送、发布或部署。
 
-## 当前代码与安装包
+## 0.2.23 工作区和产物
+
+- 当前为 `main`，HEAD `780a210`，本地标签 `v0.2.23`。以下改动在工作区中，单独检出标签无法还原。多个会话共用此目录，提交前核对差异，保留其他会话修改。自 0.2.16 起双端使用根目录 Electron + Node.js 实现，Wails 留作历史对照。
+- Windows x64 本地测试包为 `release/win/0.2.23-local-1798182828282/TermDesk-0.2.23-windows-x64-setup.exe`，398,298,385 字节，未签名。已重新核对同目录的 `SHA256SUMS.txt`，SHA-256 为 `01bcce4ad28090a122bc2afc9f520037faa57fa06e8bf09fcc4e3ab5865a8c61`。本次脚本同时生成了 `release/mac/0.2.23-local-1798182828282/mac-arm64/TermDesk.app`。
+- 该 Windows 安装包已核对内层归档、x64 主程序、FIDO2 服务、签名脚本和 SSH 代理补丁。使用 Mac Electron 加载包内 SSH 模块，四种离线登录场景通过。Windows 真机、实体 YubiKey 和 Rocky Linux 9 目标机的组合仍待验收。
+- 工作区有大量既有修改。除已跟踪的文件外，转发代理、会话绑定校验、确认框、终端上下文和部分测试仍未跟踪。接手时在 `termdesk/` 核对 `git status --short`，不要只看 `git diff`。保留其他会话的改动。
+
+## 12 月 25 日 SSH 交接
+
+| 范围 | 已实现的行为 | 代码和验证 |
+| --- | --- | --- |
+| Windows 测试包和当前源码 | A 上的 Shell 自行执行 `ssh server1`，使用 A 的 SSH 配置。命令、密码、`yes/no`、`Ctrl+F` 和 `Ctrl+J` 直接交给终端。仅根据远端回显和提示符触发必要的上下文核验。 | [终端上下文](../src/renderer/src/terminalContext.ts) · [SSH 跳转测试](../tests/integration/ssh-jump.mjs) |
+| Windows 测试包和当前源码 | 本地 FIDO2 登录 A 后，在「运维工具」按需开启硬件钥匙转发。默认关闭，仅当前 SSH 会话生效。不要求 TermDesk 预先信任 B。签名前校验主机绑定、账号及本次登录公钥，逐次确认并触摸。只有本地唯一匹配时才附上地址供参考。 | [转发代理](../src/main/forwardingAgent.ts) · [绑定校验](../src/main/sshSessionBinding.ts) · [确认框](../src/renderer/src/components/ForwardingDialog.vue) · [代理补丁](../scripts/patches/ssh2-1.17.0-fido.patch) |
+| 仅当前源码 | 服务器标签和 SFTP 页保留「主机库」左侧的收起图标，置灰禁用。回到主机库恢复原有状态。 | [顶栏](../src/renderer/src/App.vue) · 浏览器模拟两种平台布局及窄窗口已通过 |
+| 仅当前源码 | 每个 SSH 会话保留自己的运维面板、草稿和权限。切换主机标签不触发权限、初始化或防火墙重查。弹窗跟随所属标签，切走后遮住已显示的 root 密码。打开「机器性能」的会话在后台继续采样。 | [会话组件](../src/renderer/src/components/ConnectionView.vue) · [双会话测试](../tests/integration/ssh-session-switch.mjs) |
+
+**状态维护。** `sessionToolsOpen` 控制面板生命周期，`paneVisible` 控制前台显示。切换标签时保持这两项独立。首次连接、解锁、提权、降权和嵌套 SSH 变化时核验终端上下文，保留手动刷新和敏感操作前的服务端检查。同机提权后，必要的运维操作可短暂独占原终端并暂停输入。跳转到 B 后，常用功能、常用软件和防火墙禁用，监控和 SFTP 仍指向 A。
+
+**本轮验证。** 类型检查通过。转发阶段的 88 项 SSH 和代理测试、会话切换阶段的 38 项 SSH 和性能测试均通过，两组有重叠。Ubuntu 和 AlmaLinux 9 隔离容器中使用真实 OpenSSH 和软件模拟的 FIDO2 签名，验证首次拒绝、接受后签名、再次确认和锁定取消。双主机浏览器模拟中，两台主机持续采样，切回运维首页、初始化和防火墙时额外检查均为 0 次。防火墙、性能工具栏、嵌套 SSH、常用软件和账号公钥相关浏览器用例通过。未执行全量回归。
+
+### 接下来如何真机验收
+
+1. 用上述 Windows 包和本机实体钥匙直接登录可信的 A，确保 A 允许代理转发，B 的目标账号已登记同一把钥匙的公钥。RDP 转交的钥匙、普通私钥和密码登录均无法开启转发。先确认默认关闭，开启后在 A 执行 `ssh devops@B`。首次连接若有提示，在终端独立核对指纹后回答。每次签名还应在 TermDesk 确认账号及指纹，按提示输入本地 PIN、触摸钥匙。不要将 PIN 输到终端。详见[操作说明](OPERATIONS.md#硬件钥匙转发)。
+2. 在 B 上用标题栏钥匙图标关闭转发，确认已登录的 B 不断线。验证取消一次授权、锁定、断开和重连。若失败，先核对 A 的代理套接字、OpenSSH 会话绑定和 B 的主机绑定认证支持。记录脱敏后的阶段和错误，勿收集终端正文、密码、PIN 或钥匙材料。
+3. 使用当前源码运行的开发版，或用户另行要求构建的新包，验证两台主机来回切换、后台曲线连续、表单草稿恢复、同机提权及 SSH 跳转保护。两台机器均打开性能面板时观察至少两个采样周期。手动暂停、收起工具栏、同一会话切走性能工具、隐藏窗口、锁定或断开仍停止采样。旧测试包不能验收这些后续改动。
+
+## 12 月 22 日及更早产物记录
+
+- Mac ARM64 已安装 `/Applications/TermDesk.app`，版本 0.2.23。当时的 Windows x64 本地安装包为 `release/win/0.2.23-local-1797861887639/TermDesk-0.2.23-windows-x64-setup.exe`。对应的 `release/mac/0.2.23-local-1797861887639/mac-arm64/` 下已无应用。
+- 已对比 Mac 已安装应用和上述 Windows `win-unpacked` 的 `app.asar`。主进程、渲染入口、RDP 的 `runtime.cjs` 和 `protocol.cjs` 四个文件一致。未核验该安装程序的完整内容、原生组件与当前源码是否一致，也未在 Windows 上安装。
+- `0.2.23-su-fix-20261221-140302` 是较早的提权修复构建，早于后续 RDP 和分组改动。`release/win/0.2.23-rdp-fix-20261221-192156/` 的打包已中止，仅有中间文件。同版本包请按目录区分。
+- 下次获准在 Apple Silicon Mac 上打包时，按 [项目约定](../AGENTS.md) 和 [构建文档](RELEASE.md) 从 `termdesk/` 执行 `npm run package:local`，保留增量缓存。当时的 `config/electron-builder.local.cjs`、`scripts/package-local.mjs` 和下述两个智能卡测试文件尚未跟踪，交付源码时注意核对。
+
+## 12 月 22 日改动与复测重点
+
+| 功能 | 已修改的行为 | 待核验 |
+| --- | --- | --- |
+| 主机分组 | 拖到行中间移入，悬停展开。拖到上下边缘调整顺序，拖到「主机分组」标题回到顶级。「未分组」固定。保留子树、分组 ID 和主机关联。只在手动排序后写入同级顺序。 | 重新打开工作区检查顺序、选中路径和父级计数。禁止拖入自身或后代、同级重名和超过五级。见 [分组逻辑](../src/shared/hostGroups.ts)。 |
+| Windows 直连 Windows RDP | 用户诊断显示请求缩放 100%，初始 1420×862，视口 1420×859，更新未受理。宽高差各不超过 4 像素时居中按原始像素显示，每边最多裁掉或留出 2 像素。更新失败 1 秒后重试一次。 | 检查首次连接、拖窗、切全屏和跨 DPI 显示器后的文字清晰度。记录「初始桌面」「本地视口」「远端回报」「显示方式」及失败码。控件受理不代表远端已应用。 |
+| RDP 工具栏 | 收起时同步关闭当前标签的诊断和登录设置，再展开只显示工具栏。删除 Mac 工具栏手动「发送公钥」入口，保留 Windows「读取钥匙」发起的授权和确认。 | 检查浮层消失后点击能落到桌面，切标签不串状态。共享关闭时从 Windows 发起读取，确认 Mac 只提示一次授权。 |
+| Mac 智能卡 | 模拟复现移除后迟到的请求触发 FreeRDP 错误 55。当前补丁释放读卡服务，仅在同一连接保留已确认的设备编号，关闭期间拒绝读卡请求。停止失败或 8 秒内未确认仍断开保护。 | 没有本次断线的对应日志，无法确定截图根因。在可信测试机反复开启、关闭、重新开启，验证关闭时卡不可用、桌面仍可输入，重新授权后可用。见 [RDP 说明](RDP.md)。 |
+| SSH 提权 | 处理登记主机密钥和本次 SSH 协商密钥不同的情况。仅接受当前会话证明有效的登记密钥，不修改信任记录。 | 在原 Rocky Linux 9.8 环境新建 SSH 会话，用实体钥匙复验 `su`、`sudo -v`，确认需要认证时出现触摸提示，取消后仍是普通用户。另测 Mac 直接登录和经 Windows RDP 登录。见 [凭据说明](CREDENTIALS.md)。 |
+
+## 验证范围
+
+- 12 月 22 日交接复查通过 113 项 RDP 测试（`certificate-flow`、`model`、`protocol`、`surface-switch`、`windows-bridge`）及 41 项 Vitest 测试（`model`、`workspace-merge`、`rdp-connection`、`rdp-package`）。`bash prototypes/rdp/native/macos/tests/smartcard-detach.sh` 通过，配套文件为同目录的 `smartcard-detach.c`。
+- 开发期间通过类型检查、Windows 显示尺寸计算测试、独立浮层模拟、RDP 授权界面模拟，以及 [主机库浏览器测试](../tests/integration/host-create.mjs) 中的拖放和刷新检查。以上结果不涵盖后续所有并行改动和双端实体设备联测。
+
+## 当前源码的智能卡验收
+
+下面的历史版本曾按凭据保存登录方式。当前源码已改为按 RDP 会话自动选择，两端都需更新并重新连接。以下实机步骤待验收。
+
+1. 保持共享关闭，读取 SSH 公钥，在 Mac 确认。分别用主钥匙和备用钥匙新建 SSH、SFTP，核对主机关联和 Mac 授权。
+2. 对可信 Windows 开启共享，使用支持 FIDO over CCID 的钥匙。直接使用上一步绑定，无需重新读取，验证 PIN 在 Windows 输入，Mac 没有二次授权。再测试读取钥匙、选卡、新增 FIDO2、SSH、SFTP 与提权。核对本机和远程记录只显示一次，密钥详情没有登录方式选项。
+3. 保持共享开启，拔掉钥匙或插入不匹配的钥匙。确认报错且不弹 Mac 授权。关闭共享，再用同一主机新建连接，应恢复 Mac 授权。重启解锁后检查旧版主钥匙和备用钥匙关联。
+4. 确认切换期间或旧客户端未返回状态时会报错，锁屏或断开后共享关闭。未完成的授权不应跨状态交付。
+
+## Windows 安装与 RDP 待验收
+
+1. 在 Windows x64 上分别验证全新安装和从 0.2.20 覆盖升级。用普通账号打开应用，检查旧工作区和主机关联。重启后用 PowerShell 执行 `Get-Service TermDeskYubiKey`，确认状态为 `Running`。
+2. 从 Mac 重新连接 Windows，保持智能卡共享关闭。用「客户端授权」分别插入主钥匙和备用钥匙，各新开一次 SSH。每次完成 PIN 和触摸后立即输入字母、数字、回车，再试中文和粘贴。**不要先切换 Mac 应用**，此前切换应用会暂时恢复输入，容易漏掉故障。
+3. 在同一 RDP 会话继续验证取消重试、SFTP 和上方的提权流程。若只有回车有效，先记录是哪一次授权、哪个窗口和标签。调试版优先对照 `logs/termdesk-debug.log` 及上一份日志的时间和请求编号，不记录 PIN、密钥、终端正文或剪贴板。
+
+## 0.2.21 历史安装与发布记录
 
 | 项目 | 交接状态 |
 | --- | --- |
 | Windows x64 | `release/win/0.2.21/TermDesk-0.2.21-windows-x64-setup.exe`，未签名。 |
-| Mac ARM64 | `release/mac/0.2.21/mac-arm64/TermDesk.app`，已校验临时签名，未公证。 |
-| 构建与发布 | 本地打包，GitHub 仅推送源码，不推送版本标签或安装包，不发布 Release。 |
+| Mac ARM64 | 当时应用位于 `/Applications/TermDesk.app`。版本为 0.2.21，签名校验通过，未公证。原打包目录下的应用已移出。 |
+| 代码与发布 | [ce72464](https://github.com/EASY-LINK-LLC/termdesk/commit/ce724644ff2e6ef030e7ddfe498851dc09132230) 已推送至 `main`，提交带有 `[skip ci]`。未推送版本标签或安装包，未发布 Release。 |
 
 升级前备份工作区并退出旧客户端。Windows 使用安装程序更新服务和运行时。两端升级后重新连接 RDP，再建立新的 SSH 或 SFTP 会话。写入含凭据摘要的记录后，原版 0.2.20 无法读取该工作区的硬件凭据。
 
@@ -20,7 +83,9 @@
 - **输入和粘贴**　Mac 提交 PIN 时释放密码框焦点，结束后只恢复原桌面的输入。英文按键直接转发，中文在选词后发送。Windows 终端处理 Ctrl+V 和 Ctrl+Shift+V。连续新开多个 SSH 标签完成授权，不切换本地应用，检查字母、数字、中文、回车及粘贴有无遗漏或重复。
 - **打包与密钥生成**　Windows 打包前核对 RDP 组件和 YubiKey 脚本，随后绑定运行时摘要。修复 ssh2 生成 Ed25519 密钥时可能丢失公钥首字节的问题。安装和升级仍需在 Windows 实机验证服务启动、普通用户登录及旧工作区读取。
 
-本次在 Mac 上完成生产构建、相关测试、Windows 服务交叉编译与静态检查。解开 Windows 安装程序后，409 个应用文件与打包目录一致，已核对 x64 组件和 YubiKey 服务内置的运行时摘要。用 Mac Electron 分别加载两端包内的 ssh2，密码、密钥、加密密钥和错误密码四种内存握手场景均通过。Windows 安装、覆盖升级、服务启动和实体 YubiKey 联测仍需实机验证。
+本次在 Mac 上完成生产构建、Windows 服务交叉编译与静态检查。298 项应用测试、40 项 RDP 测试和 39 项 Python 设备模拟测试通过，另通过 Go 竞态测试、连续授权界面模拟和 Mac FreeRDP 回环测试。已安装 Mac 应用的 16 个主进程、界面及 RDP 运行文件与本次构建一致。
+
+解开 Windows 安装程序后，409 个应用文件与打包目录一致，已核对 x64 组件和 YubiKey 服务内置的运行时摘要。用 Mac Electron 分别加载两端包内的 ssh2，密码、密钥、加密密钥和错误密码四种内存握手场景均通过。尚未在真实 Windows 上运行安装程序或使用实体 YubiKey 完成上述验收。
 
 详见[凭据说明](CREDENTIALS.md)、[构建文档](RELEASE.md)和[桌面 CI](../.github/workflows/desktop-build.yml)。
 
@@ -69,20 +134,21 @@
 
 ---
 
-## 多级 SSH 跳转
+## 终端内的嵌套 SSH
 
-[使用说明](OPERATIONS.md#多级-ssh-跳转) · [会话切换](../src/renderer/src/components/SshWorkspace.vue) · [Electron 转发](../src/main/sshJump.ts)。只有受管跳转会切换面板，原生嵌套 SSH 保留前台保护。账号验证及防火墙复核沿用同一路径。已纳入 0.2.16。
+[使用说明](OPERATIONS.md#终端内的嵌套-ssh) · [终端输入](../src/renderer/src/components/ConnectionView.vue) · [前台保护](../src/main/terminalAccount.ts)。当前开发版已取消 0.2.16 引入的命令接管。终端输入和回车直接写入原会话，标签和 SFTP 保持原目标。旧跳转路径已移除，旧跳转记录不能自动改为直连。
 
-在本地隔离 Rocky Linux 环境验证过三级 OpenSSH、SFTP、性能采样和逐级退出。Wails 回环测试用相同逻辑地址区分 B、C，并用模拟设备验证签名。浏览器测试使用模拟桥接。Windows 实机、实体 YubiKey 和现场转发策略待验收。
+[浏览器用例](../tests/integration/ssh-jump.mjs)覆盖别名、显式用户名、指定端口、粘贴和退出。[隔离容器用例](../tests/ssh-jump.test.ts)在断网 AlmaLinux 中验证了真实 OpenSSH 使用服务器别名和私钥登录、SFTP 保持原目录、嵌套期间原主机性能采样继续、管理入口禁用及退出后恢复。同机提权的运维操作使用[受保护的终端执行流程](../src/main/terminalOperations.ts)。未在用户服务器或 Windows 实机复验。
 
 ## SSH 机器性能
 
 - **入口**　登录或重连后默认展开「机器性能」。波形图标在盾牌和扳手之间。当前布局以 [ConnectionView.vue](../src/renderer/src/components/ConnectionView.vue) 和[运维说明](OPERATIONS.md) 为准，早期预览图中的工具顺序已经变化。
-- **采集**　远端 Linux 需要 Python 3 和 procfs。[性能面板](../src/renderer/src/components/operations/MachinePerformance.vue) 约每 2 秒只读采样一次，保留最近 60 秒的 CPU、内存和所选网卡收发趋势。CPU 和网速从第二次采样开始显示。暂停、收起侧栏、切走工具、隐藏会话或锁定后停止轮询。[采集脚本](../src/main/linux-metrics.py) · [速率计算](../src/shared/machinePerformance.ts)
+- **采集**　远端 Linux 需要 Python 3 和 procfs。[性能面板](../src/renderer/src/components/operations/MachinePerformance.vue) 约每 2 秒只读采样一次，保留最近 60 秒的 CPU、内存和所选网卡收发趋势。CPU 和网速从第二次采样开始显示。切换主机标签仍按原节奏采样。暂停、收起侧栏、同一会话改用其他工具、窗口隐藏、锁定或断开后停止轮询。[采集脚本](../src/main/linux-metrics.py) · [速率计算](../src/shared/machinePerformance.ts)
 - **磁盘**　挂载点容量、inode 使用率和目录扫描已整合到「磁盘使用率」。复验时进入子目录，等两次刷新，确认路径和选中项保留，目录不会自动重扫。再检查从右键菜单跳转到 SFTP。[磁盘组件](../src/renderer/src/components/operations/Disk.vue)
 - **验证范围**　本次交接复跑了 [3 项采样计算测试](../tests/performance.test.ts) 和 [3 项 Linux 采集测试](../tests/test_linux_metrics.py)，均通过。此前以无特权用户在 Debian、Ubuntu、Rocky 和 CentOS 容器验证过采集；[侧栏测试](../tests/integration/performance-toolbar.mjs) 使用模拟 SSH 数据。新增的 AlmaLinux 9 尚未在本会话验证，可按[实验环境说明](SSH_LAB.md) 在现有容器补测。
-- **终端输入与监控**　旧版在采样前检查前台进程，检查期间的按键会触发「终端正在使用或会话已变化」。现有 [SSH 会话逻辑](../src/main/ssh.ts) 让只读性能采样使用独立执行通道，忽略输入变化，仍检查连接、终端通道和嵌套 SSH。Wails 通过 [session-build.mjs](../prototypes/wails/session-build.mjs) 复用该逻辑。排查时按窗口和同一请求编号对照日志中的 `ssh:operation` 与 `performance`。
-- **待实机复验**　SSH 登录后保持「机器性能」可见，连续输入、停在半条命令上、再按回车，观察多个约 2 秒的采样周期。曲线应持续更新，输入应完整保留。进入未接管的原生嵌套 SSH 后应暂停，退出后可恢复。交接时重跑 `npm test -- tests/ssh.test.ts tests/performance.test.ts`，共 43 项通过，覆盖模拟输入、断线和嵌套 SSH。
+- **切换主机标签**　[双会话测试](../tests/integration/ssh-session-switch.mjs)使用模拟 SSH 接口，检查后台采样、运维和防火墙面板保留、提权、降权与嵌套 SSH 保护。
+- **终端输入与监控**　旧版在采样前检查前台进程，检查期间的按键会触发「终端正在使用或会话已变化」。现有 [SSH 会话逻辑](../src/main/ssh.ts) 让只读性能采样使用独立执行通道，忽略输入变化，始终采样原主机。Wails 通过 [session-build.mjs](../prototypes/wails/session-build.mjs) 复用该逻辑。排查时按窗口和同一请求编号对照日志中的 `ssh:operation` 与 `performance`。
+- **待实机复验**　SSH 登录后保持「机器性能」可见，连续输入、停在半条命令上、再按回车，观察多个约 2 秒的采样周期。曲线应持续更新，输入应完整保留。进入嵌套 SSH 后监控仍指向原主机，运维和防火墙禁用，退出后自动恢复。交接时重跑 `npm test -- tests/ssh.test.ts tests/performance.test.ts`，共 43 项通过，覆盖模拟输入、断线和嵌套 SSH。
 - **侧栏**　「磁盘使用率」内可扫描目录，双击只更新目录区域，「在 SFTP 中打开」与扫描操作同栏。扳手页保留「常用功能」和「常用软件」，软件状态进入详情后查看。「Linux 参数优化」默认两项设置、三项只读指标，逐项展开，修改需确认。此前已用[模拟页面](../tests/integration/software-shortcuts.mjs)验证交互，未向真实主机写入参数。参见[运维说明](OPERATIONS.md)。
 
 ## Windows RDP 剪贴板待验收
@@ -100,7 +166,7 @@
 | 入口 | 接手时保留的行为 |
 | --- | --- |
 | [一键初始化与账号管理](CREDENTIALS.md#一键初始化仅执行一次) | 已初始化的主机禁止再次初始化。保留当前会话处理待完成步骤，后续变更走同级的运维账号管理、SSH 端口、root 登录策略或 root 密码入口。sudo 和 su 授权跟随目标账号。 |
-| [Supervisor 与 Docker](OPERATIONS.md) | 区分服务整体和单个进程或容器的启停。Supervisor 支持全局模板、配置文件编辑和手动重载。Docker 直接管理容器。独立 SSH 通道跟随日志，需借用提权终端时等空闲再读，不能打断用户输入。 |
+| [Supervisor 与 Docker](OPERATIONS.md) | 区分服务整体和单个进程或容器的启停。Supervisor 支持全局模板、配置文件编辑和手动重载。Docker 直接管理容器。独立 SSH 通道跟随日志，登录账号权限不足时提示用户，不向交互终端写入。 |
 | [Nginx 站点](OPERATIONS.md#nginx-站点) | HTTP、HTTP 转 HTTPS、HTTPS、双协议分别支持静态网站与反向代理，八套模板按组合跨主机保存。编辑已有站点核对文件版本。写入时用 `nginx -T` 校验，错误或新增域名冲突会回滚。手动重载才应用变更。 |
 | [MySQL、PostgreSQL、Redis](OPERATIONS.md#数据库容器) | 单机 Compose 默认绑定服务器回环地址。支持健康检查、运行指标、日志、启停和重启。数据库页对外部容器只读。移除托管容器保留数据和凭据，重新部署已有数据要用原镜像版本。 |
 
@@ -165,16 +231,16 @@
 
 ## 防火墙
 
-- 已定位切换后反复提示刷新的原因。离开工具时防火墙面板会卸载，原来的首次读取只使用 SSH 登录账号，无法读取已通过 `su` 切换到 root 的交互终端。现在面板可见时自动查询，登录账号权限不足时检查能否复用当前空闲 root 终端。快速切换只合并同一会话尚未完成的读取，不缓存 root 权限。右上角保留手动刷新。待输入的命令、正在运行的程序和无法确认的提示符都会阻止复用。已切换到 root 的空闲终端也支持应用规则，在右栏确认后自动执行并显示结果。[终端只读查询](../src/main/terminalFirewall.ts)
+- 面板可见时自动查询，登录账号权限不足且同机已提权时，读取和应用操作可复用当前 root 终端。快速切换只合并同一会话尚未完成的读取。
 - 已支持 UFW 和 firewalld、入站和出站规则表、模板预览与确认暂存。白名单和黑名单每行一个 IPv4 地址或 CIDR，使用时可改端口。UFW 规则可限定网卡，firewalld 入站规则可选区域，出站使用主机出站策略。选择区域后可修改该区的 target；确认会更新永久配置、重载整个 firewalld 并核对运行时结果。工具选择、端口及适用范围见[运维规则](OPERATIONS.md)。
-- Rocky 复验步骤：普通账号通过 SSH 登录，执行 `su` 并停在空白 root 提示符。点防火墙，再点运维工具，再点防火墙。预期无需点刷新即可看到当前状态和规则。执行 `exit` 回到无读取权限的普通账号，重复切换应重新提示权限不足。这个检查不需要添加规则或重载防火墙。
+- Rocky 复验步骤。使用普通账号连接，切换至防火墙面板。在终端运行 `su`，重新打开面板，确认能够读取规则。退出 root 后应恢复原权限。嵌套 SSH 期间防火墙入口应禁用，退出后恢复。
 - 如复现，先按时间和请求号对照 `logs/termdesk-debug.log` 的 `ssh:operation` / `firewall` 开始和完成记录。IPC 完成仅表示已有响应，不能证明读到了 root 规则。
 - 其他实机验收先做只读检查。在 Ubuntu 普通账号执行 su 后连续点击刷新，核对左侧原有输入、提示符行数及右侧规则。在 Rocky 切换区域，与该区运行时规则核对。区域策略的写入和重载另用可恢复的专用测试机验收。[面板](../src/renderer/src/components/operations/Firewall.vue) · [远端实现](../src/main/linux-operations.py)
 
 ## 账户与公钥
 
 - 初始化新账号或配置当前已有账号时，可选择密钥管理中的普通 SSH 公钥及 YubiKey 公钥。按凭据登记的用户名与表单目标用户名精确匹配；更改目标用户名会清除失配选项。普通密钥用于 SSH 登录，FIDO2 提权使用所选硬件钥匙。多选时所有选定公钥均登记，主机优先绑定 YubiKey，仅选普通密钥时绑定第一把。[凭据与端口迁移规则](CREDENTIALS.md#初始化-linux-账户) · [账户面板](../src/renderer/src/components/LinuxAccountPanel.vue)
-- root 直接登录可新建账号。普通会话通过 su 后可在「已授权公钥」添加和移除当前登录账号的公钥。核对变更并确认后，在当前空闲的 root 终端自动执行。清理用户是单独的操作。下一步分别验收普通密钥登录、普通与硬件密钥混选、改用户名后提交、端口迁移后的签名登录。[账户操作](../src/main/linuxAccount.ts) · [端口迁移](../src/main/sshPortMigration.ts)
+- root 直接登录可新建账号。普通会话通过 su 后可复用空闲的 root 终端修改公钥或清理用户。执行期间在渲染层和 SSH 写入入口同时暂停当前会话的输入。清理用户是单独的操作。下一步分别验收普通密钥登录、普通与硬件密钥混选、改用户名后提交、端口迁移后的签名登录。[账户操作](../src/main/linuxAccount.ts) · [端口迁移](../src/main/sshPortMigration.ts)
 - SSH 主连接向 ssh2 设置了 120 秒 readyTimeout。截图所示长时间停在连接页的具体原因仍需在相同网络条件下复验，记录最后的连接阶段和超时后的界面状态。[SSH 连接](../src/main/ssh.ts)
 
 ## 验证记录

@@ -9,22 +9,12 @@ import shellUid from '../src/main/terminal-shell-uid.sh?raw'
 import { describe, expect, it, vi } from 'vitest'
 import { installKeyCommand } from '../src/main/linuxAccount'
 import * as accountCommands from '../src/main/linuxAccount'
-import { existingAccountScript, loginAccountAdminEnabled, terminalIsRoot, withVerifiedTerminalScript } from '../src/main/terminalAccount'
+import { existingAccountScript, loginAccountAdminEnabled, foregroundShellUid } from '../src/main/terminalAccount'
 
 const keys = ['sk-ssh-ed25519@openssh.com AQID', 'sk-ssh-ed25519@openssh.com BAUG']
 const namespace = 'termdesk-sudo-' + 'a'.repeat(64)
 
 describe('existing account in the foreground terminal', () => {
-  it('passes the complete checksum wrapper as one shell argument', async () => {
-    const exec = vi.spyOn(accountCommands,'execute').mockResolvedValue({code:0,output:'/tmp/termdesk-account.abcdefghijkl'})
-    try {
-      await withVerifiedTerminalScript({} as Client,'devops','true',new AbortController().signal,async command=>{
-        const parsed = spawnSync('sh',['-c', `set -- ${command}; printf '%s\\0' "$@"`],{encoding:'utf8'})
-        expect(parsed.status).toBe(0)
-        expect(parsed.stdout.split('\0')).toEqual(['/bin/sh','-c',expect.stringContaining('sha256sum -c --status || exit 31; /bin/sh "$work"'),'sh','devops',''])
-      })
-    } finally { exec.mockRestore() }
-  })
   it.each(['0','1001','busy','nested-ssh','unverified'])('reads %s through a separate exec channel', async value => {
     const client = Object.assign(new EventEmitter(), {
       exec(cmd:string, open:(e:null, stream:ClientChannel)=>void) {
@@ -40,15 +30,18 @@ describe('existing account in the foreground terminal', () => {
         open(null,stream as unknown as ClientChannel)
       }
     })
-    const result = terminalIsRoot(client as unknown as Client)
+    const result = foregroundShellUid(client as unknown as Client)
     if (value === 'nested-ssh') await expect(result).rejects.toThrow('嵌套 SSH')
     else if (value === 'unverified') await expect(result).rejects.toThrow('无法确认')
-    else expect(await result).toBe(value==='0')
+    else expect(await result).toBe(value)
   })
 
   it.each([
     ['10 7 10 10 1001 bash', '1001'],
     ['10 7 10 20 1001 bash;20 10 20 20 0 su', 'busy'],
+    ['10 7 10 20 1001 bash;20 10 20 20 0 sudo', 'busy'],
+    ['10 7 10 20 1001 bash;20 10 20 20 0 sudo;40 20 40 41 0 sudo;41 40 41 41 0 bash', '0'],
+    ['10 7 10 20 1001 bash;20 10 20 20 0 sudo;40 20 40 41 0 bash;41 40 41 41 0 ssh', 'nested-ssh'],
     ['10 7 10 21 1001 bash;20 10 20 21 0 su;21 20 21 21 0 bash', '0'],
     ['10 7 10 32 1001 bash;20 10 20 32 0 su;21 20 21 32 0 bash;31 21 31 32 0 su;32 31 32 32 0 bash', '0'],
     ['10 7 10 30 1001 bash;30 10 30 30 0 vim', 'busy'],
@@ -67,7 +60,7 @@ describe('existing account in the foreground terminal', () => {
       writeFileSync(join(dir, 'status'), `Uid:\t1001\t${uid}\t${uid}\t${uid}\n`)
     }
     try {
-      for (const row of rows.split(';')) processEntry(row, 10, 34816)
+      for (const row of rows.split(';')) /^4[01] /.test(row)?processEntry(row,40,34818):processEntry(row,10,34816)
       processEntry('80 70 80 80 0 bash', 80, 34817)
       const script = shellUid.replace('"$PPID"', '7').replace('proc=/proc', 'proc="$TEST_PROC"')
       const probe = spawnSync('sh', ['-s'], {

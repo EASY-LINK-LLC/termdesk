@@ -5,7 +5,7 @@ import {ArrowDownUp,Copy,ExternalLink,Plus,Trash2} from '@lucide/vue'
 import type {MetalDetail,MetalIp,VmrackApi} from '../../../shared/vmrack'
 import {displayResourceField} from '../../../shared/vmrackResources'
 import Button from './ui/Button.vue'
-import Input from './ui/Input.vue'
+import VmrackSearch from './VmrackSearch.vue'
 import Dialog from './ui/Dialog.vue'
 import VmrackIpDialog from './VmrackIpDialog.vue'
 import {notify} from '../tips'
@@ -66,7 +66,7 @@ onBeforeUnmount(()=>{alive=false})
 </script>
 <template>
   <div class="actions">
-    <Input v-model="query" label="搜索 IP 地址" placeholder="搜索 IP 地址"/>
+    <VmrackSearch v-model="query" placeholder="搜索 IP 地址"/>
     <Button size="sm" :disabled="busy||!ips.length" @click="copy(ips.map(i=>'&quot;'+i.address+'&quot;').join(' '))"><Copy/>复制当前 IP</Button>
     <Button size="sm" variant="primary" :disabled="disabled||busy||server.status!==1" @click="action={action:'ip',address:''}"><Plus/>添加 IPv4</Button>
   </div>
@@ -103,7 +103,7 @@ onBeforeUnmount(()=>{alive=false})
 </template>
 <style scoped>
 .actions,footer{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
-.actions .input{width:220px;margin-right:auto}
+.actions .vm-search{margin-right:auto}
 svg{width:14px;height:14px;vertical-align:middle}
 article{background:var(--card);border:1px solid var(--toolbar-divider);border-radius:12px;margin-top:15px;overflow:hidden}
 h2{font-size:14px;padding:15px 16px}p,th,footer{font-size:12px;color:var(--muted-foreground)}p{line-height:1.7;margin:10px 0}

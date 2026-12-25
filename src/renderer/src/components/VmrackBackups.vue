@@ -10,6 +10,7 @@ import {errorText} from './operations/client'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 import DropdownMenu from './ui/DropdownMenu.vue'
+import VmrackSearch from './VmrackSearch.vue'
 import Input from './ui/Input.vue'
 import Select from './ui/Select.vue'
 
@@ -110,8 +111,9 @@ onBeforeUnmount(()=>{alive=false})
   </header>
   <div class="box">
     <div class="filters">
+      <VmrackSearch v-model="query" label="搜索备份" placeholder="输入关键词"/>
+      <Select v-model="key" label="搜索字段" :options="searches"/>
       <Select v-model="status" label="备份状态" :options="statuses"/>
-      <div class="backup-search"><Select v-model="key" label="搜索字段" :options="searches"/><Input v-model="query" label="搜索备份" placeholder="输入关键词"/></div>
       <Button size="sm" variant="ghost" :disabled="!status&&!query" @click="reset">重置</Button>
     </div>
     <p v-if="loading" role="status" class="empty">正在读取备份…</p>
@@ -178,11 +180,12 @@ onBeforeUnmount(()=>{alive=false})
 <style scoped src="./vmrackResourceList.css"></style>
 <style scoped>
 .menu-trigger{display:inline-flex}
-header,footer,header .actions,.filters,.backup-search,th button,.empty,.state{display:flex;align-items:center;gap:8px}
+header,footer,header .actions,.filters,th button,.empty,.state{display:flex;align-items:center;gap:8px}
 header,.filters{flex-wrap:wrap;gap:12px}header{justify-content:space-between;margin-bottom:18px}h2{font-weight:600;font-size:15px;margin:0}
 p,small,dt,footer{color:var(--muted-foreground);font-size:12px}p{margin:6px 0 0;line-height:1.6}
 .box{background:var(--card);border:1px solid var(--toolbar-divider);border-radius:12px;overflow:hidden}
-.filters,footer{padding:14px 16px}.backup-search{flex:1;min-width:245px}.backup-search :deep(input){flex:1;min-width:100px}.filters :deep([role=combobox]),footer :deep([role=combobox]){width:112px;flex-shrink:0}
+.filters,footer{padding:14px 16px}footer :deep([role=combobox]){width:112px;flex-shrink:0}
+.filters .button.sm{height:32px;min-height:32px;padding-block:0;font-size:12px}
 .empty{min-height:200px;justify-content:center;flex-direction:column;gap:14px}.empty svg{width:34px;height:34px}
 .scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:12px;text-align:left;white-space:nowrap}
 td,th{padding:12px 10px;border-top:1px solid var(--toolbar-divider)}td:first-child,th:first-child{padding-left:16px}

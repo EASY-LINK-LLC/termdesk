@@ -33,18 +33,23 @@ export class SoftwareSudoAgent extends BaseAgent {
   private closed=false
   private pending?: {id:string; confirm:(password:string)=>Promise<void | {passwordError:string}>; finish:()=>void}
   private constructor(private session:string,private publicKey:ParsedKey,private keys:ElevationKeys,
-    private namespace:()=>string|undefined,private notify:(requestId:string|null)=>void) { super() }
+    private namespace:()=>string|string[]|undefined,private notify:(requestId:string|null)=>void) { super() }
 
   static prepare(session:string,privateKey:Buffer,passphrase:string|undefined,keys:ElevationKeys,
-    namespace:()=>string|undefined,notify:(requestId:string|null)=>void) {
+    namespace:()=>string|string[]|undefined,notify:(requestId:string|null)=>void) {
     const parsed=utils.parseKey(privateKey,passphrase)
     if (parsed instanceof Error || Array.isArray(parsed) || !parsed.isPrivateKey()) throw new Error('私钥格式或口令无效')
+    const publicKey=SoftwareSudoAgent.store(session,parsed,keys)
+    if(publicKey)return new SoftwareSudoAgent(session,publicKey,keys,namespace,notify)
+  }
+
+  private static store(session:string,parsed:ParsedKey,keys:ElevationKeys) {
     if (!/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$/.test(parsed.type)) return
     const publicKey=utils.parseKey(parsed.getPublicSSH())
     if (publicKey instanceof Error || Array.isArray(publicKey)) throw new Error('无法读取登录公钥')
     const pem=Buffer.from(parsed.getPrivatePEM())
     try { keys.storeElevationKey(session,pem) } finally { pem.fill(0) }
-    return new SoftwareSudoAgent(session,publicKey,keys,namespace,notify)
+    return publicKey
   }
 
   // Login is performed by ssh2's publickey method. Only a forwarded SSHSIG can request a signature.
@@ -93,7 +98,8 @@ export class SoftwareSudoAgent extends BaseAgent {
         busy=true
         try {
           await this.keys.withElevationKey(this.session,password,pem=>{
-            if(this.pending?.id!==id || this.namespace()!==ns)throw new Error('本次提权请求已结束')
+            const current=this.namespace()
+            if(this.pending?.id!==id || !current || !sudoChallenge(challenge,current))throw new Error('本次提权请求已结束')
             finish(signChallenge(pem,key.type,challenge,flags.hash))
           },operation.signal)
         } catch (error) {

@@ -1,21 +1,26 @@
 import { createHash } from 'node:crypto'
 import { keyIdentity, publicKeyPreview } from './rdpPublicKeys'
-import type { KeyIdentity, PublicKeyPreview, RemoteLogin, RemoteReadResult, ResidentCredential } from '../shared/fido'
+import { publicKeyName, type KeyIdentity, type PublicKeyPreview, type RemoteReadResult, type ResidentCredential } from '../shared/fido'
 import type { DocumentStore } from './workspaceDatabase'
 
+type LegacyRoute = 'mac'|'smartcard'
 export interface StoredResidentCredential extends ResidentCredential {
+  remote?:LegacyRoute
   deviceSerial?: number
   handle?: string
   requiresPin?: boolean
 }
 
-// A remote public key deliberately has no local FIDO handle. Keep references
-// ordered and reject mixed groups before offering a key to an SSH server.
+export function fidoDisplayName(entry:StoredResidentCredential){
+  return entry.remote && !entry.credentialIdHash ? publicKeyName(entry.application) : entry.name
+}
+
+// Legacy records include their former route in the ID. It never selects
+// a transport. Keep the account and duplicate checks for old bindings.
 export function validateLoginGroup(entries:StoredResidentCredential[],username:string) {
-  if(!entries.some(entry=>entry.remote))return
-  if(entries.some(entry=>!entry.remote))throw new Error('远程登录钥匙和本机钥匙不能混用')
-  if(entries.some(entry=>entry.username!==username))throw new Error('远程登录公钥与主机登录账号不匹配')
-  if(new Set(entries.map(entry=>entry.publicKey)).size!==entries.length)throw new Error('备用钥匙不能重复使用同一把公钥')
+  if(entries.some(entry=>entry.remote && entry.username!==username))throw new Error('登录公钥与主机登录账号不匹配')
+  if(entries.some(entry=>entry.remote) && new Set(entries.map(entry=>entry.publicKey)).size!==entries.length)
+    throw new Error('备用钥匙不能重复使用同一把公钥')
 }
 
 export function accountLoginHardware(available:StoredResidentCredential[],ids:string[],username:string) {
@@ -26,9 +31,7 @@ export function accountLoginHardware(available:StoredResidentCredential[],ids:st
     return entry
   })
   validateLoginGroup(entries,username)
-  const usable=entries.filter(entry=>entry.remote||entry.handle)
-  if(!usable.length)throw new Error('请先在密钥管理中读取所选 YubiKey，再重试 SSH 登录验证')
-  return usable
+  return entries
 }
 
 function validSerial(value: number | undefined) {
@@ -46,7 +49,7 @@ function validLoginAccount(username:unknown):username is string {
   return typeof username==='string' && username.length>0 && username.length<=256 && !/[\p{C}\p{Z}]/u.test(username)
 }
 
-export function remoteCredential(publicKey:string,username:string,remote:RemoteLogin,identity?:KeyIdentity):StoredResidentCredential {
+export function remoteCredential(publicKey:string,username:string,remote:LegacyRoute,identity?:KeyIdentity):StoredResidentCredential {
   const {application}=publicKeyPreview(publicKey)
   if(!['mac','smartcard'].includes(remote)||!validLoginAccount(username))
     throw new Error('钥匙中的用户名不能用作 SSH 登录账号')
@@ -102,6 +105,8 @@ export function rememberFidoCredentials(store: DocumentStore, entries: StoredRes
     const {id, application, name, username, publicKey} = entry
     if (!validHandle(entry) || !validSerial(entry.deviceSerial)) throw new Error('FIDO2 凭据引用无效')
     const previous = merged.get(id)
+    if(previous?.publicKey && publicKey && previous.publicKey!==publicKey)
+      throw new Error('凭据 ID 与已有公钥不一致，未保存本次读取结果')
     if(entry.remote){
       const key=remoteCredential(entry.publicKey!,username,entry.remote,entry.credentialIdHash!==undefined?{name,username,credentialIdHash:entry.credentialIdHash}:undefined)
       if(key.id!==id || previous && previous.remote!==key.remote)throw new Error('远程登录公钥记录无效')
@@ -121,11 +126,11 @@ export function rememberFidoCredentials(store: DocumentStore, entries: StoredRes
   if (changed) store.write(fidoDocument, JSON.stringify({version: 1, entries: [...merged.values()]}))
 }
 
-// Save one authorized read as a batch. The key and account identify an existing
-// login even if its display name changed or the user selected smart-card login.
+// A repeated client read must preserve the user's existing host bindings.
 export function rememberRemoteKeys(store:DocumentStore,keys:PublicKeyPreview[]):RemoteReadResult {
   const saved=listFidoCredentials(store)
   const updates:StoredResidentCredential[]=[]
+  const digests=new Set<string>()
   const result:RemoteReadResult={savedIds:[],previews:[]}
   for(const key of new Map(keys.map(k=>[k.publicKey,k])).values()){
     const {publicKey,username,name='',credentialIdHash}=key
@@ -133,14 +138,20 @@ export function rememberRemoteKeys(store:DocumentStore,keys:PublicKeyPreview[]):
       result.previews.push(key)
       continue
     }
-    // A Windows console credential cannot sign inside the RDP session.
-    // Preserve its host bindings and track the remote route independently.
+    const identity=keyIdentity({name,username,credentialIdHash})
+    const {application}=publicKeyPreview(publicKey)
+    if(digests.has(credentialIdHash) || saved.some(e=>!e.remote && e.publicKey===publicKey && e.id!==credentialIdHash))
+      throw new Error('钥匙的凭据 ID 摘要与已有记录不一致，未保存本次读取结果')
+    digests.add(credentialIdHash)
+    const local=saved.find(e=>!e.remote && e.id===credentialIdHash)
+    if(local && (local.application!==application || local.username!==username || local.publicKey!==publicKey))
+      throw new Error('钥匙的凭据 ID 摘要与已有记录不一致，未保存本次读取结果')
     const routes=saved.filter(e=>e.remote && e.publicKey===publicKey && e.username===username)
-    const identity={name,username,credentialIdHash}
     if(!routes.length){
-      const entry=remoteCredential(publicKey,username,'mac',identity)
-      updates.push(entry)
-      result.savedIds.push(entry.id)
+      // Use the same stable ID as a reader scan. A preview never supplies
+      // or replaces a local handle, serial or PIN policy.
+      updates.push({id:credentialIdHash,application,publicKey,name,username})
+      result.savedIds.push(credentialIdHash)
       continue
     }
     for(const entry of routes){

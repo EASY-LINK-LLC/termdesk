@@ -122,10 +122,17 @@ function cleanMetrics(source) {
   const result = {}
   if ([10, 9, 8].includes(source?.rdpControlVersion)) result.rdpControlVersion = source.rdpControlVersion
   if (Number.isInteger(source?.requestedDesktopScale) && source.requestedDesktopScale >= 100 && source.requestedDesktopScale <= 500) result.requestedDesktopScale = source.requestedDesktopScale
-  if (typeof source?.logicalSizeFallback === 'boolean') result.logicalSizeFallback = source.logicalSizeFallback
+  for (const key of ['initialScaleAccepted', 'pixelAligned', 'displayUpdateAccepted']) {
+    if (typeof source?.[key] === 'boolean') result[key] = source[key]
+  }
+  for (const key of ['remoteWidth', 'remoteHeight']) {
+    const value = source?.[key]
+    if (value === null || Number.isInteger(value) && value > 0 && value <= 8192) result[key] = value
+  }
+  if (source?.displayUpdateError === null || typeof source?.displayUpdateError === 'string' && /^0x[0-9A-F]{8}$/.test(source.displayUpdateError)) result.displayUpdateError = source.displayUpdateError
   if (typeof source?.ownedDesktop === 'boolean') result.ownedDesktop = source.ownedDesktop
   if (typeof source?.desktopCursorChanged === 'boolean') result.desktopCursorChanged = source.desktopCursorChanged
-  const allowed = ['fps', 'frames', 'frameMs', 'renderMs', 'rttMs', 'bandwidthKbps', 'bytesReceived', 'bytesSent', 'queueDepth', 'coalescedUpdates', 'cpuPercent', 'memoryMB', 'transport', 'decoder', 'backendVersion', 'rendererKind', 'udpNegotiated', 'engine', 'udp', 'qualityLevel', 'rttRaw', 'bandwidthRaw', 'urcpRequested', 'hardwareDecodeRequested', 'desktopWidth', 'desktopHeight', 'viewportWidth', 'viewportHeight', 'requestedDesktopWidth', 'requestedDesktopHeight', 'displayUpdateAccepted']
+  const allowed = ['fps', 'frames', 'frameMs', 'renderMs', 'rttMs', 'bandwidthKbps', 'bytesReceived', 'bytesSent', 'queueDepth', 'coalescedUpdates', 'cpuPercent', 'memoryMB', 'transport', 'decoder', 'backendVersion', 'rendererKind', 'udpNegotiated', 'engine', 'udp', 'qualityLevel', 'rttRaw', 'bandwidthRaw', 'urcpRequested', 'hardwareDecodeRequested', 'desktopWidth', 'desktopHeight', 'viewportWidth', 'viewportHeight', 'requestedDesktopWidth', 'requestedDesktopHeight']
   for (const key of allowed) {
     const value = source?.[key]
     if (value === null || typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < Number.MAX_SAFE_INTEGER || typeof value === 'boolean' || typeof value === 'string' && /^[a-zA-Z0-9 ._+:/()-]{0,100}$/.test(value)) result[key] = value

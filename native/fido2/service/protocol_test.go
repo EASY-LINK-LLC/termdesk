@@ -201,3 +201,34 @@ func TestBoundRuntime(t *testing.T) {
 		t.Fatal("replacement accepted")
 	}
 }
+
+func TestPINSteps(t *testing.T) {
+	const setup = `{"action":"create","serial":11,"step":"setup","newPin":"fixture"}`
+	const finish = `{"action":"create","serial":11,"step":"continue","name":"","username":"dev"}`
+	var s requestState
+	accept := func(line string, wantOK bool) {
+		t.Helper()
+		if _, err := s.accept([]byte(line)); (err == nil) != wantOK {
+			t.Fatal("unexpected PIN protocol transition")
+		}
+	}
+	accept(`{"action":"create"}`, true)
+	accept(finish, false)
+	accept(setup, true)
+	accept(`{"check":true}`, true)
+	accept(`{"action":"create","serial":12,"step":"continue","name":"","username":"dev"}`, false)
+	accept(`{"action":"create","serial":11,"step":"continue","name":"","username":"dev","pin":"fixture"}`, false)
+	accept(`{"action":"create","serial":11,"step":"discard"}`, true)
+	accept(finish, false)
+	accept(setup, true)
+	accept(finish, true)
+	accept(finish, false)
+	s = requestState{}
+	accept(`{"action":"read"}`, true)
+	accept(`{"action":"read","serial":11,"step":"setup","newPin":"fixture"}`, false)
+	s = requestState{}
+	accept(`{"action":"pin"}`, false)
+	accept(`{"action":"create"}`, true)
+	accept(`{"action":"create","serial":11,"step":"change","pin":"current","newPin":"fixture"}`, false)
+	accept(`{"action":"create","serial":11,"step":"setup","pin":"current","newPin":"fixture"}`, false)
+}

@@ -248,6 +248,8 @@ namespace TermDesk.RdpPrototype
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetPointer(IntPtr self, out IntPtr value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int GetBoolean(IntPtr self, out short value);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int InvokeNoArguments(IntPtr self);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int UpdateDisplaySettings(IntPtr self,
+            uint width, uint height, uint physicalWidth, uint physicalHeight, uint orientation, uint desktopScale, uint deviceScale);
         private readonly object control;
 
         internal ComVtable(object value)
@@ -290,6 +292,19 @@ namespace TermDesk.RdpPrototype
                 finally { if (attributePointer != IntPtr.Zero) info.ReleaseTypeAttr(attributePointer); Marshal.ReleaseComObject(info); }
             }
             throw new NativeFailure("unavailable-com-interface");
+        }
+
+        internal int UpdateDisplay(DisplaySize size)
+        {
+            IntPtr instance;
+            IntPtr function = Function("IMsRdpClient9", "UpdateSessionDisplaySettings", INVOKEKIND.INVOKE_FUNC, 7, out instance);
+            try
+            {
+                var update = (UpdateDisplaySettings)Marshal.GetDelegateForFunctionPointer(function, typeof(UpdateDisplaySettings));
+                return update(instance, (uint)size.Width, (uint)size.Height, size.PhysicalWidth, size.PhysicalHeight,
+                    0u, (uint)size.DesktopScale, size.DeviceScale);
+            }
+            finally { Marshal.Release(instance); }
         }
 
         internal void Password(string value)
@@ -418,6 +433,7 @@ namespace TermDesk.RdpPrototype
         [DispId(4)] void OnDisconnected(int reason);
         [DispId(7)] void OnChannelReceivedData(string channel, string data);
         [DispId(10)] void OnFatalError(int reason);
+        [DispId(12)] void OnRemoteDesktopSizeChange(int width, int height);
         [DispId(18)] void OnAuthenticationWarningDisplayed();
         [DispId(19)] void OnAuthenticationWarningDismissed();
         [DispId(32)] void OnNetworkStatusChanged(uint quality, int bandwidth, int rtt);
@@ -437,6 +453,7 @@ namespace TermDesk.RdpPrototype
                 Wire.Send(new { type = "file-channel", packet = data });
         }
         public void OnFatalError(int reason) { owner.Fatal("activex-fatal-" + reason.ToString(CultureInfo.InvariantCulture)); }
+        public void OnRemoteDesktopSizeChange(int width, int height) { owner.RemoteSizeChanged(width, height); }
         public void OnAuthenticationWarningDisplayed() { owner.CertificateWarning(); }
         public void OnAuthenticationWarningDismissed() { }
         public void OnNetworkStatusChanged(uint quality, int bandwidth, int rtt) { owner.Network(quality, bandwidth, rtt); }
@@ -496,7 +513,10 @@ namespace TermDesk.RdpPrototype
         private Rectangle requestedBounds;
         private bool startupCovered, shown;
         private DisplaySize requestedDisplay;
-        private bool useLogicalSize;
+        private long initialLayoutDue;
+        private int remoteWidth, remoteHeight;
+        private bool remoteSizeReported, layoutDirty;
+        private Size lastViewport;
 
         private long lastActivity = -500;
         private readonly DisplayResize displayResize = new DisplayResize();
@@ -715,11 +735,12 @@ namespace TermDesk.RdpPrototype
                 startupCovered = value.ContainsKey("startupCovered") && Wire.Boolean(value, "startupCovered");
                 if (visible)
                 {
-                    requestedDisplay = DisplaySize.FromViewport(
+                    DisplaySize next = DisplaySize.FromViewport(
                         value.ContainsKey("displayWidth") ? Wire.Integer(value, "displayWidth", 1, 8192) : rectangle.Width,
                         value.ContainsKey("displayHeight") ? Wire.Integer(value, "displayHeight", 1, 8192) : rectangle.Height,
                         value.ContainsKey("displayScale") ? Wire.Integer(value, "displayScale", 100, 500) : 100);
-                    if (useLogicalSize) requestedDisplay = requestedDisplay.LogicalSize();
+                    if (!started && !next.SameLayout(requestedDisplay)) initialLayoutDue = activityClock.ElapsedMilliseconds + 150;
+                    requestedDisplay = next;
                 }
                 if (!visible || !focus) { resumeOnFocus = false; PauseClipboard("hidden"); ReleaseInput(); }
                 if (closing) return;
@@ -1038,8 +1059,18 @@ namespace TermDesk.RdpPrototype
                 // Neither window is layered and neither needs a custom region.
                 Rectangle bounds = new Rectangle(target.X, target.Y, target.Width, target.Height);
                 if (Bounds != bounds) Bounds = bounds;
-                Rectangle content = new Rectangle(Point.Empty, requestedBounds.Size);
+                DesktopSurface fit = DisplaySize.Fit(remoteWidth, remoteHeight, requestedBounds.Width, requestedBounds.Height);
+                Rectangle content = new Rectangle(fit.X, fit.Y, fit.Width, fit.Height);
                 if (desktop.Bounds != content) desktop.Bounds = content;
+                if (connected && (layoutDirty || lastViewport != requestedBounds.Size))
+                {
+                    layoutDirty = false;
+                    lastViewport = requestedBounds.Size;
+                    Wire.Send(new { type = "metrics", viewportWidth = lastViewport.Width, viewportHeight = lastViewport.Height,
+                        pixelAligned = desktop.ClientSize.Width == remoteWidth && desktop.ClientSize.Height == remoteHeight,
+                        remoteWidth = remoteSizeReported ? (int?)remoteWidth : null,
+                        remoteHeight = remoteSizeReported ? (int?)remoteHeight : null });
+                }
             }
             if (shown != show)
             {
@@ -1062,20 +1093,24 @@ namespace TermDesk.RdpPrototype
             }
             // Wait for the first explicit foreground-tab intent instead of racing a
             // self-signed certificate dialog against the initial asynchronous bounds.
-            if (!started && boundsReceived && requestedFocus && !localInputReleased && ViewIsForeground())
+            if (!started && show && boundsReceived && requestedFocus && !localInputReleased &&
+                activityClock.ElapsedMilliseconds >= initialLayoutDue && ViewIsForeground())
             {
                 started = true; Wire.State("connecting", "starting");
                 try
                 {
-                    // If DPI negotiation is unavailable, SmartSizing can fit a
-                    // logical-sized desktop without changing the physical HWND.
-                    useLogicalSize = !requestedDisplay.SetInitialScale(native.Extended);
-                    if (useLogicalSize) requestedDisplay = requestedDisplay.LogicalSize();
+                    // Keep physical pixels even if the control rejects the DPI hint.
                     DisplaySize size = requestedDisplay;
+                    bool scaleAccepted = size.SetInitialScale(native.Extended);
                     dynamic control = desktop.Ocx;
                     control.DesktopWidth = size.Width; control.DesktopHeight = size.Height;
+                    remoteWidth = size.Width; remoteHeight = size.Height;
+                    remoteSizeReported = false;
                     displayResize.Reset(size);
-                    Wire.Send(new { type = "metrics", desktopWidth = size.Width, desktopHeight = size.Height, requestedDesktopScale = size.DesktopScale, logicalSizeFallback = useLogicalSize, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height });
+                    if (!scaleAccepted) displayResize.RetryOnce(activityClock.ElapsedMilliseconds);
+                    Wire.Send(new { type = "metrics", desktopWidth = size.Width, desktopHeight = size.Height,
+                        requestedDesktopScale = size.DesktopScale, initialScaleAccepted = scaleAccepted,
+                        viewportWidth = requestedBounds.Width, viewportHeight = requestedBounds.Height });
                     // Let the control initialize its native clipboard listener
                     // during negotiation, only with an exclusive foreground grant.
                     UpdateClipboard();
@@ -1085,17 +1120,25 @@ namespace TermDesk.RdpPrototype
             }
         }
 
+        // Do not re-enter the control from its COM callback. ApplyVisibility
+        // reconciles the child and viewport on the next message or timer tick.
+        internal void RemoteSizeChanged(int width, int height)
+        {
+            if (closing || width <= 0 || height <= 0 || width > DisplaySize.Maximum || height > DisplaySize.Maximum) return;
+            remoteWidth = width; remoteHeight = height;
+            remoteSizeReported = layoutDirty = true;
+        }
+
         private void UpdateDisplay(DisplaySize size)
         {
-            bool accepted = false;
-            try
-            {
-                dynamic control = desktop.Ocx;
-                control.UpdateSessionDisplaySettings((uint)size.Width, (uint)size.Height, size.PhysicalWidth, size.PhysicalHeight, 0u, (uint)size.DesktopScale, size.DeviceScale);
-                accepted = true;
-            }
-            catch { /* Unsupported server/control: keep local fitting; never reconnect. */ }
-            Wire.Send(new { type = "metrics", requestedDesktopWidth = size.Width, requestedDesktopHeight = size.Height, requestedDesktopScale = size.DesktopScale, viewportWidth = desktop.ClientSize.Width, viewportHeight = desktop.ClientSize.Height, displayUpdateAccepted = accepted });
+            int hr;
+            try { hr = native.UpdateDisplay(size); }
+            catch (Exception error) { hr = Marshal.GetHRForException(error); }
+            if (hr != 0) displayResize.RetryOnce(activityClock.ElapsedMilliseconds);
+            // S_OK acknowledges the request. Only the size event confirms a change.
+            Wire.Send(new { type = "metrics", requestedDesktopWidth = size.Width, requestedDesktopHeight = size.Height,
+                requestedDesktopScale = size.DesktopScale, displayUpdateAccepted = hr == 0,
+                displayUpdateError = hr == 0 ? null : "0x" + hr.ToString("X8", CultureInfo.InvariantCulture) });
         }
 
         private void ReportCapture()

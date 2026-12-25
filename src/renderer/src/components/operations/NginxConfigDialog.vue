@@ -41,7 +41,7 @@ const filenameError=computed(()=>!props.file && (filename.value||preview.value.d
 const builtin=computed(()=>nginxTemplate(mode.value,siteType.value))
 const ready=computed(()=>!busy.value && !preview.value.issues.length)
 const canWrite=computed(()=>ready.value && props.root && target.value && !filenameError.value && props.file?.text!==text.value)
-const hint=computed(()=>!props.root?'写入需要当前终端的 root 权限。':!target.value?'未找到可写的站点目录，请检查 http 中的 include。':'写入并校验 '+target.value+'，不会自动重载。')
+const hint=computed(()=>!props.root?'写入需要当前终端具备 root 权限。':!target.value?'未找到可写的站点目录，请检查 http 中的 include。':'写入并校验 '+target.value+'，不会自动重载。')
 watch([key,preset],()=>{replacement.value=''})
 watch([text,filename,preset],()=>{failure.value=''})
 function fill(){

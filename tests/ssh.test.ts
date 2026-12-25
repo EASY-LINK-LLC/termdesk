@@ -208,291 +208,40 @@ it('preserves a handshake across lock and clears login material when authenticat
  expect(clear).toHaveBeenCalledOnce()
 })
 
-it('creates only a new user in an idle, freshly verified su shell',async()=>{
+it.each([false,true])('keeps a half-typed command intact across independent management requests (root %s)',async root=>{
+  const ops=await import('../src/main/operations')
+  const accounts=await import('../src/main/linuxAccount')
+  const query=vi.spyOn(ops,'runOperation').mockResolvedValue({manager:'ufw',status:'',active:null,port:22,peer:'192.0.2.1',permissionDenied:true})
+  vi.spyOn(accounts,'isRootSession').mockResolvedValue(root)
+  const remove=vi.spyOn(accounts,'removeLinuxUser').mockResolvedValue()
   vi.mocked(terminalAccount.foregroundShellUid).mockResolvedValue('0')
-  const probe=vi.spyOn(await import('../src/main/sshPortMigration'),'probeSshPort').mockResolvedValue(undefined)
-  const connection=vi.spyOn(await import('../src/main/firewallActivation'),'sshConnectionEnvironment').mockResolvedValue("export SSH_CONNECTION='192.0.2.1 45000 192.0.2.2 22'")
-  const root=vi.spyOn(terminalAccount,'terminalIsRoot').mockResolvedValue(true)
-  const stage=vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,user,script,_signal,run)=>{
-    expect(user).toBe(host.username)
-    expect(script).toContain('user=operator')
-    return run(script.includes('policy=allowUsers')?'verified-allow':'verified-create')
-  })
-  const sessions=new SshSessions(()=>{},async()=>true,vi.fn(),()=>({read:()=>'',save:vi.fn(),clear:vi.fn()}))
-  const id=sessions.create(host)
-  const account={mode:'terminal' as const,username:'operator',sudo:false,credentialId:'00000000-0000-4000-a000-000000000001'}
-  const create=()=>sessions.createAccount(id,account,['ssh-ed25519 AQID'])
-  try {
-    sessions.connect(id,{})
-    await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
-    const channel=mocks.clients[0].channel
-    channel.emit('data',Buffer.from('root@ubuntu:~# '))
-    await expect(create()).rejects.toThrow('刷新')
-    await sessions.terminalAccountRoot(id)
-    await expect(sessions.createAccount(id,{...account,username:host.username},['ssh-ed25519 AQID'])).rejects.toThrow('当前登录账户')
-    root.mockResolvedValueOnce(false)
-    await expect(create()).rejects.toThrow('root 提示符')
-    expect(channel.write).not.toHaveBeenCalled()
-    await sessions.terminalAccountRoot(id)
-    sessions.write(id,'unfinished')
-    await expect(create()).rejects.toThrow('当前终端输入')
-    sessions.write(id,'\x03')
-    channel.emit('data',Buffer.from('\r\nroot@ubuntu:~# '))
-    await sessions.terminalAccountRoot(id)
-    const request=create()
-    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledTimes(3))
-    const command:string=channel.write.mock.calls[2][0]
-    expect(command).toContain('verified-create')
-    const marker=command.match(/TD_[0-9a-f]+/)![0]
-    channel.emit('data',Buffer.from(['',marker,marker+'|TD_UID=1002',marker+'|'+marker+':0','root# '].join('\r\n')))
-    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledTimes(4))
-    const update:string=channel.write.mock.calls[3][0]
-    expect(update).toContain('verified-allow')
-    const next=update.match(/TD_[0-9a-f]+/)![0]
-    channel.emit('data',Buffer.from(['',next,next+'|added',next+'|'+next+':0','root# '].join('\r\n')))
-    await expect(request).resolves.toMatchObject({username:'operator',port:22,keyStatus:'installed',allowUsers:'added'})
-    expect(sessions.host(id).username).toBe(host.username)
-    expect(probe).toHaveBeenCalledOnce()
-  } finally { sessions.closeAll();probe.mockRestore();stage.mockRestore();root.mockRestore();connection.mockRestore() }
-})
-
-it.each(['success','failure','pending input'] as const)('automatically applies the existing account configuration after su: %s',async scenario=>{
-  const linux=await import('../src/main/linuxAccount')
-  const users=vi.spyOn(linux,'listLinuxUsers').mockResolvedValue({isRoot:false,users:[
-    {username:host.username,uid:1001,home:'/home/qa-user',status:'ok'}
-  ]})
-  const root=vi.spyOn(terminalAccount,'terminalIsRoot').mockResolvedValue(true)
-  const stage=vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,_user,_script,_signal,run)=>run('verified-account'))
   const sessions=new SshSessions(()=>{},async()=>true,async()=>{},()=>({read:()=>'',save:()=>{},clear:()=>{}}))
-  const id=sessions.create(host)
-  try {
+  const id=sessions.create({...host,username:root?'root':'devops'})
+  try{
     sessions.connect(id,{})
-    await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
-    const channel=mocks.clients[0].channel
-    channel.emit('data',Buffer.from('[root@rocky-lab devops]# '))
-    await sessions.terminalAccountRoot(id)
-    if(scenario==='pending input')sessions.write(id,'unfinished')
-    const request=sessions.configureLoginAccount(id,host.username,['ssh-ed25519 AQID'],false)
-    if(scenario==='pending input'){
-      await expect(request).rejects.toThrow('当前终端输入')
-      expect(channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['unfinished'])
-      return
+    await vi.waitFor(()=>expect(mocks.clients[0].channel.listenerCount('data')).toBeGreaterThan(0))
+    const {channel}=mocks.clients[0]
+    sessions.write(id,'echo unfinished')
+    expect(await sessions.operation(id,'terminalStatus',undefined)).toMatchObject({restricted:false,root:true})
+    if(root)await sessions.operation(id,'firewall',undefined)
+    else await expect(sessions.operation(id,'firewall',undefined)).rejects.toThrow('当前输入')
+    expect(query).toHaveBeenCalledWith(mocks.clients[0],'firewall',undefined,expect.any(AbortSignal))
+    query.mockRejectedValueOnce(new Error('Permission denied'))
+    await expect(sessions.operation(id,'directories',{path:'/test'})).rejects.toThrow(root?'Permission denied':'当前输入')
+    const user={username:'old',uid:1002,home:'/home/old',status:'ok' as const}
+    if(root){
+      await sessions.removeLinuxUser(id,user,true)
+      expect(remove).toHaveBeenCalledWith(mocks.clients[0],user)
+      await sessions.operation(id,'apply',{manager:'ufw',rules:[]})
+    }else{
+      await expect(sessions.removeLinuxUser(id,user,true)).rejects.toThrow('root')
+      await expect(sessions.operation(id,'apply',{manager:'ufw',rules:[{action:'allow',source:'0.0.0.0/0',port:80,protocol:'tcp',note:''}]})).rejects.toThrow('当前输入')
+      expect(remove).not.toHaveBeenCalled()
     }
-    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledOnce())
-    const command:string=channel.write.mock.calls[0][0]
-    expect(command).toMatch(/verified-account.*\r$/)
-    const marker=command.match(/TD_[0-9a-f]+/)![0]
-    const code=scenario==='success'?0:31
-    channel.emit('data',Buffer.from(['',marker,marker+'|'+marker+':'+code,'root# '].join('\r\n')))
-    if(code)await expect(request).rejects.toThrow('退出码 31')
-    else await expect(request).resolves.toBeUndefined()
-  } finally {sessions.closeAll();stage.mockRestore();root.mockRestore();users.mockRestore()}
-})
-
-it('rechecks the foreground shell and runs confirmed cleanup in that terminal after su',async()=>{
- const events:SshEvent[]=[]
- const sessions=new SshSessions(event=>events.push(event),async()=>true,async()=>{},
-   ()=>({read:()=>'',save:()=>{},clear:()=>{}}))
- const id=sessions.create(host)
- const target={username:'old',uid:1002,home:'/home/old',status:'ok' as const}
- const probe=vi.spyOn(terminalAccount,'terminalIsRoot')
- const run=vi.spyOn(terminalAccount,'runTerminalAccountScript')
- try {
-   sessions.connect(id,{})
-   await vi.waitFor(()=>expect(events.some(e=>e.type==='state' && e.state==='connected')).toBe(true))
-   probe.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
-   expect(await sessions.terminalAccountRoot(id)).toBe(true)
-   await expect(sessions.removeLinuxUser(id,target,false)).rejects.toThrow('切换到 root')
-   await expect(sessions.removeLinuxUser(id,{...target,username:host.username},false)).rejects.toThrow('登录账号')
-   expect(run).not.toHaveBeenCalled()
-   probe.mockResolvedValue(true)
-   run.mockImplementation(async(client,channel,login,script,_signal,ready)=>{
-     expect(client).toBe(mocks.clients[0])
-     expect(channel).toBe(mocks.clients[0].channel)
-     expect(login).toBe(host.username)
-     expect(script).toContain('old\n1002\n/home/old\n')
-     ready()
-     return 31
-   })
-   await expect(sessions.removeLinuxUser(id,target,false)).rejects.toThrow('账号信息已变化')
-   expect(events).toContainEqual({id,type:'cleanup-command-ready'})
-   run.mockResolvedValueOnce(0)
-   await expect(sessions.removeLinuxUser(id,target,false)).resolves.toBeUndefined()
- } finally {
-   sessions.closeAll()
-   probe.mockRestore()
-   run.mockRestore()
- }
-})
-
-it('reads UFW rules from the selected su shell only on an explicit refresh', async () => {
-  const ops = await import('../src/main/operations')
-  const info = {manager:'ufw' as const,peer:'192.0.2.1',port:22,status:'',active:null,terminalOnly:true}
-  const query = vi.spyOn(ops,'runOperation').mockResolvedValue(info)
-  const probe = vi.spyOn(terminalAccount,'terminalIsRoot')
-  const events: SshEvent[] = []
-  const sessions = new SshSessions(event=>events.push(event),async()=>true)
-  const id = sessions.create(host)
-  try {
-    sessions.connect(id,{})
-    await vi.waitFor(()=>expect(events.some(e=>e.type==='state' && e.state==='connected')).toBe(true))
-    const channel = mocks.clients[0].channel
-    expect(await sessions.operation(id,'firewall',undefined)).toEqual(info)
-    expect(channel.write).not.toHaveBeenCalled()
-    probe.mockResolvedValueOnce(false)
-    await expect(sessions.operation(id,'firewall',{useTerminal:true})).resolves.toEqual(info)
-    expect(channel.write).not.toHaveBeenCalled()
-    probe.mockResolvedValue(true)
-    channel.emit('data', Buffer.from('root# '))
-    const read = sessions.operation(id,'firewall',{useTerminal:true})
-    await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledOnce())
-    const command = channel.write.mock.calls[0][0] as string
-    expect(command).toContain('ufw status verbose')
-    expect(command).toMatch(/\r$/)
-    const marker = command.match(/TD_[0-9a-f]+/)![0]
-    const rule = '8443/tcp on eth0  ALLOW IN  192.0.2.10'
-    const prefix = marker+'|'
-    const response = command+'\r\n'+marker+'\r\n'+prefix+'Status: active\r\n'+prefix+rule+'\r\n'
-    for (const char of response) channel.emit('data',Buffer.from(char))
-    channel.emit('data',Buffer.from('其他终端消息\r\n'+prefix+marker+':0\r\nroot# '))
-    expect(await read).toEqual({...info,active:true,status:'Status: active\n'+rule})
-    const visible = events.flatMap(event=>event.type==='data' ? [Buffer.from(event.data,'base64')] : [])
-    expect(Buffer.concat(visible).toString()).toBe('root# \r\n其他终端消息\r\nroot# ')
-    query.mockResolvedValueOnce({...info,active:false,status:'Status: inactive',terminalOnly:false})
-    expect(await sessions.operation(id,'firewall',{useTerminal:true})).toMatchObject({active:false})
-    expect(channel.write).toHaveBeenCalledTimes(1)
-  } finally {
-    sessions.closeAll()
-    probe.mockRestore()
-    query.mockRestore()
-  }
-})
-
-describe('quiet firewall refresh after su', () => {
-  async function connect(manager: 'ufw'|'firewalld') {
-    const ops = await import('../src/main/operations')
-    vi.spyOn(ops, 'runOperation').mockResolvedValue({manager, peer:'192.0.2.1', port:22, status:'', active:null, terminalOnly:true})
-    vi.spyOn(terminalAccount, 'terminalIsRoot').mockResolvedValue(true)
-    const events: SshEvent[] = []
-    const sessions = new SshSessions(event => events.push(event), async () => true)
-    const id = sessions.create(host)
-    sessions.connect(id, {})
-    await vi.waitFor(() => expect(events.some(e => e.type === 'state' && e.state === 'connected')).toBe(true))
-    return {sessions, id, events, channel:mocks.clients.at(-1).channel}
-  }
-
-  afterEach(() => vi.restoreAllMocks())
-
-  it('keeps partial input intact and skips a busy or changed prompt', async () => {
-    const {sessions, id, channel, events} = await connect('ufw')
-    try {
-      sessions.write(id, 'echo')
-      await expect(sessions.operation(id, 'firewall', {useTerminal:true})).rejects.toThrow('当前输入')
-      sessions.write(id, '\x03')
-      channel.emit('data', Buffer.from('> '))
-      await expect(sessions.operation(id, 'firewall', {useTerminal:true})).rejects.toThrow('无法识别')
-      channel.emit('data', Buffer.from('\r\nroot# '))
-      const checking = sessions.operation(id, 'firewall', {useTerminal:true})
-      sessions.write(id, 'pwd\r')
-      channel.emit('data', Buffer.from('/tmp\r\nroot# '))
-      await expect(checking).rejects.toThrow('终端正在使用')
-      expect(channel.write.mock.calls.map(([data]: [string]) => data)).toEqual(['echo', '\x03', 'pwd\r'])
-    } finally { sessions.closeAll() }
-  })
-
-  it.each([false, true])('submits reviewed rules after su and keeps the receipt in the panel (error %s)', async failed => {
-    const {sessions,id,channel,events} = await connect('ufw')
-    try {
-      const linux = await import('../src/main/linuxAccount')
-      vi.spyOn(linux,'execute').mockResolvedValue({code:0,output:'192.0.2.1 12345 192.0.2.2 32221'})
-      vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,_user,_script,_signal,run)=>run('verified-command'))
-      channel.emit('data',Buffer.from('root# '))
-      events.length = 0
-      const request = sessions.operation(id,'apply',{manager:'ufw',useTerminal:true,rules:[
-        {direction:'in',protocol:'tcp',action:'allow',port:443,source:'0.0.0.0/0',note:''}
-      ]})
-      await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledOnce())
-      const command:string = channel.write.mock.calls[0][0]
-      expect(command).toMatch(/verified-command.*\r$/)
-      const marker = command.match(/TD_[0-9a-f]+/)![0]
-      const json = JSON.stringify(failed ? {error:'规则冲突'} : {data:{done:1,error:''}})
-      channel.emit('data',Buffer.from([command,marker,marker+'|'+json,marker+'|'+marker+':0','root# '].join('\r\n')))
-      if (failed) await expect(request).rejects.toThrow('规则冲突')
-      else expect(await request).toEqual({done:1,error:''})
-      const visible = events.flatMap(e=>e.type==='data' ? [Buffer.from(e.data,'base64')] : [])
-      expect(Buffer.concat(visible).toString()).toBe('\r\x1b[2Kroot# ')
-    } finally { sessions.closeAll() }
-  })
-
-  it.each([0, 1])('routes firewalld zones, policies and errors to the panel (exit %i)', async (code) => {
-    const {sessions, id, channel, events} = await connect('firewalld')
-    try {
-      channel.emit('data', Buffer.from('[root@rocky ~]# '))
-      events.length = 0
-      const read = sessions.operation(id, 'firewall', {useTerminal:true})
-      await vi.waitFor(() => expect(channel.write).toHaveBeenCalledOnce())
-      const command: string = channel.write.mock.calls[0][0]
-      const marker = command.match(/TD_[0-9a-f]+/)![0]
-      const zone = 'public\n  target: default'
-      const status = code ? 'permission denied' : [zone, 'TD_ZONES', zone, 'TD_POLICIES', 'td-host-out'].join('\n')
-      const lines = status.split('\n').map(line => marker + '|' + line)
-      channel.emit('data', Buffer.from([command, marker, ...lines, marker+'|'+marker+':'+code, 'root# '].join('\r\n')))
-      if (code) await expect(read).rejects.toThrow('permission denied')
-      else expect(await read).toMatchObject({active:true, zone:'public', status:zone, zoneStatus:zone, policies:'td-host-out'})
-      const visible = events.flatMap(e => e.type === 'data' ? [Buffer.from(e.data, 'base64')] : [])
-      expect(Buffer.concat(visible).toString()).toBe('\r\x1b[2Kroot# ')
-    } finally { sessions.closeAll() }
-  })
-})
-
-describe('directory scan after su', () => {
-  afterEach(() => vi.restoreAllMocks())
-  async function connect() {
-    const ops = await import('../src/main/operations')
-    const normal = vi.spyOn(ops,'runOperation').mockResolvedValue([])
-    const probe = vi.spyOn(terminalAccount,'terminalIsRoot').mockResolvedValue(true)
-    const staged = vi.spyOn(terminalAccount,'withVerifiedTerminalScript').mockImplementation((_client,_user,_script,_signal,run)=>run('verified-scan'))
-    const events:SshEvent[]=[]
-    const sessions=new SshSessions(event=>events.push(event),async()=>true)
-    const id=sessions.create(host)
-    sessions.connect(id,{})
-    await vi.waitFor(()=>expect(events.some(e=>e.type==='state' && e.state==='connected')).toBe(true))
-    const channel=mocks.clients.at(-1).channel
-    channel.emit('data',Buffer.from('root# '))
-    return {sessions,id,channel,normal,probe,staged}
-  }
-  it('uses the verified root terminal for the selected path and handles cancellation',async()=>{
-    const {sessions,id,channel,normal,staged}=await connect()
-    try {
-      const path="/root/a'b\nTD_DISK_INPUT"
-      const rows=[{path:path+'/subdir',size:4096}]
-      const reading=sessions.operation(id,'directories',{path})
-      await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledOnce())
-      expect(staged.mock.calls[0][2]).toContain(JSON.stringify({kind:'directories',input:{path}}))
-      const marker=channel.write.mock.calls[0][0].match(/TD_[0-9a-f]+/)[0]
-      channel.emit('data',Buffer.from(['',marker,marker+'|'+JSON.stringify({data:rows}),marker+'|'+marker+':0','root# '].join('\r\n')))
-      expect(await reading).toEqual(rows)
-      const again=sessions.operation(id,'directories',{path})
-      await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledTimes(2))
-      sessions.cancelScan(id)
-      await expect(again).rejects.toThrow('扫描已取消')
-      expect(channel.write.mock.calls.at(-1)[0]).toBe('\x03')
-      expect(normal).not.toHaveBeenCalled()
-    } finally {sessions.closeAll()}
-  })
-  it('keeps ordinary scans on the login channel and protects pending input',async()=>{
-    const {sessions,id,normal,probe,staged}=await connect()
-    try {
-      probe.mockResolvedValue(false)
-      expect(await sessions.operation(id,'directories',{path:'/tmp'})).toEqual([])
-      probe.mockResolvedValue(true)
-      sessions.write(id,'echo')
-      normal.mockRejectedValueOnce(new Error('du: Permission denied'))
-      await expect(sessions.operation(id,'directories',{path:'/root'})).rejects.toThrow('SSH 登录账户')
-      expect(probe).toHaveBeenCalledOnce()
-      expect(staged).not.toHaveBeenCalled()
-    } finally {sessions.closeAll()}
-  })
+    sessions.cancelScan(id)
+    sessions.write(id,'\x06\n')
+    expect(channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['echo unfinished','\x06\n'])
+  }finally{sessions.closeAll();vi.restoreAllMocks()}
 })
 
 it('follows Docker output on a separate channel and closes only the matching subscription',async()=>{
@@ -563,12 +312,12 @@ it('streams Supervisor logs on an independent channel across terminal input and 
   } finally {sessions.closeAll();run.mockRestore()}
 })
 
-it('keeps independent Supervisor reads active and defers privileged fallback during shell input',async()=>{
+it('never borrows the terminal when independent Supervisor log reads lack permission',async()=>{
   const ops=await import('../src/main/operations')
   const run=vi.spyOn(ops,'runOperation').mockResolvedValue('log')
   const sessions=new SshSessions(()=>{},async()=>true)
   const id=sessions.create(host)
-  const request={process:'web',stream:'stdout'}
+  const request={process:'web',stream:'stdout',token:'a'.repeat(36)}
   try{
     sessions.connect(id,{})
     const client=mocks.clients[0]
@@ -579,9 +328,9 @@ it('keeps independent Supervisor reads active and defers privileged fallback dur
     sessions.write(id,'wget')
     await expect(pending).resolves.toBe('log')
     run.mockRejectedValue(new Error('Permission denied'))
-    await expect(sessions.operation(id,'supervisorLog',request)).resolves.toBeNull()
+    await expect(sessions.operation(id,'supervisorLog',request)).rejects.toThrow(/登录账号|Permission denied/)
     guard.mockResolvedValueOnce('busy')
-    await expect(sessions.operation(id,'supervisorLog',request)).resolves.toBeNull()
+    await expect(sessions.operation(id,'supervisorLog',request)).rejects.toThrow(/登录账号|Permission denied/)
     expect(client.channel.write).toHaveBeenCalledOnce()
     guard.mockRejectedValueOnce(new Error('嵌套 SSH'))
     await expect(sessions.operation(id,'supervisorLog',request)).rejects.toThrow('嵌套 SSH')
@@ -609,10 +358,9 @@ it('keeps sampling on the login connection while typing during the foreground ch
     expect(run).toHaveBeenCalledTimes(2)
     expect(run).toHaveBeenCalledWith(client,'performance',undefined,expect.any(AbortSignal))
     expect(client.channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['cat /etc/s','hells\r'])
-    const pending=sessions.operation(id,'performance',undefined)
+    expect(guard).not.toHaveBeenCalled()
     sessions.close(id)
-    await expect(pending).rejects.toThrow()
-    expect(run).toHaveBeenCalledTimes(2)
+    await expect(sessions.operation(id,'performance',undefined)).rejects.toThrow()
   } finally { sessions.closeAll(); run.mockRestore() }
 })
 
@@ -626,7 +374,13 @@ it('blocks nested SSH management at dispatch and allows the next request after e
     await vi.waitFor(()=>expect(mocks.clients[0]?.channel.listenerCount('data')).toBeGreaterThan(0))
     const guard=vi.mocked(terminalAccount.foregroundShellUid)
     guard.mockRejectedValue(new Error('终端正在使用嵌套 SSH'))
-    await expect(sessions.operation(id,'performance',undefined)).rejects.toThrow('嵌套 SSH')
+    expect(await sessions.operation(id,'terminalStatus',undefined)).toEqual({restricted:true})
+    for(const kind of ['performance','network','mounts'] as const)await sessions.operation(id,kind,undefined)
+    expect(run).toHaveBeenCalledTimes(3)
+    run.mockClear()
+    for(const kind of ['firewall','softwareInventory','tuning','softwareVersions'] as const)
+      await expect(sessions.operation(id,kind,undefined)).rejects.toThrow('嵌套 SSH')
+    await expect(sessions.initializationUsed(id)).rejects.toThrow('嵌套 SSH')
     await expect(sessions.operation(id,'apply',{})).rejects.toThrow('嵌套 SSH')
     await expect(sessions.listLinuxUsers(id)).rejects.toThrow('嵌套 SSH')
     await expect(sessions.removeLinuxUser(id,{username:'old',uid:1002,home:'/home/old',status:'ok'},true)).rejects.toThrow('嵌套 SSH')
@@ -634,17 +388,19 @@ it('blocks nested SSH management at dispatch and allows the next request after e
     expect(mocks.clients[0].channel.write).not.toHaveBeenCalled()
     sessions.write(id,'exit\r')
     guard.mockResolvedValue('1001')
-    await expect(sessions.operation(id,'mounts',undefined)).resolves.toEqual([])
+    expect(await sessions.operation(id,'terminalStatus',undefined)).toMatchObject({restricted:false})
+    await expect(sessions.operation(id,'firewall',undefined)).resolves.toEqual([])
     expect(run).toHaveBeenCalledOnce()
   } finally { sessions.closeAll(); run.mockRestore() }
 })
 
-it('allows software inventory without root and checks the foreground UID again before changing packages', async () => {
+it('refreshes software permissions after su and drops them after exit', async () => {
   const ops=await import('../src/main/operations')
   const inventory={manager:'apt' as const,products:{nginx:{nginx:'1.2'},docker:{},mysql:{},postgresql:{},redis:{},supervisor:{}}}
   const query=vi.spyOn(ops,'runOperation').mockResolvedValue(inventory)
   const probe=vi.mocked(terminalAccount.foregroundShellUid)
   const sessions=new SshSessions(()=>{},async()=>true)
+  vi.spyOn(await import('../src/main/linuxAccount'),'isRootSession').mockResolvedValue(false)
   const id=sessions.create(host)
   try {
     sessions.connect(id,{})
@@ -652,27 +408,26 @@ it('allows software inventory without root and checks the foreground UID again b
     const channel=mocks.clients[0].channel
     channel.emit('data',Buffer.from('root# '))
     await expect(sessions.operation(id,'softwareInventory',undefined)).resolves.toMatchObject({terminalRoot:false})
-    await expect(sessions.operation(id,'softwareInstall',{})).rejects.toThrow('切换到 root')
-    await expect(sessions.operation(id,'softwareRemove',{})).rejects.toThrow('切换到 root')
-    await expect(sessions.operation(id,'writeSupervisorConfig',{})).rejects.toThrow('切换到 root')
-    await expect(sessions.operation(id,'updateSupervisorConfig',{})).rejects.toThrow('切换到 root')
-    await expect(sessions.operation(id,'supervisorProcessAction',{process:'web',action:'stop'})).rejects.toThrow('切换到 root')
-    await expect(sessions.operation(id,'dockerContainerAction',{id:'a'.repeat(64),action:'stop'})).rejects.toThrow('切换到 root')
-    expect(query).toHaveBeenCalledTimes(1)
-    const selection={product:'nginx',manager:'apt',packages:{nginx:'1.2'}}
-    probe.mockResolvedValueOnce('0').mockResolvedValueOnce('1001')
-    await expect(sessions.operation(id,'softwareRemove',selection)).rejects.toThrow('切换到 root')
-    expect(channel.write).not.toHaveBeenCalled()
+    sessions.write(id,'su\r')
     probe.mockResolvedValue('0')
+    expect(await sessions.operation(id,'terminalStatus',undefined)).not.toMatchObject({root:true})
+    channel.emit('data',Buffer.from('root@wallet:/home/devops# '))
+    expect(await sessions.operation(id,'terminalStatus',undefined)).toMatchObject({root:true})
     await expect(sessions.operation(id,'softwareInventory',undefined)).resolves.toMatchObject({terminalRoot:true})
-    await expect(sessions.operation(id,'softwareRemove',selection)).resolves.toEqual({submitted:true})
-    expect(channel.write).toHaveBeenCalledWith(expect.stringMatching(/^\/usr\/bin\/apt-get /),expect.any(Function))
-  } finally { sessions.closeAll();query.mockRestore() }
+    probe.mockResolvedValue('1001')
+    await expect(sessions.operation(id,'softwareInventory',undefined)).resolves.toMatchObject({terminalRoot:false})
+    for(const kind of ['softwareInstall','writeSupervisorConfig','updateSupervisorConfig','dockerDatabase'] as const)
+      await expect(sessions.operation(id,kind,{})).rejects.toThrow('root')
+    const removal=await sessions.operation(id,'softwareRemove',{product:'nginx',manager:'apt',packages:{nginx:'1.2'}})
+    expect(removal).toMatchObject({command:expect.stringContaining("remove 'nginx'")})
+    expect(channel.write.mock.calls.map(([data]:[string])=>data)).toEqual(['su\r'])
+  }finally{sessions.closeAll();vi.restoreAllMocks()}
 })
 
 it.each([0,100])('runs a direct-root Supervisor install outside the PTY and reports exit %i', async code=>{
   const ops=await import('../src/main/operations')
   const {PassThrough}=await import('node:stream')
+  vi.spyOn(await import('../src/main/linuxAccount'),'isRootSession').mockResolvedValue(true)
   const choice={name:'supervisor',version:'4.2.5-1ubuntu0.1',action:'install' as const,preferred:true,packages:{supervisor:'4.2.5-1ubuntu0.1'}}
   const query=vi.spyOn(ops,'runOperation').mockResolvedValue({manager:'apt',installed:{},choices:[choice],reason:''})
   vi.mocked(terminalAccount.foregroundShellUid).mockResolvedValue('0')
@@ -695,10 +450,11 @@ it.each([0,100])('runs a direct-root Supervisor install outside the PTY and repo
     if(code)await expect(done).rejects.toThrow('100')
     else await expect(done).resolves.toEqual({installed:true})
     expect(client.channel.write).not.toHaveBeenCalled()
-  } finally {sessions.closeAll();query.mockRestore()}
+  } finally {sessions.closeAll();vi.restoreAllMocks()}
 })
 
-it('binds tuning to the SSH login and requires a foreground root shell for changes', async () => {
+it('binds tuning to the SSH login and requires root on the independent connection for changes', async () => {
+  vi.spyOn(await import('../src/main/linuxAccount'),'isRootSession').mockResolvedValue(false)
   const ops=await import('../src/main/operations')
   const query=vi.spyOn(ops,'runOperation').mockResolvedValue('fixture')
   const sessions=new SshSessions(()=>{},async()=>true)
@@ -712,5 +468,60 @@ it('binds tuning to the SSH login and requires a foreground root shell for chang
     vi.mocked(terminalAccount.foregroundShellUid).mockRejectedValue(new Error('嵌套 SSH'))
     await expect(sessions.operation(id,'tuning',undefined)).rejects.toThrow('嵌套 SSH')
     expect(query).toHaveBeenCalledOnce()
-  } finally { sessions.closeAll();query.mockRestore() }
+  } finally { sessions.closeAll();query.mockRestore();vi.restoreAllMocks() }
+})
+
+it.each(['ok','staging failed','exit','lock','disconnect'] as const)('owns input only during an elevated firewall read: %s',async scenario=>{
+  const ops=await import('../src/main/operations')
+  const pty=await import('../src/main/terminalOperations')
+  const snapshot={manager:'ufw' as const,status:'',active:null,permissionDenied:true,port:22,peer:'192.0.2.1'}
+  vi.spyOn(ops,'runOperation').mockResolvedValue(snapshot)
+  vi.spyOn(await import('../src/main/firewallActivation'),'sshConnectionEnvironment').mockResolvedValue('export SSH_CONNECTION=fixture')
+  const guard=vi.mocked(terminalAccount.foregroundShellUid).mockResolvedValue('0')
+  let start!:()=>void
+  const stage=new Promise<void>(resolve=>{start=resolve})
+  vi.spyOn(pty,'withVerifiedTerminalScript').mockImplementation(async(_c,user,script,_signal,run)=>{
+    expect(user).toBe(host.username)
+    expect(script).toContain('export SSH_CONNECTION=fixture')
+    expect(script).toContain('"kind":"firewall"')
+    await stage
+    if(scenario==='staging failed')throw new Error('staging failed')
+    return run('true')
+  })
+  const events:SshEvent[]=[]
+  const sessions=new SshSessions(event=>events.push(event),async()=>true)
+  const id=sessions.create(host)
+  const locks=()=>events.filter(e=>e.type==='terminal-input-lock').map(e=>e.locked)
+  try{
+    sessions.connect(id,{})
+    const client=mocks.clients[0],channel=client.channel
+    await vi.waitFor(()=>expect(channel.listenerCount('data')).toBeGreaterThan(0))
+    channel.emit('data',Buffer.from('root# '))
+    const request=sessions.operation(id,'firewall',undefined)
+    const expected=scenario==='ok'?expect(request).resolves.toMatchObject({active:true}):expect(request).rejects.toThrow()
+    await vi.waitFor(()=>expect(locks()).toEqual([true]))
+    expect(()=>sessions.write(id,'x')).toThrow('已暂停')
+    expect(()=>sessions.write(id,'\x03')).toThrow('已暂停')
+    await expect(sessions.operation(id,'performance',undefined)).resolves.toBeDefined()
+    await expect(sessions.operation(id,'setZoneTarget',{zone:'public',target:'DROP',previous:'default',confirmReload:true})).rejects.toThrow('终端正在执行其他操作')
+    if(scenario==='exit')guard.mockResolvedValue('1001')
+    start()
+    if(scenario!=='exit'&&scenario!=='staging failed'){
+      await vi.waitFor(()=>expect(channel.write).toHaveBeenCalledOnce())
+      if(scenario==='disconnect')sessions.close(id)
+      else{
+        if(scenario==='lock')sessions.lock()
+        expect(()=>sessions.write(id,'pasted\n')).toThrow('已暂停')
+        const marker=channel.write.mock.calls[0][0].match(/TD_[a-f0-9]{32}/)[0]
+        const text=['echo',marker,marker+'|{"data":{"active":true}}',marker+'|'+marker+':0','root# '].join('\r\n')
+        for(const byte of Buffer.from(text))channel.emit('data',Buffer.from([byte]))
+      }
+    }else expect(channel.write).not.toHaveBeenCalled()
+    await expected
+    expect(locks()).toEqual([true,false])
+    if(scenario!=='disconnect'){
+      sessions.write(id,'user')
+      expect(channel.write.mock.calls.at(-1)[0]).toBe('user')
+    }
+  }finally{sessions.closeAll();vi.restoreAllMocks()}
 })

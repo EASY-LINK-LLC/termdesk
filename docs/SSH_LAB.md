@@ -1,6 +1,8 @@
 # 五台 SSH 测试容器
 
-从项目根目录执行以下命令，会删除并重新创建五个实验容器，丢弃上轮测试安装的软件、账户、端口和防火墙改动。命令会等待 systemd 就绪，并逐台验收。其他 Docker 项目不受影响。
+这五台主机归在 Docker Desktop 的 `opsdesk` 项目内，使用独立网络。仅需启停时在本目录对应的 Compose 文件上指定服务名，避免影响同组应用。
+
+从 TermDesk 项目根目录执行以下命令，会删除并重新创建五个实验容器，丢弃上轮测试安装的软件、账户、端口和防火墙改动。命令会等待 systemd 就绪，并逐台验收。其他 Docker 项目不受影响。
 
 ```sh
 tests/fixtures/ssh-lab/rebuild.sh
@@ -48,14 +50,16 @@ docker build --pull=false -f tests/fixtures/ssh-lab/Dockerfile.almalinux \
 运行环境需支持私有 cgroup v2 命名空间。启动脚本仅在挂载容器自己的 cgroup 时使用 SYS_ADMIN，启动 systemd 前从进程能力集中移除它。NET_ADMIN 用于容器自己的防火墙。若验收失败，可用以下命令查看对应容器，这里以 Ubuntu 为例。
 
 ```sh
-docker logs termdesk-ssh-lab-ubuntu-1
-docker exec termdesk-ssh-lab-ubuntu-1 systemctl --failed
-docker exec termdesk-ssh-lab-ubuntu-1 systemctl status ssh.service ufw.service
+docker logs opsdesk-ubuntu-1
+docker exec opsdesk-ubuntu-1 systemctl --failed
+docker exec opsdesk-ubuntu-1 systemctl status ssh.service ufw.service
 ```
 
 ## 隔离测试账户和 SSH 端口
 
 `tests/account-key-changes.test.ts` 会从指定镜像启动临时容器，使用容器回环地址和临时软件密钥，分别验证 root 直连和普通用户提权后的初始化。无需重建上述五台实验机。每轮检查新端口登录、旧端口关闭、root 密码轮换和本机保存顺序。公钥增删另有独立用例。
+
+其中 `YubiKey su (remote=false, proved=true)` 在同一个隔离容器启动第二个 sshd，使用不同主机密钥和账号验证 A 到 B。测试使用真实 OpenSSH 客户端和软件模拟的 FIDO2 签名，B 在两端均无预存记录。首次提示时回答 `no` 验证连接终止，重试回答 `yes` 后核对签名请求中的主机指纹，再确认登录。随后检查关闭转发、A 记住 B 后再次签名仍需确认，以及锁定取消。已在 Ubuntu 和 AlmaLinux 9 的实验镜像通过。实体钥匙、Windows 客户端与实际 Rocky Linux 环境仍需单独验收。
 
 ```sh
 export TERMDESK_ACCOUNT_TEST_IMAGE=termdesk-ssh-lab-ubuntu-systemd:v1

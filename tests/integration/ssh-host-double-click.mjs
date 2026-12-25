@@ -25,11 +25,11 @@ try {
     let next=0
     const listeners=new Set()
     const bound={id:'bound',name:'fixture',kind:'password',username:'root',hosts:[]}
-    window.attempts=[]
+    window.attempts=[];window.writes=[]
     window.termdesk={
       vault:{available:async()=>true,forHost:async host=>host.id==='saved-ssh'?bound:null,list:async()=>[bound]},
       ssh:{create:async host=>{window.attempts.push({host});return String(++next)},
-        resize:async()=>{},close:async()=>{},history:async()=>[],
+        write:async(id,data)=>window.writes.push([id,data]),resize:async()=>{},close:async()=>{},history:async()=>[],
         onEvent:fn=>{listeners.add(fn);return ()=>listeners.delete(fn)},
         connect:async(id,auth)=>{window.attempts[Number(id)-1].auth={...auth};for(const fn of listeners)fn({id,type:'state',state:'connected',message:''})}}
     }
@@ -39,6 +39,12 @@ try {
     await card('Saved SSH').dblclick()
     await page.waitForFunction(n=>document.querySelectorAll('.top-session-tab.online').length===n,i,{timeout:7000})
   }
+  await page.locator('.xterm-screen:visible').click()
+  await page.keyboard.press('Control+f')
+  await page.keyboard.press('Control+j')
+  assert.deepEqual(await page.evaluate(()=>window.writes),[['2','\x06'],['2','\n']])
+  assert.equal(await page.locator('.xterm-helper-textarea:focus').count(),1)
+  assert.equal(await page.locator('.terminal-search:visible,.tab-jump:visible').count(),0)
   await page.locator('.xterm-screen:visible').click({button:'right'})
   await page.getByRole('menuitem',{name:'粘贴',exact:true}).waitFor()
   await page.keyboard.press('Escape')

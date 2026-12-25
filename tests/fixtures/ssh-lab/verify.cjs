@@ -21,7 +21,7 @@ function banner(port) {
 }
 
 async function verify(name, i) {
-  const ctr = 'termdesk-ssh-lab-' + name + '-1'
+  const ctr = 'opsdesk-' + name + '-1'
   const port = 22221 + i
   const ufw = i < 2
   const ssh = ufw ? 'ssh.service' : 'sshd.service'

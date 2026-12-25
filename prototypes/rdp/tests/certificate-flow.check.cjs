@@ -387,7 +387,7 @@ test('login channel binds one approval to the foreground session and rejects lat
   assert.deepEqual(mock.events.filter(e=>e.type==='login-request'),[{id,type:'login-request'}])
   const ticket=claim()
   assert.throws(claim)
-  assert.throws(()=>ticket.allowCard('QQ=='))
+  assert.equal(ticket.allowCard,undefined)
   assert.throws(()=>ticket.submit(Buffer.alloc(69,1)))
   assert.equal(replies().length,0)
   await mock.call('activate',null)
@@ -446,22 +446,43 @@ for(const action of ['approve','cancel','lock','timeout'])test('remote login tic
   assert.deepEqual(replies.map(p=>p.packet),action==='cancel'?[]:[prefix+response])
 })
 
-test('card ID is released separately and only while the confirmed reader is shared',async t=>{
+test('reports confirmed sharing independently of device presence and blocks client prompts while on',async t=>{
   const mock=await bridge(t,await temporary(t))
   const {id,child}=await mock.connect()
   mock.native(child,{type:'ready',smartcardHotplug:true})
   mock.native(child,{type:'state',state:'connected'})
+  const nonce='c'.repeat(32)
+  const check=mode=>{
+    mock.native(child,{type:'public-key-request',packet:'mode:'+nonce})
+    assert.deepEqual(child.writes.at(-1),{type:'public-key-response',packet:nonce+':'+mode})
+  }
+  check('client')
   const enable=mock.call('command',{id,action:'smartcard-on'})
   mock.dialogs[0].resolve({response:1})
   await enable
-  const prefix='c'.repeat(32)+':'
-  mock.native(child,{type:'login-request',packet:prefix+'YQ=='})
-  const ticket=mock.runtime.invoke('login-offer',id)
-  assert.throws(()=>ticket.allowCard('QQ=='))
+  const probe=()=>mock.native(child,{type:'public-key-request',packet:'mode:'+nonce})
+  probe()
+  assert.equal(child.writes.at(-1).type,'smartcard-share')
   mock.native(child,{type:'smartcard-result',attach:true,success:true})
-  ticket.allowCard('QQ==')
-  assert.throws(()=>ticket.allowCard('QQ=='))
-  assert.equal(child.writes.filter(p=>p.type==='login-response')[0].packet,prefix+'card:QQ==')
+  assert.equal(child.writes.at(-1).packet,nonce+':card')
+  check('card')
+  mock.native(child,{type:'login-request',packet:nonce+':YQ=='})
+  assert.equal(child.writes.at(-1).packet,nonce+':cancel')
+  mock.native(child,{type:'public-key-request',packet:'get2:'+nonce})
+  assert.equal(child.writes.at(-1).packet,nonce+':cancel')
+  assert.ok(!mock.events.some(e=>['login-request','public-key-request'].includes(e.type)))
+  await mock.call('command',{id,action:'smartcard-off'})
+  probe()
+  assert.equal(child.writes.at(-1).type,'smartcard-share')
+  mock.native(child,{type:'smartcard-result',attach:false,success:true})
+  assert.equal(child.writes.at(-1).packet,nonce+':client')
+  check('client')
+  const again=mock.call('command',{id,action:'smartcard-on'})
+  mock.dialogs[1].resolve({response:1})
+  await again
+  probe()
+  mock.native(child,{type:'smartcard-result',attach:true,success:false})
+  assert.equal(child.writes.at(-1).packet,nonce+':busy')
 })
 
 for (const step of ['ready','cancel','lock']) test('matched SSH key waits for its own server acknowledgement: '+step,async t=>{

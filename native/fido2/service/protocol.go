@@ -40,6 +40,7 @@ func credential(m map[string]any) bool {
 type requestState struct {
 	action   string
 	complete bool
+	pending  uint32
 }
 
 func validInitialRequest(action string, m map[string]any) bool {
@@ -68,21 +69,41 @@ func validInitialRequest(action string, m map[string]any) bool {
 
 // The action is fixed before the user selects a key. The PIN submission
 // repeats that action and must never turn a read into a create.
-func validSubmission(action string, m map[string]any) bool {
+func (s *requestState) submit(m map[string]any) bool {
 	serial, ok := m["serial"].(float64)
-	if !ok || serial <= 0 || serial != float64(uint32(serial)) || m["action"] != action || !text(m, "pin", 63) {
+	if !ok || serial <= 0 || serial != float64(uint32(serial)) || m["action"] != s.action {
 		return false
 	}
-	switch action {
-	case "read":
-		return onlyFields(m, "action", "serial", "pin")
-	case "create":
-		name, ok := m["name"].(string)
-		return onlyFields(m, "action", "serial", "pin", "name", "username") &&
-			ok && len(name) <= 64 && text(m, "username", 64)
-	default:
+	if s.action == "read" {
+		return onlyFields(m, "action", "serial", "pin") && text(m, "pin", 63)
+	}
+	if s.action != "create" {
 		return false
 	}
+	step, hasStep := m["step"]
+	if step == "setup" {
+		if !onlyFields(m, "action", "serial", "step", "newPin") ||
+			!text(m, "newPin", 63) || utf8.RuneCountInString(m["newPin"].(string)) < 4 {
+			return false
+		}
+		s.pending = uint32(serial)
+		return true
+	}
+	if step == "discard" {
+		if s.pending != uint32(serial) || !onlyFields(m, "action", "serial", "step") {
+			return false
+		}
+		s.pending = 0
+		return true
+	}
+	name, ok := m["name"].(string)
+	if !ok || len(name) > 64 || !text(m, "username", 64) {
+		return false
+	}
+	if hasStep {
+		return step == "continue" && s.pending == uint32(serial) && onlyFields(m, "action", "serial", "step", "name", "username")
+	}
+	return onlyFields(m, "action", "serial", "pin", "name", "username") && text(m, "pin", 63)
 }
 
 func (s *requestState) accept(line []byte) ([]byte, error) {
@@ -101,11 +122,11 @@ func (s *requestState) accept(line []byte) ([]byte, error) {
 		s.action = action
 		s.complete = action != "read" && action != "create"
 	} else if len(m) != 1 || m["check"] != true {
-		if !validSubmission(s.action, m) {
+		if !s.submit(m) {
 			return nil, invalid
 		}
 		delete(m, "action")
-		s.complete = true
+		s.complete = s.action != "create" || m["step"] == nil || m["step"] == "continue"
 	}
 	// Only forward the validated object, never the original JSON.
 	b, err := json.Marshal(m)
@@ -156,7 +177,7 @@ func (r *replies) results(src io.Reader) []byte {
 			return nil
 		}
 		switch {
-		case m["serials"] != nil:
+		case m["serials"] != nil || m["devices"] != nil:
 			if r.send('+', sc.Bytes()) != nil {
 				return nil
 			}

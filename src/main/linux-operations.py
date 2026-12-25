@@ -143,7 +143,7 @@ def firewall_status(allow_terminal=False):
                 if error.code == 252 or (not os.path.exists("/run/dbus/system_bus_socket") and
                                          not os.path.isdir("/run/systemd/system") and "No such file" in str(error)):
                     if os.geteuid() != 0 and allow_terminal:
-                        return dict(**connection, status="", active=None, terminalOnly=True)
+                        return dict(**connection, status="", active=None, permissionDenied=True)
                     zone = run(["firewall-offline-cmd", "--get-default-zone"]).strip()
                     result = dict(**connection, status="", zone=zone, active=False)
                     if allow_terminal:
@@ -168,7 +168,7 @@ def firewall_status(allow_terminal=False):
     except ValueError as error:
         denied = any(hint in str(error).lower() for hint in ("need to be root", "not authorized", "not_authorized", "access denied", "authorization failed", "notauthorized"))
         if allow_terminal and os.geteuid() != 0 and denied:
-            return dict(**connection, status="", active=None, terminalOnly=True)
+            return dict(**connection, status="", active=None, permissionDenied=True)
         raise
     if not re.match(r"^Status: (active|inactive)(?:$|\n)", status):
         raise ValueError("无法确认 UFW 状态")
@@ -702,7 +702,7 @@ def manage_service(kind, data):
     if action not in ("start", "stop", "restart") and not (product == "supervisor" and action == "reload"):
         raise ValueError("未知服务操作")
     if os.geteuid() != 0:
-        raise ValueError("请在当前终端切换到 root 后刷新")
+        raise ValueError("请在当前终端切换到 root 后重试")
     info = service_status(product)
     if info["state"] != ("stopped" if action == "start" else "running"):
         raise ValueError("服务状态已变化，请刷新后重试")
@@ -728,7 +728,7 @@ def manage_service(kind, data):
 def database_metrics(data):
     product, cid = data.get("product"), data.get("id")
     if os.geteuid() != 0 or product not in ("mysql", "postgresql", "redis") or not re.fullmatch(r"[a-f0-9]{64}", cid or ""):
-        raise ValueError("请在 root 终端选择数据库实例")
+        raise ValueError("请在当前终端切换到 root 后重试")
     identity = '{{.Id}}|{{.Name}}|{{index .Config.Labels "com.termdesk.database"}}|{{.State.Status}}'
     if docker("inspect", "--type", "container", "--format", identity, cid).strip() != f"{cid}|/termdesk-{product}|{product}|running":
         raise ValueError("数据库容器已变化或未运行，请刷新")

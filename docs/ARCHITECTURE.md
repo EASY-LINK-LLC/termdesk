@@ -42,7 +42,7 @@ Vue Renderer → 类型化 Preload → Electron Main
 
 主进程在 Electron 用户数据目录维护 SQLCipher 数据库。业务模块通过受解锁状态约束的文档读写接口访问同一工作区；写入使用同目录临时文件、回读校验及原子替换。
 
-`HostLibrary.vue` 负责主机卡片/列表的选择、悬停、键盘及右键菜单，App 处理按 ID 重新查找的实际动作；单击不再挂载详情面板。右键菜单复用 `DropdownMenu.vue` 的一级 Reka 子菜单。移动、复制与删除先通过完整 Workspace 校验，再进入既有保存队列；删除确认目标与列表过滤/当前选中分开，避免移动或搜索后误删。
+`HostLibrary.vue` 负责主机卡片的选择、悬停、键盘及右键菜单，App 处理按 ID 重新查找的实际动作；单击不再挂载详情面板。右键菜单复用 `DropdownMenu.vue` 的一级 Reka 子菜单。移动、复制与删除先通过完整 Workspace 校验，再进入既有保存队列；删除确认目标与列表过滤/当前选中分开，避免移动或搜索后误删。
 
 `HostSearchConnect.vue` 统一顶部搜索、清空与提交动作；`shared/quickConnect.ts` 只解析受限的连接目的地，不执行命令，`renderer/src/quickConnect.ts` 区分存量主机、临时地址及歧义。匹配既有主机时复用原 Host ID、账号/认证和凭据绑定；显式 IP/域名不会被同名但不同地址的显示名称劫持。新地址使用 quick- 前缀运行内 ID 进入连接向导，只有显式“继续并保存”才生成持久主机 ID 并写 Workspace；“仅连接”不落盘。指纹校验和用户认证保持原流程。
 
@@ -178,7 +178,7 @@ FileManager 记录每个任务的实际 recipient 栏及固定目标，完成边
 
 Snippets 位于搜索入口之前，历史行的 Save/Paste 与片段列表共用非执行填入流程。片段由独立主进程加密存储按条目更新，避免覆盖主机配置；接口、限制及跨窗刷新规则见 [命令片段](SNIPPETS.md)。
 
-`ConnectionView.vue` 使用官方 `@xterm/addon-search` 搜索当前会话的 5000 行滚动缓冲，提供匹配跳转、大小写开关和 Cmd/Ctrl+F。高亮依赖 xterm 的 proposed decoration API；版本随现有 xterm 6 锁定并通过界面验证。
+`ConnectionView.vue` 使用官方 `@xterm/addon-search` 搜索当前会话的 5000 行滚动缓冲，提供匹配跳转、大小写开关和 macOS 的 Cmd+F。高亮依赖 xterm 的 proposed decoration API；版本随现有 xterm 6 锁定并通过界面验证。
 
 普通终端连接成功后自动展开工具栏并定位运维工具首页，非阻塞触发一次 `ssh:history`；保留手动刷新。专用 SFTP 连接不读取命令历史。读取完成不切换工具页或焦点；请求以连接版本、历史请求版本、会话 ID、状态及卸载标记校验，断线、重连或卸载时清理并丢弃旧结果。复用当前 SSH 的 SFTP 子通道，只读登录初始目录中的 `.bash_history` / `.zsh_history`。每文件读取尾部最多 256KiB，结果去重最多 300 条，仅留内存；不捕获终端键入，历史列表不自动持久化；用户明确 Save 的单条命令保存为独立片段。跳过符号链接和非普通文件，不运行远程 `history` 命令。历史只反映 Shell 已写入文件的内容，其他 HISTFILE、自定义 Shell 或当前未落盘命令暂不支持。历史和片段条目单击在当前行展开完整命令，再次单击收起，双击复用填入动作，将命令放入当前终端并恢复输入焦点；没有底部预览框或额外填入按钮。填入不追加回车，多行直接填入，不弹出确认。断开清空历史和草稿。
 
@@ -192,7 +192,7 @@ Snippets 位于搜索入口之前，历史行的 Save/Paste 与片段列表共�
 
 终端窗口几何调整使用 100ms 稳定窗口合并 ResizeObserver 事件；通过公开 proposeDimensions/resize API 仅在行列变化时更新，避免 FitAddon.fit 的额外强制清屏。留白设在终端测量容器之外，防止内容区尺寸与可用高度不符。右侧工具宽度使用连续 clamp，避免跨断点突然跳宽。切换标签/设置仍立即适配；组件卸载取消待执行调整。
 
-窗口原生事件通过只读 window:geometry 桥接到终端：will-resize/resize 标记几何变化，全屏进入/退出、恢复及 180ms 稳定窗口完成后解除；最小化暂停适配。期间取消终端重排，稳定后再排一次适配，避免逐帧同步远程 PTY。动画中暂时关闭标签/工具面板过渡。macOS Ctrl+Cmd+F 在主进程 before-input-event 中切换全屏，终端搜索只接受互斥的 Cmd 或 Ctrl + F，不能吞掉全屏组合键。
+窗口原生事件通过只读 window:geometry 桥接到终端：will-resize/resize 标记几何变化，全屏进入/退出、恢复及 180ms 稳定窗口完成后解除；最小化暂停适配。期间取消终端重排，稳定后再排一次适配，避免逐帧同步远程 PTY。动画中暂时关闭标签/工具面板过渡。macOS Ctrl+Cmd+F 在主进程 before-input-event 中切换全屏，终端搜索快捷键只接受 Cmd+F，Ctrl+F 和 Ctrl+J 交给终端，不能吞掉全屏组合键。
 
 
 ## RDP

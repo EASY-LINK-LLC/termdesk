@@ -144,7 +144,7 @@ func (c *connection) adminSession(ctx context.Context) bool {
 	s.mu.Lock()
 	var candidates []*connection
 	for _, o := range s.sessions {
-		if o != c && o.route == c.route && o.w == c.w && o.mode == "terminal" && o.state == "connected" && o.host["address"] == c.host["address"] && o.host["port"] == c.host["port"] && o.host["username"] != "root" && o.hostKey != nil && bytes.Equal(o.hostKey.Marshal(), c.hostKey.Marshal()) {
+		if o != c && o.w == c.w && o.mode == "terminal" && o.state == "connected" && o.host["address"] == c.host["address"] && o.host["port"] == c.host["port"] && o.host["username"] != "root" && o.hostKey != nil && bytes.Equal(o.hostKey.Marshal(), c.hostKey.Marshal()) {
 			candidates = append(candidates, o)
 		}
 	}

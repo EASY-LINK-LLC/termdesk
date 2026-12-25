@@ -28,13 +28,29 @@ awk -v proc="$proc" -v parent="$PPID" '
     if (terminals != 1 || foreground[login] <= 0) exit 1
     for (pid in ppid) {
       if (sid[pid] == login && tty[pid] == tty[login] && group[pid] == foreground[login]) {
-        if (name[pid] == "ssh") { print "nested-ssh"; exit }
-        if (name[pid] ~ /^(tmux(: client)?|screen|SCREEN|mosh-client|sshpass|expect|script|sudo)$/) opaque=1
+        if (name[pid] ~ /^(ssh|mosh-client|telnet|rlogin)$/) { print "nested-ssh"; exit }
+        if (name[pid] ~ /^(tmux(: client)?|screen|SCREEN|sshpass|expect|script)$/) opaque=1
         member[pid]=1; hasChild[ppid[pid]]=1
       }
     }
+    # With sudo use_pty the interactive shell owns another tty. Only
+    # include its foreground process group while sudo itself is foreground.
+    for (pid in ppid) {
+      if (sid[pid] == login || tty[pid]==0 || group[pid]!=foreground[pid]) continue
+      ancestor=ppid[pid]
+      for (depth=0; depth<64 && ancestor in ppid; depth++) {
+        if (ancestor in member && name[ancestor] ~ /^(sudo|su)$/) {
+          if (name[pid] ~ /^(ssh|mosh-client|telnet|rlogin)$/) { print "nested-ssh"; exit }
+          if (name[pid] ~ /^(tmux(: client)?|screen|SCREEN|sshpass|expect|script)$/) opaque=1
+          member[pid]=1; hasChild[ancestor]=1; hasChild[ppid[pid]]=1
+          break
+        }
+        ancestor=ppid[ancestor]
+      }
+    }
     for (pid in member) if (!(pid in hasChild)) { leaf=pid; leaves++ }
-    if (leaves != 1) exit 1
+    if (!leaves) exit 1
+    if (leaves > 1) { print (opaque ? "unverified" : "busy"); exit }
     # su can already be setuid-root while still asking for a password.
     if (name[leaf] !~ /^-?(sh|bash|dash|ash|zsh|fish|ksh|ksh93|mksh|csh|tcsh)$/) {
       print (opaque ? "unverified" : "busy"); exit

@@ -1,5 +1,4 @@
 import { SshLogin } from './sshLogin'
-import { forwardSocket } from './sshJump'
 import socketScript from './ssh-port-socket.sh?raw'
 import firewallScript from './ssh-port-firewall.py?raw'
 import { randomInt } from 'node:crypto'
@@ -205,8 +204,7 @@ class PublicKeyProbe extends BaseAgent {
   getStream?: BaseAgent['getStream']
 }
 
-export async function probeSshPort(host:Host, port:number, username:string, publicKey:string, hostKey:Buffer,parent?:Client):Promise<void> {
-  const sock=parent?await forwardSocket(parent,host.address,port):undefined
+export async function probeSshPort(host:Host, port:number, username:string, publicKey:string, hostKey:Buffer):Promise<void> {
   return new Promise((resolve,reject)=>{
     const client = new Client()
     let settled = false
@@ -224,14 +222,14 @@ export async function probeSshPort(host:Host, port:number, username:string, publ
     client.on('error',error=>finish(false,login.failure(error))).once('close',()=>finish(false))
       .once('ready',()=>finish(false,'服务器未要求验证所选公钥，无法确认登录方式'))
     try {
-      client.connect({sock,host:host.address,port,username,agent,authHandler:login.next,hostVerifier:login.pin(hostKey),readyTimeout:9000})
-    } catch { sock?.destroy();finish(false,'无法解析所选 SSH 公钥，请检查密钥格式') }
+      client.connect({host:host.address,port,username,agent,authHandler:login.next,hostVerifier:login.pin(hostKey),readyTimeout:9000})
+    } catch { finish(false,'无法解析所选 SSH 公钥，请检查密钥格式') }
   })
 }
 
 // A PK_OK probe verifies backup keys without requiring every physical device.
 // Retiring the old listener additionally requires USERAUTH_SUCCESS on a new connection.
-export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string} | {password:string},signal:AbortSignal, verifyAdmin?:{agent:BaseAgent; ready:()=>void},parent?:Client) {
+export async function authenticateSshPort(host:Host,port:number,username:string,hostKey:Buffer,auth:FidoAgent | {privateKey:string;passphrase?:string} | {password:string},signal:AbortSignal, verifyAdmin?:{agent:BaseAgent; ready:()=>void}) {
   const client = new Client()
   const agent = 'nextAuthentication' in auth ? auth : undefined
   if(agent?.selectedIdentity.remoteRoute){
@@ -242,18 +240,17 @@ export async function authenticateSshPort(host:Host,port:number,username:string,
   signal.throwIfAborted()
   signal.addEventListener('abort',cancel,{once:true})
   try {
-    const sock=parent?await forwardSocket(parent,host.address,port,signal):undefined
     await new Promise<void>((resolve,reject)=>{
       const login=new SshLogin(agent?'agent':'password' in auth?'password':'publickey',agent)
       const fail = (error?:Error) => reject(new Error(signal.aborted?'已取消 SSH 验证':login.failure(error)))
       client.once('ready',resolve).on('error',fail).once('close',()=>fail())
-      const options:ConnectConfig={sock,host:host.address,port,username,
+      const options:ConnectConfig={host:host.address,port,username,
         ...login.remoteProof({address:host.address,port,username,mode:'terminal'},()=>hostKey),
         ...('password' in auth || 'privateKey' in auth ? auth : {agent:auth}),
         authHandler:login.next,hostVerifier:login.pin(hostKey),readyTimeout:120000}
       if(verifyAdmin){options.agentForward=true;options.agent=verifyAdmin.agent}
       try { client.connect(options) }
-      catch { sock?.destroy();reject(new Error('privateKey' in auth?'无法读取登录私钥，请检查私钥格式和口令':'无法启动 SSH 验证，请检查连接参数')) }
+      catch { reject(new Error('privateKey' in auth?'无法读取登录私钥，请检查私钥格式和口令':'无法启动 SSH 验证，请检查连接参数')) }
     })
     if(verifyAdmin){
       signal.throwIfAborted()

@@ -1,3 +1,8 @@
+import { matchingEndpoint } from './sshSessionBinding'
+import { TeamProfiles } from './team/profiles'
+import { TeamWorkspace } from './team/workspace'
+import {pinLabels,touchLabels,policyWarning,certificateYears} from '../shared/pivCard'
+import { refreshLoginCard } from './pivRefresh'
 import { sshRoutePrefix } from '../shared/hostSystem'
 import { existsSync } from 'node:fs'
 import { configureWindowsStorage, clearWindowsTemp, terminalSettingsFile } from './windowsStorage'
@@ -31,12 +36,11 @@ import { createRdpService, type RdpRuntime } from './rdp'
 import { validateAccountInput } from './linuxAccount'
 import type { LinuxAccountInput, LinuxAccountResult } from '../shared/linuxAccount'
 import { RdpElevation,verifyLogin,pinRetryPayload,type LoginRequest } from './rdpLogin'
-import { accountLoginHardware, listFidoCredentials, rememberRemoteKeys, rememberFidoCredentials, type StoredResidentCredential } from './fidoCredentials'
+import { fidoDisplayName, accountLoginHardware, listFidoCredentials, rememberRemoteKeys, type StoredResidentCredential } from './fidoCredentials'
 import { outgoingPublicKeys, publicKeyPacket } from './rdpPublicKeys'
 import { accountLoginKeys, isFidoReference } from '../shared/vault'
-import { fidoDisplayName, remoteLoginLabels } from '../shared/fido'
-import type { HardwareIdentity } from './fidoAgent'
-import { approveMacLogin, windowsSelectLogin, windowsLogin, windowsElevation, matchFido, manageFido, signFido, waitForFido, type SubmitFidoPin, type LoginReference } from './fido'
+import { FidoAgent, type HardwareIdentity } from './fidoAgent'
+import { approveMacLogin, fidoMode, windowsSelectLogin, windowsLogin, windowsElevation, matchFido, manageFido, signCard, signFido, waitForFido, type SubmitFidoPin, type LoginReference } from './fido'
 import { Vault } from './vault'
 import { takeVaultPrivateKey } from './vaultInput'
 import { SecureNative, workspaceChanged, validPair, type HardwareKey, type PivPrompt } from './secureNative'
@@ -58,7 +62,7 @@ app.setName('TermDesk')
 if(process.platform==='win32')configureWindowsDisplay(app,process.env.SESSIONNAME)
 const MAX_WINDOWS=8,MAX_PROCESS_SESSIONS=128
 interface WindowContext {
- window:BrowserWindow; rdp:RdpRuntime; rdpPorts:RdpPortSettings; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
+ window:BrowserWindow; team:TeamWorkspace; rdp:RdpRuntime; rdpPorts:RdpPortSettings; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
 }
 const signedSessions=new Set<string>()
 const remoteElevation=new RdpElevation()
@@ -82,7 +86,7 @@ interface SecurityFlow {
  passwordSwitch?:Awaited<ReturnType<WorkspaceDatabase['preparePasswordSwitch']>>
 }
 let flow:SecurityFlow|undefined
-interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; removalSerial?:number; elevationTarget?:string; promptId?:string; selectDevice?:(serial:number)=>void; fidoAbort?:AbortController; submitFidoPin?:SubmitFidoPin; cancelled?:boolean }
+interface SecurityRequest { context:WindowContext; revision:number; role:YubiKeyRole; removalSerial?:number; elevationTarget?:string; promptId?:string; selectDevice?:(serial:number)=>void; fidoAbort?:AbortController; submitFidoPin?:SubmitFidoPin; submitLoginPin?:(pin:string)=>void; cancelled?:boolean }
 let securityOwner:SecurityRequest|undefined
 // All TermDesk windows share the same physical reader.
 let keyReadyAt = 0
@@ -115,6 +119,8 @@ function beginKeyPrompt():PivPrompt {
 }
 let hostSystems:HostSystems
 let platformAccess=new AbortController()
+// Public-only credentials need a PIN to discover the handle once per unlocked window.
+let cardReferences=new WeakMap<WindowContext,Map<string,LoginReference>>()
 let securityRevision=0
 let idleTimer:ReturnType<typeof setInterval>|undefined
 const unlockWaiters=new Set<()=>void>()
@@ -137,7 +143,14 @@ function windowSecurity(context:WindowContext,state=security.status()):SecurityS
 function broadcastSecurity(state=security.status()){
  for(const context of contexts.values())if(alive(context))context.window.webContents.send('security:state',windowSecurity(context,state))
 }
+function stopTeam(context:WindowContext){
+ const exit=context.team.logout().catch(()=>false).then(()=>{})
+ cleanupTasks.add(exit)
+ void exit.finally(()=>cleanupTasks.delete(exit))
+}
 function cancelSecurityRequests(){
+ for(const context of contexts.values())stopTeam(context)
+ cardReferences=new WeakMap()
  platformAccess.abort();platformAccess=new AbortController()
  securityOwner?.fidoAbort?.abort();securityOwner=undefined
  flow?.abort.abort();flow=undefined;imports.clear()
@@ -182,14 +195,14 @@ const lockedChannels=new Set(['security:begin','security:end','security:focus','
 // Accepted background reads/writes finish normally; user-granted capabilities and
 // clipboard/external-open actions must not survive a lock/unlock boundary.
 const metalChannels=['vmrack:metal-detail','vmrack:metal-ips','vmrack:metal-logs','vmrack:metal-command','vmrack:metal-open','vmrack:metal-limits'] as const
-const epochBoundChannels=new Set([...metalChannels,'vmrack:metal-web','vmrack:metal-reinstall','vmrack:metal-renewal-quotes','vmrack:backup-command','vmrack:snapshot-command','vmrack:enable-private-ip','vmrack:disk-command','vmrack:disk-renewal-quotes','vmrack:reinstall','vmrack:renewal-quotes','vmrack:detail','vmrack:server-rows','vmrack:server-command','vmrack:server-web','vmrack:recharge','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:orders','vmrack:catalog','vmrack:firewall-detail','vmrack:firewall-bindings','vmrack:firewall-command','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:approve-login','fido:set-login-route','fido:manage','vault:yubikey-hosts','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
+const epochBoundChannels=new Set(['piv:card',...metalChannels,'vmrack:metal-web','vmrack:metal-reinstall','vmrack:metal-renewal-quotes','vmrack:backup-command','vmrack:snapshot-command','vmrack:enable-private-ip','vmrack:disk-command','vmrack:disk-renewal-quotes','vmrack:reinstall','vmrack:renewal-quotes','vmrack:detail','vmrack:server-rows','vmrack:server-command','vmrack:server-web','vmrack:recharge','vmrack:quote','vmrack:purchase','vmrack:purchase-with-password','vmrack:order','vmrack:orders','vmrack:catalog','vmrack:firewall-detail','vmrack:firewall-bindings','vmrack:firewall-command','vmrack:resources','vmrack:create-resource','vmrack:edit-resource','vmrack:list','vmrack:summary','vmrack:rename','vmrack:transfer-token','vmrack:user-info','vmrack:connection','ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:list','fido:approve-login','fido:manage','vault:yubikey-hosts','vault:public','ssh:key','files:default-local','files:choose','files:local-ancestor'])
 const keyTasks = [
  ['security:prepare-key','manage'],['security:register-key','manage'],['security:confirm-key','manage'],
  ['security:rename-key','manage'],['security:remove-key','manage'],['security:verify-switch','password']
 ] as const
-const securityOperations=new Set([...keyTasks.map(([channel])=>channel),'ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:approve-login','fido:manage','security:setup','security:unlock','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
+const securityOperations=new Set(['piv:card',...keyTasks.map(([channel])=>channel),'ssh:confirm-elevation','vault:export-credential','vault:reveal-root','fido:approve-login','fido:manage','security:setup','security:unlock','security:pair','security:hardware','security:password','security:minutes','database:export','database:import'])
 const taskChannels=new Map<string,SecurityTask>([...keyTasks,['database:select','import'],['database:import','import'],['database:export','export'],['security:pair','pair'],['security:hardware','pair'],['security:password','password']])
-const vaultMutations=new Set(['fido:manage','fido:set-login-route','vault:save','vault:update','vault:generate','vault:unbind','vault:rename','vault:remove','vault:bind'])
+const vaultMutations=new Set(['fido:manage','vault:save','vault:update','vault:generate','vault:unbind','vault:rename','vault:remove','vault:bind'])
 function notifyVaultChanged(owner:WindowContext){
  if(!security.status().locked)for(const context of contexts.values()){
   if(context!==owner&&alive(context))context.window.webContents.send('vault:changed')
@@ -259,22 +272,24 @@ function releaseAccountOperations(ids:Set<string>) {
   if (!rotation.active && ids.has(rotation.session)) rootRotations.delete(endpoint)
  }
 }
-function loginHardware(context:WindowContext,revision:number,entries:StoredResidentCredential[]):HardwareIdentity {
+async function loginHardware(context:WindowContext,revision:number,entries:StoredResidentCredential[]):Promise<HardwareIdentity> {
  const root=fidoRoot(),runtime=fidoRuntime()
  const operationSignal=(signal:AbortSignal)=>process.platform==='win32'?AbortSignal.any([signal,platformAccess.signal]):signal
  const unlocked=async(signal:AbortSignal)=>{
   if(!await waitForUnlock(context,revision,signal))throw new Error('窗口已关闭或操作已取消')
   requireCurrent(context,revision)
  }
+ const access=securityRevision
+ const mode=await fidoMode(root,runtime,platformAccess.signal)
+ requireCurrent(context,revision,access)
  const first=entries[0]
- if(first.remote){
-  if(process.platform!=='win32')throw new Error('请使用远程 Windows 中已安装的 TermDesk')
+ if(mode==='client'){
   const remoteIdentity=(entry:StoredResidentCredential):HardwareIdentity=>{
-   const route=entry.remote
-   if(!route||!entry.publicKey)throw new Error('远程登录钥匙无效')
+   const route='mac'
+   if(!entry.publicKey)throw new Error('远程登录钥匙无效')
    return {
    publicKey:entry.publicKey,remoteRoute:route,
-   remoteMessage:route==='mac'?'请在客户端确认登录并触摸钥匙，必要时输入 PIN':'请在客户端确认共享智能卡凭据并触摸钥匙',
+   remoteMessage:'请在客户端确认登录并触摸钥匙，必要时输入 PIN',
    beforePrompt:()=>{if(keyCoolingDown(context,revision))throw new Error('YubiKey 正在准备，请稍后重试')},
    remoteLogin:async(request,data,signal,pinRetry)=>{
     const access=securityRevision
@@ -283,13 +298,13 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
     requireCurrent(context,revision,access)
     return result
    },
-   remoteSudo:route==='mac'?async(request,data,signal)=>{
+   remoteSudo:async(request,data,signal,proofs)=>{
     const access=securityRevision
     requireCurrent(context,revision,access)
-    const result=await windowsElevation(request,data,root,runtime,operationSignal(signal))
+    const result=await windowsElevation(request,data,root,runtime,operationSignal(signal),proofs)
     requireCurrent(context,revision,access)
     return result
-   }:undefined,
+   },
    sign:async()=>{throw new Error('远程凭据不支持通用签名')}
    }
   }
@@ -299,7 +314,7 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
    primary.remoteSelect=async(request,signal)=>{
     const access=securityRevision
     requireCurrent(context,revision,access)
-    const alternates=entries.slice(1).map(entry=>({publicKey:entry.publicKey!,route:entry.remote!}))
+    const alternates=entries.slice(1).map(entry=>({publicKey:entry.publicKey!,route:'mac' as const}))
     const selected=await windowsSelectLogin({...request,alternates},root,runtime,operationSignal(signal))
     requireCurrent(context,revision,access)
     const identity=remoteIdentity(entries[selected.index])
@@ -316,26 +331,83 @@ function loginHardware(context:WindowContext,revision:number,entries:StoredResid
   }
   return primary
  }
+ const card=mode==='card'
+ const withReference=(entry:StoredResidentCredential)=>{
+  const ref=cardReferences.get(context)?.get(entry.id)
+  return !entry.handle && ref && ref.publicKey===entry.publicKey && ref.application===entry.application &&
+    (!entry.credentialIdHash || ref.id===entry.credentialIdHash) ? {...entry,...ref} : entry
+ }
+ if(!card)entries=entries.filter(entry=>entry.handle)
+ if(!entries.length)throw new Error('请在密钥管理中点击「读取钥匙」，然后重新连接')
  const identity=(entry:typeof entries[number]):HardwareIdentity=>({
   beforePrompt:()=>{
    if(keyCoolingDown(context,revision))throw new Error('YubiKey 正在准备，请稍后重试')
   },
   publicKey:entry.publicKey!,touchOnly:!entry.requiresPin,sudo:true,
-  waitForDevice:async signal=>{await unlocked(signal);return waitForFido(root,runtime,operationSignal(signal))},
+  signCard:card?async(challenge,signal,pin,touch,forcePin)=>{
+   await unlocked(signal)
+   const active=operationSignal(signal)
+   return signCard(withReference(entry),challenge,root,runtime,active,pin,touch,forcePin,ref=>{
+    active.throwIfAborted()
+    requireCurrent(context,revision)
+    const refs=cardReferences.get(context)??new Map<string,LoginReference>()
+    refs.set(entry.id,ref)
+    cardReferences.set(context,refs)
+   })
+  }:undefined,
+  waitForDevice:async signal=>{await unlocked(signal);return waitForFido(root,runtime,operationSignal(signal),card)},
   sign:async(pin,challenge,signal,touch)=>{
    await unlocked(signal)
    signal.throwIfAborted()
-   return signFido(entry,pin,challenge,root,runtime,operationSignal(signal),touch)
+   return signFido(entry,pin,challenge,root,runtime,operationSignal(signal),touch,card)
   }
  })
  const hardware=identity(entries[0])
  if(entries.length>1)hardware.select=async(pin,signal)=>{
   await unlocked(signal)
-  const matched=await matchFido(entries,pin,root,runtime,operationSignal(signal))
+  const matched=await matchFido(card?entries.map(withReference):entries,pin,root,runtime,operationSignal(signal),card)
   signal.throwIfAborted()
   return identity(matched)
  }
  return hardware
+}
+async function teamHardwareLogin(context:WindowContext,revision:number,entry:StoredResidentCredential,target:string,signal:AbortSignal){
+ const identity=await loginHardware(context,revision,[entry])
+ signal.throwIfAborted()
+ if(identity.remoteRoute)throw Error('团队登录请使用本机连接的 YubiKey')
+ const access=securityRevision
+ return {publicKey:identity.publicKey,async sign(data:Buffer){
+  signal.throwIfAborted()
+  requireCurrent(context,revision,access)
+  if(flow||securityOwner)throw Error('请先完成当前安全操作')
+  const controller=new AbortController()
+  const request:SecurityRequest={context,revision,role:'fido',fidoAbort:controller}
+  const active=AbortSignal.any([signal,controller.signal])
+  const agent=new FidoAgent(identity,()=>{
+   active.throwIfAborted()
+   request.submitLoginPin=pin=>agent.submitPin(pin)
+   sendKeyPrompt(request,{id:request.promptId!,stage:'login-pin'})
+  },()=>{
+   if(!active.aborted)sendKeyPrompt(request,{id:request.promptId!,stage:'touch'})
+  })
+  const cancel=()=>{if(agent.waitingForKey)startKeyCooldown();agent.cancel()}
+  active.addEventListener('abort',cancel,{once:true})
+  securityOwner=request
+  try{
+   if(keyCoolingDown(context,revision))throw Error('YubiKey 正在准备，请稍后重试')
+   const id=request.promptId=randomUUID()
+   sendKeyPrompt(request,{id,stage:'insert',role:'fido',loginTarget:target,keyName:entry.name})
+   const signature=await agent.signLogin(data)
+   active.throwIfAborted()
+   requireCurrent(context,revision,access)
+   return signature
+  }finally{
+   active.removeEventListener('abort',cancel)
+   agent.cancel()
+   if(securityOwner===request)securityOwner=undefined
+   if(request.promptId)sendKeyPrompt(request,{id:request.promptId,stage:'closed'})
+  }
+ }}
 }
 function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:number){
  let finderDrag:FinderDragController|undefined
@@ -347,8 +419,15 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
    return
   }
   if(event.type==='state'&&['closed','error'].includes(event.state)){context.files.cancelSession(event.id);finderDrag?.cancelSession(event.id)}
+  if(event.type==='hardware-forwarding' && event.state.request){
+   // A matching address is a display hint only. OpenSSH on A owns host trust.
+   const request=event.state.request
+   let matchedEndpoint:string|undefined
+   try{matchedEndpoint=matchingEndpoint(security.read('known-hosts-v1.json'),request.fingerprint)}catch{}
+   event={...event,state:{...event.state,request:{...request,matchedEndpoint}}}
+  }
   window.webContents.send('ssh:event',event)
- },async(target,key,via)=>{const context=owner(),accessRevision=securityRevision;if(!current(context,revision))return false;const accepted=await trustOwner.run({context,revision,accessRevision},()=>trust.verify(target,key,via));return accepted&&current(context,revision)}, async (host,password,login) => {
+ },async(target,key)=>{const context=owner(),accessRevision=securityRevision;if(!current(context,revision))return false;const accepted=await trustOwner.run({context,revision,accessRevision},()=>trust.verify(target,key));return accepted&&current(context,revision)}, async (host,password,login) => {
   const created = await vault.saveRotatedRoot(host,password,login)
   if (created) {
    const snapshot = {data:created,revision:++workspaceRevision}
@@ -393,7 +472,10 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
  const serial = new SerialSessions(event => {
    if (current(owner(), revision)) window.webContents.send('serial:event', event)
  })
- return{sessions,files,finderDrag,rdp,rdpPorts,serial}
+ const team=new TeamWorkspace(window,event=>{
+   if(current(owner(),revision)&&!security.status().locked)window.webContents.send('team:event',event)
+ },()=>vault,new TeamProfiles(security),(entry,target,signal)=>teamHardwareLogin(owner(),revision,entry,target,signal))
+ return{sessions,files,finderDrag,rdp,rdpPorts,serial,team}
 }
 function cancelWindowSecurity(context:WindowContext){
  context.selectionEpoch++
@@ -403,6 +485,7 @@ function cancelWindowSecurity(context:WindowContext){
 }
 function clearResources(context:WindowContext){
  context.revision++
+ stopTeam(context)
  cancelWindowSecurity(context)
  for(const [controller,owner] of confirmations)if(owner===context)controller.abort()
  wakeUnlockWaiters()
@@ -872,7 +955,8 @@ app.whenReady().then(async () => {
   const legacy=new SecurityManager(join(app.getPath('userData'),'security-v1.json'),[vaultFile,snippetsFile],undefined,Date.now,
     process.platform==='win32' ? encrypted=>safeStorage.decryptStringAsync(encrypted) : undefined)
   const resource=app.isPackaged?join(process.resourcesPath,'security'):join(app.getAppPath(),'native/resources',process.platform+'-'+process.arch)
-  security=new WorkspaceDatabase(directory,new SecureNative(join(resource,process.platform==='win32'?'termdesk-security.exe':'termdesk-security'),beginKeyPrompt),securityChanged)
+  const nativeSecurity=new SecureNative(join(resource,process.platform==='win32'?'termdesk-security.exe':'termdesk-security'),beginKeyPrompt)
+  security=new WorkspaceDatabase(directory,nativeSecurity,securityChanged)
   await security.initialize()
   trust=new HostTrust(join(app.getPath('userData'),'known-hosts-v1.json'),async(address,fingerprint,previous)=>{
     const owner=trustOwner.getStore();if(!owner||!current(owner.context,owner.revision))return false
@@ -889,8 +973,7 @@ app.whenReady().then(async () => {
   })
   guardedHandle('serial:write', (event, id, data) => check(event).serial.write(idOf(id), data))
   guardedHandle('serial:close', (event, id) => check(event, true).serial.close(idOf(id)))
-  guardedHandle('ssh:prepare-jump',(event,id)=>check(event).sessions.prepareJump(idOf(id)))
-  guardedHandle('ssh:create',(event,host,mode='terminal',via?:string)=>{const context=check(event);if(mode!=='terminal'&&mode!=='sftp')throw new Error('连接模式无效');if([...contexts.values()].reduce((total,value)=>total+value.sessionIds.size,0)>=MAX_PROCESS_SESSIONS)throw new Error('最多同时保留 128 个 SSH 会话，请先关闭不需要的标签');const target=validHost(host);if(!isSshHost(target))throw new Error('请选择 SSH 主机');const id=context.sessions.create(target,mode,via===undefined?undefined:idOf(via));context.sessionIds.add(id);return id})
+  guardedHandle('ssh:create',(event,host,mode='terminal',...extra:unknown[])=>{if(extra.length)throw new Error('连接参数无效');const context=check(event);if(mode!=='terminal'&&mode!=='sftp')throw new Error('连接模式无效');if([...contexts.values()].reduce((total,value)=>total+value.sessionIds.size,0)>=MAX_PROCESS_SESSIONS)throw new Error('最多同时保留 128 个 SSH 会话，请先关闭不需要的标签');const target=validHost(host);if(!isSshHost(target))throw new Error('请选择 SSH 主机');const id=context.sessions.create(target,mode);context.sessionIds.add(id);return id})
   vault=new Vault(vaultFile,legacy.protector,security)
   snippets=new Snippets(snippetsFile,legacy.protector,security)
   hostSystems=new HostSystems(join(app.getPath('userData'),'host-systems-v1.json'),snapshot=>{
@@ -927,6 +1010,13 @@ app.whenReady().then(async () => {
    if(!request?.selectDevice || request.context!==check(event,true) || request.promptId!==id ||
       request.cancelled || !Number.isSafeInteger(serial))throw new Error('设备选择已失效')
    request.selectDevice(serial)
+  })
+  guardedHandle('security:login-pin',(event,id,pin)=>{
+   const owner=securityOwner
+   if(!owner?.submitLoginPin||owner.context!==check(event)||owner.promptId!==id||owner.cancelled||
+      !current(owner.context,owner.revision)||owner.fidoAbort?.signal.aborted)throw Error('登录请求已失效')
+   owner.submitLoginPin(pin)
+   owner.submitLoginPin=undefined
   })
   guardedHandle('security:cancel',(event,id)=>{
    const request=securityOwner
@@ -1057,6 +1147,15 @@ app.whenReady().then(async () => {
   }
   powerMonitor.on('suspend',lockForSystem)
   powerMonitor.on('lock-screen',lockForSystem)
+  for(const method of ['sign','signPlan'])securityOperations.add('team:'+method)
+  for(const method of ['profiles','renameProfile','removeProfile','enterProfile','login','authenticate','logout','refresh','connect','write','resize','history','performance','close','file','rdp','saveDesktopFile','sign','plans','signPlan','stopPlan'] as const){
+    const channel='team:'+method
+    epochBoundChannels.add(channel)
+    guardedHandle(channel,(event,...args)=>{
+      const team=check(event).team
+      return Reflect.apply(team[method] as (...params:unknown[])=>unknown,team,args)
+    })
+  }
   const snippetStore=(event:Electron.IpcMainInvokeEvent)=>{check(event);if(quitCleanupStarted)throw new Error('应用正在退出，暂不能操作命令片段');return snippets}
   guardedHandle('snippets:list',event=>snippetStore(event).list())
   guardedHandle('snippets:save',(event,value:unknown)=>snippetStore(event).save(value))
@@ -1131,6 +1230,14 @@ app.whenReady().then(async () => {
     return sessions.answerElevation(sid,idOf(requestId),password)
   })
   guardedHandle('ssh:cancel-elevation',(event,id,requestId)=>check(event).sessions.answerElevation(idOf(id),idOf(requestId),null))
+  guardedHandle('ssh:hardware-forwarding',(event,id,enabled)=>{
+    const {sessions}=check(event),sid=idOf(id)
+    if(sessions.setHardwareForwarding(sid,enabled))startKeyCooldown()
+  })
+  guardedHandle('ssh:answer-forwarding',(event,id,request,answer,pin)=>{
+    const {sessions}=check(event),sid=idOf(id)
+    if(sessions.answerForwarding(sid,idOf(request),answer,pin))startKeyCooldown()
+  })
   guardedHandle('ssh:fido-pin',(event,id,pin)=>{
     const {sessions}=check(event),sid=idOf(id)
     if(pin==='' && sessions.waitingForKey(sid))startKeyCooldown()
@@ -1151,29 +1258,25 @@ app.whenReady().then(async () => {
       const saved=input.credentialId?await vault.resolveCredential(host,input.credentialId):input.useSaved?await vault.resolve(host):undefined
       if(saved?.hardware){
        requireCurrent(context,revision,accessRevision)
-       const entries=[saved.hardware,...saved.backups??[]].filter(entry=>entry.handle||entry.remote)
-       if(!entries.length)throw new Error('请在密钥管理中点击「读取钥匙」，然后重新连接')
-       await sessions.connectThrough(sid,{},undefined,loginHardware(context,revision,entries),()=>requireCurrent(context,revision,accessRevision))
+       const hardware=await loginHardware(context,revision,[saved.hardware,...saved.backups??[]])
+       requireCurrent(context,revision,accessRevision)
+       requireCurrent(context,revision,accessRevision);sessions.connect(sid,{},undefined,hardware)
        return
       }
       if(saved){password=saved.password;passphrase=saved.passphrase;if(saved.privateKey)key=Buffer.from(saved.privateKey)}
       else if(input.keyToken){key=keyFiles.get(input.keyToken);if(!key)throw new Error('请重新选择私钥');keyFiles.delete(input.keyToken)}
       if(input.remember&&!input.useSaved){await vault.remember(host,{password,privateKey:key?.toString('utf8'),passphrase});notifyVaultChanged(context)}
-      requireCurrent(context,revision,accessRevision);await sessions.connectThrough(sid,{password,passphrase},key,undefined,()=>requireCurrent(context,revision,accessRevision))
+      requireCurrent(context,revision,accessRevision);sessions.connect(sid,{password,passphrase},key)
     }finally{key?.fill(0);input.password=undefined;input.passphrase=undefined;password=undefined;passphrase=undefined}
   })
   guardedHandle('vault:available',event=>{check(event,true);return vault.available()})
-  guardedHandle('fido:set-login-route',(event,id,route)=>{
-   const context=check(event),revision=context.revision,access=securityRevision
-   return vault.setLoginRoute(id,route,()=>requireCurrent(context,revision,access))
-  })
   guardedHandle('fido:approve-login', async (_event,id)=>{
    if(process.platform!=='darwin'||typeof id!=='string')throw new Error('无效的远程登录请求')
    const owner=securityOwner!,access=securityRevision
    type PinRetry={payload:string;request:LoginRequest;trusted:boolean}
-   const offer:{endpoint:string;payload:string;scope:object;signal:AbortSignal;sharing:boolean;valid():boolean;cancel():void;
+   const offer:{endpoint:string;payload:string;scope:object;signal:AbortSignal;valid():boolean;cancel():void;
     retry?:PinRetry;submitTouch(signature:Buffer,retry:PinRetry):void;loginReference(key:string):LoginReference|undefined;rememberLogin(ref:LoginReference):void;
-    matched(index:number):Promise<void>;reference(key:string):StoredResidentCredential|undefined;allowCard(handle:string):void;submit(signature:Buffer):void}=owner.context.rdp.invoke('login-offer',id)
+    matched(index:number):Promise<void>;reference(key:string):StoredResidentCredential|undefined;submit(signature:Buffer):void}=owner.context.rdp.invoke('login-offer',id)
    const controller=new AbortController()
    owner.fidoAbort=controller
    const cancel=()=>{owner.cancelled=true;controller.abort()}
@@ -1192,29 +1295,28 @@ app.whenReady().then(async () => {
      {group:[{request:retry.request,...verifyLogin(retry.request,known())}],elevation:false,touchFirst:false}:
      remoteElevation.resolve(offer.scope,offer.payload,known())
     const {endpoint,fingerprint,trusted,request}=group[0]
+    const enrollment='enrollmentFingerprint' in group[0]?group[0].enrollmentFingerprint:undefined
     if(retry && (request.route!=='mac'||retry.trusted!==trusted||offer.payload!==pinRetryPayload(request.session)||!signedSessions.has(request.session)))
      throw new Error('本次 SSH 登录验证已失效，请重新连接')
     if(!retry&&!elevation&&signedSessions.has(request.session))throw new Error('该 SSH 会话已授权，请重新连接')
-    const hasCard=group.some(item=>item.request.route==='smartcard')
-    const card=group.every(item=>item.request.route==='smartcard')
-    if(card&&!offer.sharing)throw new Error('请先在当前远程桌面的工具栏中开启「共享智能卡」')
+    if(group.some(item=>item.request.route!=='mac'))throw new Error('请更新远程 Windows 的 TermDesk 并重新连接')
     if(keyCoolingDown(owner.context,owner.revision))throw new Error(YUBIKEY_ERROR_PRESENTED)
     const target=request.username+'@'+endpoint
     const warning=trusted?'主机指纹与本机记录一致。':'本机未保存此地址的指纹。请通过可信渠道独立核对，无法核对请取消。'
-    const scope=hasCard?'若匹配共享智能卡，将向 Windows 提供对应凭据 ID，允许通过已共享的读卡器请求触摸签名。远端可保留该 ID。仅对可信主机授权。':
-      touchFirst?'仅为本次 SSH 连接签名。请触摸钥匙，需要 PIN 时会在本机提示。':'仅为本次 SSH 连接签名。请在本机输入 PIN 并触摸钥匙。'
-    const keyList=group.map(({key,request})=>remoteLoginLabels[request.route]+' · '+key.fingerprint).join('\n')
+    const scope=touchFirst?'仅为本次 SSH 连接签名。请触摸钥匙，需要 PIN 时会在本机提示。':'仅为本次 SSH 连接签名。请在本机输入 PIN 并触摸钥匙。'
+    const keyList=group.map(({key})=>key.fingerprint).join('\n')
     if(!retry){
      const answer=await dialog.showMessageBox(owner.context.window,elevation?{
       type:'warning',message:'允许 '+target+' 本次提权？',
       detail:['请求来自远程桌面 '+offer.endpoint+'。仅在你刚刚发起 su 或 sudo 时确认。Windows 可能获得 root 权限，客户端无法核实具体命令。',
-       '服务器指纹 '+fingerprint,warning,keyList,'请在 Mac 上输入 PIN 并触摸本次登录使用的钥匙。'].join('\n\n'),
+       '服务器指纹 '+fingerprint,warning,...(enrollment?['提权登记使用另一把主机密钥，请核对指纹 '+enrollment]:[]),
+       keyList,'请在 Mac 上输入 PIN 并触摸本次登录使用的钥匙。'].join('\n\n'),
       buttons:['取消','授权本次提权'],cancelId:0,defaultId:0,signal:controller.signal
      }:{
       type:trusted?'question':'warning',message:'允许 '+offer.endpoint+' 登录 '+target+'？',
       detail:['请求用途为 '+(request.mode==='sftp'?'SFTP':'SSH')+'，登录后 Windows 可使用此 SSH 会话。','服务器指纹 '+fingerprint,
        warning,keyList,scope].join('\n\n'),
-      buttons:['取消',card?'允许智能卡触摸':trusted?'授权本次登录':'已核对指纹，授权本次登录'],cancelId:0,defaultId:0,signal:controller.signal
+      buttons:['取消',trusted?'授权本次登录':'已核对指纹，授权本次登录'],cancelId:0,defaultId:0,signal:controller.signal
      })
      if(answer.response!==1)throw new Error(YUBIKEY_ERROR_PRESENTED)
     }
@@ -1232,32 +1334,12 @@ app.whenReady().then(async () => {
      guard()
      if(verifyLogin(group[index].request,known()).trusted!==trusted)throw new Error('服务器信任记录已改变，请重新登录')
     }
-    // Card handles stay on the client until the matching card is specifically approved.
-    const local=hasCard||touchFirst?listFidoCredentials(security).filter(entry=>!entry.remote):[]
-    const reference=(publicKey:string)=>offer.reference(publicKey)??local.find(entry=>entry.publicKey===publicKey)
-    if(hasCard && group.length>1){
-     const candidates=group.flatMap(({key})=>{
-      const entry=reference(key.publicKey)
-      return entry?.handle?[entry]:[]
-     })
-     if(!candidates.length)throw new Error('请先在客户端读取已关联的钥匙')
-     const chosen=await matchFido(candidates,undefined,fidoRoot(),fidoRuntime(),controller.signal)
-     await matched(group.findIndex(item=>item.key.publicKey===chosen.publicKey))
-    }
-    const {key,challenge,request:chosen}=group[selected]
-    if(chosen.route==='smartcard'){
-     const ref=reference(key.publicKey)
-     if(!offer.sharing||!ref?.handle||ref.requiresPin)throw new Error('请先共享智能卡并读取钥匙。需要 PIN 的凭据请改用客户端授权')
-     if(!card){
-      const approval=await dialog.showMessageBox(owner.context.window,{type:'warning',message:'允许共享匹配的智能卡凭据 ID？',detail:target+'\n'+key.fingerprint+'\n远端可以保留该 ID。',buttons:['取消','允许智能卡触摸'],cancelId:0,defaultId:0,signal:controller.signal})
-      guard()
-      if(approval.response!==1)throw new Error(YUBIKEY_ERROR_PRESENTED)
-     }
-     offer.allowCard(ref.handle);markUsed();return
-    }
+    const local=touchFirst?listFidoCredentials(security):[]
+    const reference=(publicKey:string)=>offer.reference(publicKey)??local.find(entry=>entry.publicKey===publicKey && entry.handle)
+    const {key,challenge}=group[0]
     if(elevation)owner.elevationTarget=target
     const {touch}=beginKeyPrompt()
-    const automatic=!hasCard&&group.length>1
+    const automatic=group.length>1
     const references=touchFirst?(automatic?group:[group[selected]]).flatMap(({key})=>{
      const ref=offer.loginReference(key.publicKey)??reference(key.publicKey)
      return ref?.handle?[ref]:[]
@@ -1283,7 +1365,73 @@ app.whenReady().then(async () => {
     offer.cancel()
    }
   })
-  guardedHandle('fido:list', () => listFidoCredentials(security).map(({id,publicKey,name,username,application,remote,credentialIdHash})=>({id,publicKey,name,username,application,remote,credentialIdHash})))
+  guardedHandle('piv:card',async (_event, input:import('../shared/pivCard').CardRequest)=>{
+   const owner=securityOwner, epoch=securityRevision
+   if(!owner||!input||typeof input!=='object'||Array.isArray(input))throw new Error('无效的制卡请求')
+   const {slot,operation,serial,key,previous,pin,management,protectManagement,newValue,ca,certificate,pinPolicy,touchPolicy,years}=input
+   if(typeof slot!=='string'||!/^(?:9[ACDE]|8[2-9A-F]|9[0-5])$/.test(slot))throw new Error('不支持的 PIV 槽位')
+   let policySummary=''
+   if(operation==='management'){
+    if(typeof protectManagement!=='boolean'||(!protectManagement&&pin))throw new Error('请核对管理密钥的 PIN 保护设置')
+    policySummary=protectManagement?'新管理密钥将保存在卡内，验证 PIV PIN 后可读取。':'未启用 PIN 保护，后续制卡需要手动输入新管理密钥。'
+   }else if(protectManagement!==undefined)throw new Error('仅更改管理密钥时可设置 PIN 保护')
+   if(operation==='generate'){
+    if(typeof pinPolicy!=='string'||!Object.hasOwn(pinLabels,pinPolicy)||typeof touchPolicy!=='string'||!Object.hasOwn(touchLabels,touchPolicy))
+     throw new Error('请选择有效的 PIN 和触摸策略')
+    policySummary='\nPIN 策略 · '+pinLabels[pinPolicy]+'\n触摸策略 · '+touchLabels[touchPolicy]+'\n生成后无法修改策略。'+policyWarning(slot,pinPolicy,touchPolicy)+'\n'
+   }else if(pinPolicy!==undefined||touchPolicy!==undefined)throw new Error('仅生成新密钥时可指定策略')
+   if(operation==='selfsign'||years!==undefined){
+    if(!years||!certificateYears.includes(years)||!['generate','selfsign'].includes(operation))throw new Error('请选择有效的自签证书期限')
+    policySummary+='自签证书有效期 '+years+' 年。'+(slot==='9A'?'证书包含硬件证明和设备标识，仅向可信服务出示。':'')+'\n'
+   }
+   if(['generate','selfsign','import'].includes(operation))policySummary+='仅补齐缺失的 CHUID 和 CCC，保留已有值。\n'
+   const messages={inspect:'读取槽位',repair:'修复智能卡识别',generate:years?'生成密钥并写入自签证书':'在空白槽位生成密钥',selfsign:previous?'续期自签证书':'生成自签证书',csr:'签署证书申请',import:previous?'更新槽位证书':'写入槽位证书',pin:'更改整张卡的 PIV PIN',puk:'更改整张卡的 PIV PUK',management:'更改整张卡的 PIV 管理密钥'}
+   if(typeof operation!=='string'||!Object.hasOwn(messages,operation)||
+      [key,previous,pin,management,newValue,ca,certificate].some(x=>x!==undefined&&(typeof x!=='string'||x.length>8192))||
+      operation!=='inspect'&&(!Number.isSafeInteger(serial)||!serial||serial<1||serial>0xffffffff))
+    throw new Error('请核对制卡参数和目标设备')
+   if((operation==='csr'||years!==undefined)&&keyCoolingDown(owner.context,owner.revision))throw new Error(YUBIKEY_ERROR_PRESENTED)
+   const controller=new AbortController()
+   owner.fidoAbort=controller
+   const confirm=operation!=='inspect'&&operation!=='csr'
+   if(confirm){
+    const shared=['pin','puk','management'].includes(operation)
+    const refresh=process.platform==='darwin'&&!shared?'\n如 macOS 未识别 9A 证书，将尝试重新加载当前用户的智能卡服务，可能短暂中断其他智能卡操作。':''
+    const result=await dialog.showMessageBox(owner.context.window,{type:'warning',message:messages[operation],
+     detail:'YubiKey · '+serial+'\n'+(operation==='repair'?'仅补齐此卡缺失的 CHUID 和 CCC。不会改动任何槽位的密钥、证书、PIN 或触摸策略。':
+      shared?'此设置影响所有 PIV 槽位。仅在新卡上操作，请先独立保存新值。'+policySummary:'目标槽位 '+slot+'。'+policySummary+(previous?'续证将替换现有证书，请先确认所有使用同一把钥匙的系统均接受新证书。':'请核对设备，写入期间请勿拔出钥匙。'))+refresh,
+     buttons:['取消',operation==='management'?'已备份，确认更改':'确认操作'],defaultId:0,cancelId:0,signal:controller.signal})
+    if(result.response!==1)throw new Error('已取消制卡')
+   }
+   requireCurrent(owner.context,owner.revision,epoch)
+   const onTouch=(waiting:boolean)=>{
+    if(!waiting){
+     if(owner.promptId)sendKeyPrompt(owner,{id:owner.promptId,stage:'closed'})
+     // Subsequent card write errors belong to the form, which re-reads the slot.
+     owner.promptId=undefined
+     return
+    }
+    if(owner!==securityOwner||owner.cancelled||controller.signal.aborted||owner.promptId)return
+    owner.promptId=randomUUID()
+    sendKeyPrompt(owner,{id:owner.promptId,stage:'piv-touch',slot,operation:operation==='csr'?'csr':previous?'renew':'selfsign'})
+   }
+   const result=await nativeSecurity.manageCard({slot,operation,serial,key,previous,pin,management,protectManagement,newValue,ca,certificate,pinPolicy,touchPolicy,years,confirm},controller.signal,onTouch)
+   if(confirm&&process.platform==='darwin'){
+    requireCurrent(owner.context,owner.revision,epoch)
+    const start=performance.now()
+    const status=await refreshLoginCard(operation,result,controller.signal,
+     signal=>nativeSecurity.manageCard({operation:'inspect',slot:'9A',confirm:false},signal,()=>{}))
+    if(status){
+     result.macLogin=status
+     debugLog?.write('piv.macLogin',{operation,status,ms:Math.round(performance.now()-start)})
+    }
+   }
+   return result
+  })
+  guardedHandle('fido:list', async () => (await vault.hardwareRecords()).map(entry=>({
+   id:entry.id,publicKey:entry.publicKey,name:fidoDisplayName(entry),username:entry.username,
+   application:entry.application,credentialIdHash:entry.credentialIdHash
+  })))
   guardedHandle('fido:remove-local', async (event,id) => {
    const context=check(event),revision=context.revision,access=securityRevision
    const entry=listFidoCredentials(security).find(item=>item.id===id)
@@ -1327,15 +1475,17 @@ app.whenReady().then(async () => {
     const {touch}=beginKeyPrompt()
     const root=fidoRoot()
     const started=performance.now()
+    const mode=await fidoMode(root,fidoRuntime(),controller.signal)
+    requireCurrent(owner.context,owner.revision,accessRevision)
     const snapshot=await manageFido(action,root,fidoRuntime(),controller.signal,touch,stage=>{
      if(securityOwner!==owner||owner.cancelled||!owner.promptId||controller.signal.aborted)return
      debugLog?.write('fido.discovery',{windowId:owner.context.window.webContents.id,stage,ms:Math.round(performance.now()-started)})
      if(stage!=='pcsc'&&stage!=='hid')sendKeyPrompt(owner,{id:owner.promptId,stage:'fido',phase:stage})
-    },(serials,submit)=>{
+    },(serials,submit,devices)=>{
      if(securityOwner!==owner||owner.cancelled||!owner.promptId||controller.signal.aborted)return
      owner.submitFidoPin=submit
-     sendKeyPrompt(owner,{id:owner.promptId,stage:'fido-devices',action,serials})
-    })
+     sendKeyPrompt(owner,{id:owner.promptId,stage:'fido-devices',action,serials,devices})
+    },mode)
     requireCurrent(owner.context,owner.revision,accessRevision)
     if(controller.signal.aborted)throw new Error('已取消 YubiKey 操作')
     if ('remoteKeys' in snapshot) {
@@ -1349,7 +1499,7 @@ app.whenReady().then(async () => {
      const fields=offer.includeIdentity?'公钥、应用标识、名称、用户名和凭据 ID 摘要':'公钥和应用标识'
      const result=await dialog.showMessageBox(owner.context.window,{
       type:'question',message:'将 '+keys.length+' 个 SSH 公钥发送到 '+offer.endpoint+'？',
-      detail:(offer.includeIdentity?'远程工作区会自动保存含有效用户名的登录凭据，新凭据默认使用客户端授权。':'')+'远程电脑可查看'+fields+'。本次不发送 PIN、私钥、原始凭据 ID 或签名权限。\n\n'+applications,
+      detail:(offer.includeIdentity?'远程工作区会自动保存含有效用户名的登录凭据。':'')+'远程电脑可查看'+fields+'。本次不发送 PIN、私钥、原始凭据 ID 或签名权限。\n\n'+applications,
       buttons:['取消','发送公钥'],cancelId:0,defaultId:0,signal:controller.signal
      })
      requireCurrent(owner.context,owner.revision,accessRevision)
@@ -1364,7 +1514,10 @@ app.whenReady().then(async () => {
      offer.submit(packet,refs)
      return
     }
-    try { rememberFidoCredentials(security,snapshot.entries) }
+    try { await vault.hardwareRecords(snapshot.entries,()=>{
+     requireCurrent(owner.context,owner.revision,accessRevision)
+     controller.signal.throwIfAborted()
+    }) }
     catch(error){
      const state=action==='create'?'凭据已在钥匙上创建，':'凭据已读取，'
      const reason=error instanceof Error && [workspaceChanged,'FIDO2 凭据记录无效','FIDO2 凭据引用无效'].includes(error.message)?error.message:'数据库保存失败'
@@ -1422,13 +1575,16 @@ app.whenReady().then(async () => {
     finally{rootRotations.delete(endpoint)}
   })
   guardedHandle('ssh:login-account-admin-enabled',(event,id)=>check(event).sessions.loginAccountAdminEnabled(idOf(id)))
-  guardedHandle('ssh:terminal-account-root',(event,id)=>check(event).sessions.terminalAccountRoot(idOf(id)))
   guardedHandle('ssh:list-authorized-account-keys',(event,id)=>check(event).sessions.listAuthorizedAccountKeys(idOf(id)))
   guardedHandle('ssh:configure-login-account',async(event,id,username,ids,admin,change)=>{
     const context=check(event), sid=idOf(id)
     if(typeof username!=='string' || typeof admin!=='boolean' || !Array.isArray(ids) || (!ids.length && !change?.remove?.length) || ids.length>512 || ids.some(id=>typeof id!=='string')) throw new Error('请核对当前账户和所选公钥')
     const revision=context.revision, access=securityRevision
-    const keys=await vault.accountPublicKeys(username,[...new Set<string>(ids)])
+    const selected=new Set<string>(ids)
+    if(change?.addedIds!==undefined && (!Array.isArray(change.addedIds)||change.addedIds.length>selected.size||
+       new Set(change.addedIds).size!==change.addedIds.length||change.addedIds.some((key:string)=>!selected.has(key))))
+      throw new Error('新增登录密钥与已选公钥不匹配')
+    const keys=await vault.accountPublicKeys(username,[...selected])
     requireCurrent(context,revision,access)
     const endpoint=sshEndpoint(context.sessions.host(sid))
     if(rootRotations.has(endpoint))throw new Error('请先完成该服务器的账户操作')
@@ -1441,17 +1597,19 @@ app.whenReady().then(async () => {
   guardedHandle('ssh:create-account',async(event,id,input:LinuxAccountInput)=>{
     const context=check(event),sid=idOf(id)
     try {
+      const revision=context.revision, access=securityRevision
       const currentPort=context.sessions.host(sid).port
       const ids=validateAccountInput(input,currentPort)
       const hardwareIds=accountLoginKeys(ids).filter(isFidoReference)
       const migrating=input.port!==undefined ? input.port!==currentPort : input.mode==='initialize'&&currentPort===22
       if(hardwareIds.length && (input.mode!=='terminal'||migrating)){
-        const [first]=accountLoginHardware(listFidoCredentials(security),hardwareIds,input.username)
-        if(first.remote && migrating)throw new Error('远程登录钥匙不支持 SSH 端口迁移验证，请保留当前端口')
-        if(first.remote && input.mode==='initialize' && input.rootPolicy && input.rootPolicy!=='yes')
+        accountLoginHardware(listFidoCredentials(security),hardwareIds,input.username)
+        const mode=await fidoMode(fidoRoot(),fidoRuntime(),platformAccess.signal)
+        requireCurrent(context,revision,access)
+        if(mode==='client' && migrating)throw new Error('远程登录钥匙不支持 SSH 端口迁移验证，请保留当前端口')
+        if(mode==='client' && input.mode==='initialize' && input.rootPolicy && input.rootPolicy!=='yes')
           throw new Error('远程登录钥匙不支持 sudo 提权验证，请保留当前 root 登录策略')
       }
-      const revision=context.revision, access=securityRevision
       const keys=input.mode==='port'||input.mode==='maintenance' ? [] : await vault.accountPublicKeys(input.username,ids)
       if (input.mode==='port'||input.mode==='maintenance') {
         const host=context.sessions.host(sid)

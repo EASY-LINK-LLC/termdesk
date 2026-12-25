@@ -11,10 +11,10 @@ it('leaves Windows Ctrl+V and Ctrl+Shift+V to native paste, preserving other ter
  expect(isWindowsTerminalPaste('darwin',key)).toBe(false)
  expect(isWindowsTerminalPaste('linux',key)).toBe(false)
 })
-it('keeps macOS Ctrl+Cmd+F for fullscreen and accepts plain search accelerators',()=>{
+it('keeps macOS Ctrl+Cmd+F for fullscreen and leaves Ctrl+F to the shell',()=>{
  const key={key:'f',metaKey:false,ctrlKey:false,altKey:false,shiftKey:false}
  expect(isTerminalSearchShortcut({...key,metaKey:true})).toBe(true)
- expect(isTerminalSearchShortcut({...key,ctrlKey:true})).toBe(true)
+ expect(isTerminalSearchShortcut({...key,ctrlKey:true})).toBe(false)
  expect(isTerminalSearchShortcut({...key,metaKey:true,ctrlKey:true})).toBe(false)
  expect(isTerminalSearchShortcut({...key,metaKey:true,shiftKey:true})).toBe(false)
  expect(isTerminalSearchShortcut({...key,metaKey:true,altKey:true})).toBe(false)

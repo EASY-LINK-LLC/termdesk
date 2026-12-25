@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { GroupRow } from '../../../shared/hostGroups'
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from 'vue'
-import { ChevronRight, Copy, Fingerprint, KeyRound, LockKeyhole, Folder, FolderInput, FolderSync, Pencil, PanelsTopLeft, Plug, Search, Terminal, Trash2 } from '@lucide/vue'
+import { Copy, Fingerprint, KeyRound, LockKeyhole, Folder, FolderInput, FolderSync, Pencil, PanelsTopLeft, Plug, Search, Terminal, Trash2 } from '@lucide/vue'
 import { isSshHost, type Host } from '../../../shared/model'
 import { isPresentedKeyError } from '../../../shared/security'
 import { TooltipProvider } from 'reka-ui'
@@ -15,10 +15,10 @@ import Button from './ui/Button.vue'
 import DropdownMenu from './ui/DropdownMenu.vue'
 
 const props=withDefaults(defineProps<{
- yubiKeyHosts:ReadonlySet<string>;searching:boolean;hosts:Host[];groups:GroupRow[];trail:Pick<GroupRow, 'id' | 'name'>[];selected:string;layout:'grid'|'list';connectedHostIds:string[];canOpenWindow:boolean;readonly?:boolean
+ yubiKeyHosts:ReadonlySet<string>;searching:boolean;hosts:Host[];groups:GroupRow[];selected:string;connectedHostIds:string[];canOpenWindow:boolean;readonly?:boolean
 }>(),{readonly:false})
 const emit=defineEmits<{
- clearSearch:[];selectGroup:[id:string];select:[id:string];connect:[id:string];newWindow:[id:string];sftp:[id:string];edit:[id:string];move:[id:string,group:string];copy:[id:string,group:string];duplicate:[id:string];copyLink:[id:string];remove:[id:string]
+ clearSearch:[];select:[id:string];connect:[id:string];newWindow:[id:string];sftp:[id:string];edit:[id:string];move:[id:string,group:string];copy:[id:string,group:string];duplicate:[id:string];copyLink:[id:string];remove:[id:string]
 }>()
 interface MenuEntry {id:string;label:string;icon?:Component;disabled?:boolean;reason?:string;danger?:boolean;shortcut?:string;separatorBefore?:boolean;children?:MenuEntry[]}
 const section=ref<HTMLElement>(),menuHost=ref(''),menuTarget=ref(''),menuGroups=ref<{id:string;path:string}[]>([])
@@ -139,20 +139,8 @@ defineExpose({focusHost})
 
 <template>
 <section ref="section" class="host-section host-library" aria-label="主机列表" tabindex="-1">
- <nav class="group-breadcrumb" aria-label="分组路径">
-  <ol>
-   <li v-for="(part,index) in trail" :key="part.id">
-    <ChevronRight v-if="index" aria-hidden="true"/>
-    <template v-if="index===trail.length-1">
-     <h1 aria-current="location" :title="part.name">{{part.name}}</h1>
-     <span class="group-result-count" :title="`显示 ${hosts.length} 台主机`">{{hosts.length}}</span>
-    </template>
-    <button v-else type="button" :title="part.name" @click="emit('selectGroup',part.id)">{{part.name}}</button>
-   </li>
-  </ol>
- </nav>
  <TooltipProvider v-if="hosts.length" :delay-duration="150" disable-hoverable-content>
- <div class="host-library-grid" :class="{'host-library-list':layout==='list'}" role="list">
+ <div class="host-library-grid" role="list">
   <DropdownMenu v-for="host in hosts" :key="host.id" context appearance="hosts" :items="menuItems(host)" @select="action(host.id,$event)" @open-change="openMenu(host.id,$event)" @interact-outside="interactOutside" @close-auto-focus="closeMenu">
    <article :ref="value=>registerCard(host.id,value)" class="host-library-card" :class="{chosen:selected===host.id,'menu-open':menuHost===host.id}" role="listitem" tabindex="0" :aria-label="`${hostTitle(host)}，${host.protocol==='serial'?'串口 '+host.address:host.username+'，'+loginMethod(host).label}，${connectedHostIds.includes(host.id)?'已连接':'未连接'}${selected===host.id?'，已选中':''}`" aria-description="双击或按 Enter 连接，按 E 编辑，右键或 Shift+F10 打开菜单" aria-keyshortcuts="Enter E Shift+F10" @click="selectHost(host.id)" @dblclick="emit('connect',host.id)" @contextmenu="selectHost(host.id)" @keydown="cardKey($event,host.id)">
     <HostSystemIcon :host="host" :tags="host.tags"/>
@@ -185,16 +173,7 @@ defineExpose({focusHost})
 
 <style scoped>
 .host-library{flex:1;min-width:0;min-height:0;padding:20px 22px 24px;overflow:auto;outline-offset:-2px}
-.group-breadcrumb{margin:0 0 16px}
-.group-breadcrumb ol{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:0;padding:0;list-style:none}
-.group-breadcrumb li{display:flex;align-items:center;gap:4px;min-width:0;max-width:100%;min-height:26px}
-.group-breadcrumb li>svg{width:13px;height:13px;color:var(--muted-foreground);opacity:.65}
-.group-breadcrumb button,.group-breadcrumb h1{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:22px}
-.group-breadcrumb button{max-width:22ch;padding:1px 4px;border-radius:4px;color:var(--muted-foreground);font-size:13px}
-.group-breadcrumb button:hover,.group-breadcrumb button:focus-visible{color:var(--foreground);background:var(--muted)}
-.group-breadcrumb h1{margin:0;font-size:15px;font-weight:600;color:var(--foreground)}
-.group-result-count{flex:none;margin-inline-start:3px;padding:0 6px;border-radius:6px;background:var(--muted);color:var(--muted-foreground);font-size:11px;line-height:18px;font-variant-numeric:tabular-nums}
-.host-library-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(250px,100%),1fr));gap:13px 10px}
+.host-library-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(225px,100%),1fr));gap:13px 10px}
 .host-library-card{display:flex;align-items:center;gap:10px;min-width:0;height:60px;padding:10px 12px;border:0;border-radius:14px;background:var(--card);color:var(--foreground);cursor:pointer;outline:none;box-shadow:inset 0 0 0 2px transparent;transition:background-color .18s,box-shadow .18s}
 .host-library-card:hover{background:var(--host-card-hover,var(--muted))}
 .host-library-card.chosen,.host-library-card.menu-open{box-shadow:inset 0 0 0 2px var(--selection,var(--primary))}
@@ -214,12 +193,10 @@ defineExpose({focusHost})
 .host-library-edit>svg{width:16px;height:16px}
 .host-library-card:hover>.host-library-edit,:global(:root[data-input-method=keyboard] .host-library-card:focus-within>.host-library-edit){opacity:1;pointer-events:auto}
 .host-library-card>.host-library-edit:hover:not(:disabled){background:color-mix(in srgb,var(--foreground) 8%,transparent)}
-.host-library-list{grid-template-columns:minmax(0,1fr);gap:6px}
-.host-library-list>.host-library-card{height:54px;border-radius:8px;padding:7px 12px}
-.host-library-list>.host-library-card :deep(.system-icon){width:34px;height:34px;border-radius:8px}
 .host-library-empty{padding:40px 20px;color:var(--muted-foreground)}
 @media(hover:none),(pointer:coarse){.host-library-card>.host-library-edit{opacity:1;pointer-events:auto}}
-@media(max-width:700px){.host-library{padding:18px}.host-library-grid{gap:10px}}
-@media(max-width:540px){.host-library{padding:16px}.host-library-grid{grid-template-columns:minmax(0,1fr)}.host-library-card{padding-right:8px}.host-library-card>.host-library-edit{width:44px;height:44px;min-height:44px}.host-library-list>.host-library-card{height:60px}}
+@media(max-width:1024px){.host-library{padding-inline:16px}}
+@media(max-width:700px){.host-library{padding-block:18px}.host-library-grid{gap:10px}}
+@media(max-width:540px){.host-library{padding:16px}.host-library-grid{grid-template-columns:minmax(0,1fr)}.host-library-card{padding-right:8px}.host-library-card>.host-library-edit{width:44px;height:44px;min-height:44px}}
 @media(prefers-reduced-motion:reduce){.host-library-card,.host-library-card>.host-library-edit{transition:none}}
 </style>

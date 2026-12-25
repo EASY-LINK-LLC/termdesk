@@ -29,7 +29,7 @@ export function terminalTabName(tab: TerminalTab) {
   return number === undefined ? name : `${name} (${number})`
 }
 
-export function reorderTerminalTab(tabs: TerminalTab[], id: string, targetId: string, after: boolean) {
+export function reorderTerminalTab<T extends {id:string}>(tabs: T[], id: string, targetId: string, after: boolean) {
   const source = tabs.findIndex(tab => tab.id === id)
   const target = tabs.findIndex(tab => tab.id === targetId)
   if (source < 0 || target < 0 || source === target) return tabs
@@ -41,7 +41,7 @@ export function reorderTerminalTab(tabs: TerminalTab[], id: string, targetId: st
   return ordered
 }
 
-export function activeTabAfterClose(tabs: TerminalTab[], closingId: string, activeId: string) {
+export function activeTabAfterClose(tabs: readonly {id:string}[], closingId: string, activeId: string) {
   if (closingId !== activeId) return activeId
   const index = tabs.findIndex(tab => tab.id === closingId)
   return tabs[index - 1]?.id || tabs[index + 1]?.id || ''

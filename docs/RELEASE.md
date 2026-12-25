@@ -36,7 +36,7 @@ Windows 实机验收需检查首次安装、覆盖升级、重启和卸载。用
 
 ## 工作区安全组件
 
-`native/security/` 提供 PIV 0x84 和 SQLCipher 读写辅助程序。使用 go.mod 指定的 Go 版本及 vendored 依赖。在该目录执行 `go test -mod=vendor ./...`。macOS ARM64 使用 `MACOSX_DEPLOYMENT_TARGET=12.0 go build -mod=vendor -trimpath -ldflags="-s -w -extldflags=-mmacosx-version-min=12.0" -o ../resources/darwin-arm64/termdesk-security .`。Windows x64 使用 `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -ldflags="-s -w" -o ../resources/win32-x64/termdesk-security.exe .`。
+`native/security/` 提供 PIV 制卡、0x84 工作区解锁和 SQLCipher 读写辅助程序。使用 go.mod 指定的 Go 版本及 vendored 依赖。在该目录执行 `go test -mod=vendor ./...`。macOS ARM64 使用 `MACOSX_DEPLOYMENT_TARGET=12.0 go build -mod=vendor -trimpath -ldflags="-s -w -extldflags=-mmacosx-version-min=12.0" -o ../resources/darwin-arm64/termdesk-security .`。Windows x64 使用 `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -mod=vendor -trimpath -ldflags="-s -w" -o ../resources/win32-x64/termdesk-security.exe .`。
 
 - macOS 使用 SQLCipher 4.19.0 和系统 CommonCrypto。官方 v4.19.0 源码归档 SHA256 为 `7075f96cbabe45b4ecfc2e6b1745a625f856f695b0827a5506ce9ed85b906aa0`。使用 `./configure --disable-load-extension`、`make sqlite3.c` 生成 amalgamation。编译动态库时启用 `SQLITE_HAS_CODEC`、`SQLCIPHER_CRYPTO_CC`、`SQLITE_TEMP_STORE=2`、`SQLITE_THREADSAFE=1`、`SQLITE_OMIT_LOAD_EXTENSION`、`SQLITE_EXTRA_INIT=sqlcipher_extra_init` 和 `SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown`，链接 Security、CoreFoundation，安装名称为 `@loader_path/libsqlcipher.0.dylib`。最低系统版本设为 12.0。
 - Windows 使用 MSYS2 的 mingw-w64-x86_64-sqlcipher 4.19.0-2 与 openssl 4.1.0-1，原包 SHA256 分别为 `ac1eb8b9d30aa5b8c91c4748a4a0906b3fd51504f7abadb536abebe23581afd0`、`e4b35719e68c9d27ec0c36b6f38a16970dd875554401ef35e14c6d35ad2a9429`。实际运行库名见资源清单。
@@ -63,7 +63,13 @@ Windows 数据库和终端外观设置保存在 %APPDATA%\TermDesk。运行临�
 
 ## 免校验打包约定
 
-用户明确要求仅重新打包、不校验时，直接执行生产构建与平台封装，跳过测试、typecheck、验包、哈希和应用启动；不要调用内含 typecheck 的 `npm run build` 或 `package:*` 脚本。用户已明确交付时不启动 Mac 程序重复研发验证。
+日常开发、修复和文档更新完成后，默认只做相关验证，不自动打包。仅在用户明确要求本次打包时执行以下步骤。
+
+在 OpsDesk 的 Apple Silicon Mac 上，从 `termdesk/` 执行 `npm run package:local`。它并行生成 `release/mac/<版本>-local-<时间戳>/mac-arm64/TermDesk.app` 和 `release/win/<版本>-local-<时间戳>/TermDesk-<版本>-windows-x64-setup.exe`。本地 Windows 包不压缩，体积较大。正式发布继续使用原有脚本。
+
+缓存位于 `../.codex/termdesk/build/`。本地脚本复用已解压的 Electron、打包工具、Go 编译缓存和原生依赖。保留 `out/` 和原生模块输出可跳过未变化的编译步骤。Windows 交叉编译仍需预置工具链或指定 `TERMDESK_RDP_TOOLCHAIN`。首次构建和依赖升级可能需要下载文件。
+
+用户明确要求仅重新打包、不校验时，直接执行生产构建与平台封装，跳过测试、typecheck、验包、成品哈希和应用启动；不要调用内含 typecheck 的 `npm run build`、`package:mac`、`package:win` 或 `package:all`。用户已明确交付时不启动 Mac 程序重复研发验证。
 
 要求“版本 +1”时先执行：
 

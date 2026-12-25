@@ -116,11 +116,11 @@ test('Windows reports only a recognized native control version to diagnostics', 
 test('Windows diagnostics validate requested DPI and logical fallback', async () => {
   const mock = await bridge(), { id, child } = await mock.connect()
   for (const requestedDesktopScale of [100, 125, 150, 200, 500]) {
-    mock.native(child, { type: 'metrics', requestedDesktopScale, logicalSizeFallback: false })
-    assert.deepEqual(mock.events.at(-1).metrics, { requestedDesktopScale, logicalSizeFallback: false })
+    mock.native(child, { type: 'metrics', requestedDesktopScale, initialScaleAccepted: false })
+    assert.deepEqual(mock.events.at(-1).metrics, { requestedDesktopScale, initialScaleAccepted: false })
   }
   for (const requestedDesktopScale of [0, 99, 100.5, 501, '200']) {
-    mock.native(child, { type: 'metrics', requestedDesktopScale, logicalSizeFallback: 'yes' })
+    mock.native(child, { type: 'metrics', requestedDesktopScale, initialScaleAccepted: 'yes' })
     assert.deepEqual(mock.events.at(-1).metrics, {})
   }
   await mock.call('close', id)
@@ -166,7 +166,8 @@ test('a Windows tab switch sends a single hide at the last real size, even with 
   await mock.call('bounds',{id,rect,visible:true,focused:false})
   assert.deepEqual(layouts().map(p=>p.visible),[false,true])
   assert.deepEqual(layouts()[1].rect,{x:15,y:72,width:1200,height:900})
-  assert.equal(layouts()[1].displayWidth,800)
+  assert.equal(layouts()[1].displayWidth,1200)
+  assert.equal(layouts()[1].displayScale,150)
   await mock.call('close',id)
 })
 
@@ -661,7 +662,7 @@ test('toolbar and diagnostics only shape their owned window, with no desktop bou
   assert.equal(destroyed,true)
 })
 
-test('a missing popup never clips a connected desktop and only a logical resize changes server pixels', async () => {
+test('a missing popup never clips a connected desktop and a DPI change updates server pixels', async () => {
   const mock = await bridge(), {id,child} = await mock.connect()
   mock.native(child,{type:'state',state:'connected'})
   const rect = {x:10,y:48,width:800,height:600}
@@ -678,8 +679,8 @@ test('a missing popup never clips a connected desktop and only a logical resize 
   await mock.call('bounds',{...view,rect:{...rect,width:900,height:640}})
   const layouts = child.writes.slice(start)
   assert.deepEqual(layouts.map(p=>[p.rect.width,p.rect.height]),[[1000,750],[1125,800]])
-  assert.deepEqual(layouts.map(p=>[p.displayWidth,p.displayHeight]),[[800,600],[1125,800]])
-  assert.deepEqual(layouts.map(p=>p.displayScale),[100,125])
+  assert.deepEqual(layouts.map(p=>[p.displayWidth,p.displayHeight]),[[1000,750],[1125,800]])
+  assert.deepEqual(layouts.map(p=>p.displayScale),[125,125])
   await mock.call('close',id)
 })
 
@@ -708,7 +709,7 @@ test('only a real window resize can replace live desktop geometry, even across l
   await mock.call('close',id)
 })
 
-test('fullscreen layout at unchanged window size resizes the local surface only', async () => {
+test('fullscreen at unchanged window size updates the remote desktop to match the viewport', async () => {
   const mock = await bridge(), {id,child} = await mock.connect()
   mock.native(child,{type:'state',state:'connected'})
   const frame = {width:1000,height:700,fullscreen:true}
@@ -717,7 +718,7 @@ test('fullscreen layout at unchanged window size resizes the local surface only'
   await mock.call('bounds',view)
   const packet = child.writes.filter(p=>p.type==='bounds').at(-1)
   assert.deepEqual(packet.rect,view.rect)
-  assert.deepEqual([packet.displayWidth,packet.displayHeight],[800,600])
+  assert.deepEqual([packet.displayWidth,packet.displayHeight],[1000,700])
   await mock.call('close',id)
 })
 

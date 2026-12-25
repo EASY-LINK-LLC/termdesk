@@ -92,7 +92,7 @@ onBeforeUnmount(()=>{++revision})
   <div class="nginx-manager">
     <ToolHeader title="常用软件 › Nginx" refresh-label="刷新 Nginx 状态和配置" :refreshing="loading" :busy="!!active||opening" @back="emit('back')" @refresh="reload"/>
     <div class="identity"><span class="server-icon"><Server/></span><div><h2>Nginx</h2><small>已安装 {{version}} · nginx.service（systemctl）</small></div><span class="op-state" :class="{running:info?.state==='running'}">{{loading&&!info?'读取中…':state}}</span></div>
-    <RootSessionNotice v-if="root===false"/><p v-else-if="root===null" class="op-note">请回到空闲终端后刷新权限。</p>
+    <RootSessionNotice v-if="root===false"/><p v-else-if="root===null" class="op-note">请刷新 SSH 登录权限。</p>
     <div class="nginx-actions">
       <Button v-for="op in actions" :key="op.id" size="sm" :class="op.id" :disabled="!allowed(op.id)" @click="choose(op.id)"><component :is="op.icon"/>{{active===op.id?'执行中…':op.label}}</Button>
       <Button size="sm" :disabled="!!active||opening||loading" @click="edit()"><FilePlus/>生成配置</Button>

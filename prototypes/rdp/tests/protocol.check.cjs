@@ -80,3 +80,10 @@ test('desktop pointer diagnostic exposes only a boolean and floating panels stay
   assert.equal(boundsRequest(view,rect).overlays.length,5)
   assert.throws(()=>boundsRequest({...view,overlays:Array(9).fill(rect)},rect),/invalid-overlays/)
 })
+
+test('Windows display diagnostics distinguish the reported desktop and validate the failure code', () => {
+  const metrics = {remoteWidth:1420,remoteHeight:862,pixelAligned:true,displayUpdateAccepted:false,displayUpdateError:'0x80004005'}
+  assert.deepEqual(cleanMetrics(metrics), metrics)
+  assert.deepEqual(cleanMetrics({remoteWidth:-1,remoteHeight:8193,pixelAligned:'yes',displayUpdateAccepted:1,displayUpdateError:'sensitive text'}), {})
+  assert.deepEqual(cleanMetrics({displayUpdateError:null}), {displayUpdateError:null})
+})

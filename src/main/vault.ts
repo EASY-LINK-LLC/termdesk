@@ -9,8 +9,8 @@ import ssh2 from 'ssh2'
 const { utils } = ssh2
 import { createEmptyWorkspace, isSshHost, parseWorkspace, type Host } from '../shared/model'
 import { rootPasswordDocument, parseRootPasswords, sameServer } from './hostRootPasswords'
-import { type StoredResidentCredential, validateLoginGroup, listFidoCredentials, remoteCredential, withoutLocalFidoCredential, fidoDocument } from './fidoCredentials'
-import { fidoDisplayName, remoteLoginLabels, type RemoteLogin, type ResidentCredential } from '../shared/fido'
+import { fidoDisplayName, type StoredResidentCredential, validateLoginGroup, listFidoCredentials, rememberFidoCredentials, withoutLocalFidoCredential, fidoDocument } from './fidoCredentials'
+import type { ResidentCredential } from '../shared/fido'
 import { accountLoginKeys, matchesAccountKey, validFidoAlternates, isFidoReference, isFidoKey, type CredentialMeta } from '../shared/vault'
 export interface Protector { available():Promise<boolean>; encrypt(value:string):Promise<Buffer>; decrypt(value:Buffer):Promise<{result:string;shouldReEncrypt?:boolean}> }
 interface Entry { revision?:number; id:string;name:string;username?:string;kind:'password'|'key';password?:string;privateKey?:string;passphrase?:string;publicKey?:string;fingerprint?:string;algorithm?:string;created:number }
@@ -31,7 +31,14 @@ export class Vault {
  whenIdle(){return this.queue}
  private async requireEncryption(){if(!await this.available())throw new Error('本地安全存储不可用，不能读取或保存凭据')}
  private serial<T>(fn:()=>Promise<T>):Promise<T>{const task=this.queue.then(fn);this.queue=task.catch(()=>{});return task}
- private async read():Promise<Data>{await this.requireEncryption()
+ private async read():Promise<Data>{
+  const data=await this.readStored()
+  // Older workspaces can contain several software keys. Keep every credential,
+  // but use only the original primary for host login.
+  for(const binding of data.bindings)if(!isFidoReference(binding.credential))delete binding.alternates
+  return data
+ }
+ private async readStored():Promise<Data>{await this.requireEncryption()
  if(this.database){
   const content=this.database.read('credentials-v1.json')
   if(content===undefined)return {version:1,entries:[],bindings:[]}
@@ -39,10 +46,8 @@ export class Vault {
  }
  let contents:string;try{const info=await stat(this.file);if(info.size>32000000)throw Error();contents=await readFile(this.file,'utf8')}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return{version:1,entries:[],bindings:[]};throw new Error('凭据库读取失败，原文件已保留')}
  try{const envelope=JSON.parse(contents);if(envelope.version!==1||typeof envelope.encrypted!=='string'||!/^[A-Za-z0-9+/]+={0,2}$/.test(envelope.encrypted))throw Error();const decrypted=await this.protector.decrypt(Buffer.from(envelope.encrypted,'base64'));const data=JSON.parse(decrypted.result) as Data
-  if(data.version!==1||!Array.isArray(data.entries)||!Array.isArray(data.bindings)||data.entries.length>256||data.bindings.length>5000)throw Error()
-  const ids=new Set<string>()
-  for(const e of data.entries){if(!e||!text(e.id,64)||ids.has(e.id)||!text(e.name,120)||!['key','password'].includes(e.kind)||!Number.isFinite(e.created))throw Error();if(e.username!==undefined)account(e.username);ids.add(e.id);if(e.kind==='password'&&!text(e.password,8192))throw Error();if(e.kind==='key'&&(!text(e.privateKey,1048576)||!text(e.publicKey,16384)||!text(e.fingerprint,128)||!text(e.algorithm,128)))throw Error();if(e.passphrase!==undefined&&!text(e.passphrase,8192))throw Error()}
-  const bound=new Set<string>();for(const b of data.bindings){if(!b||!text(b.hostId,256)||!text(b.endpoint,64)||!ids.has(b.credential)||bound.has(b.hostId)||!text(b.name,256)||!text(b.address,256))throw Error();bound.add(b.hostId)}
+  validateLegacy(decrypted.result,'credentials-v1.json')
+  if(data.bindings.some(binding=>isFidoReference(binding.credential)))throw Error()
   if(decrypted.shouldReEncrypt)await this.write(data)
   return data
  }catch{throw new Error('凭据库无法解密或格式损坏，原文件已保留')}
@@ -59,9 +64,9 @@ export class Vault {
  private hardwareEntries(){
   return this.database ? listFidoCredentials(this.database).filter(entry=>entry.application.startsWith('ssh:')&&entry.publicKey?.startsWith('sk-')) : []
  }
- private hardwareMeta(entry:ResidentCredential,data:Data):CredentialMeta{
-  const name=entry.remote && entry.credentialIdHash ? (entry.name||entry.username)+' · '+remoteLoginLabels[entry.remote] : fidoDisplayName(entry)
-  return {...this.meta({id:'fido:'+entry.id,name,username:entry.username||undefined,kind:'key',fingerprint:entry.publicKey ? 'SHA256:'+createHash('sha256').update(Buffer.from(entry.publicKey.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'') : undefined,algorithm:entry.publicKey?.split(' ')[0],created:0},data),remote:entry.remote}
+ private hardwareMeta(entry:StoredResidentCredential,data:Data):CredentialMeta{
+  const name=fidoDisplayName(entry)
+  return this.meta({id:'fido:'+entry.id,name,username:entry.username||undefined,kind:'key',fingerprint:entry.publicKey ? 'SHA256:'+createHash('sha256').update(Buffer.from(entry.publicKey.split(' ')[1],'base64')).digest('base64').replace(/=+$/,'') : undefined,algorithm:entry.publicKey?.split(' ')[0],created:0},data)
  }
  private hardware(host:Host,id:string,alternates:string[]=[]){
   if(!isSshHost(host)||host.auth!=='key')throw new Error('YubiKey 只能用于 SSH 密钥认证')
@@ -103,42 +108,63 @@ export class Vault {
  })}
  list(includeFido=false){return this.serial(async()=>{
   const data=await this.read(),local=data.entries.map(e=>this.meta(e,data))
-  return includeFido ? local.concat(this.hardwareEntries().map(e=>this.hardwareMeta(e,data))) : local
+  if(!includeFido||!this.database)return local
+  const keys=this.reconcileHardware(data).filter(entry=>entry.application.startsWith('ssh:')&&entry.publicKey?.startsWith('sk-'))
+  return local.concat(keys.map(e=>this.hardwareMeta(e,data)))
  })}
- setLoginRoute(id:string,route:RemoteLogin,requireCurrent:()=>void){return this.serial(async()=>{
-  if(!this.database)throw new Error('加密数据库不可用')
-  if(route!=='mac'&&route!=='smartcard')throw new Error('登录方式无效')
-  const data=await this.read()
-  requireCurrent()
-  const entries=listFidoCredentials(this.database)
-  const entry=entries.find(item=>item.id===id)
-  if(!entry?.remote||!entry.publicKey)throw new Error('远程登录凭据已更改，请刷新后重试')
-  if(entry.remote===route)return id
-  const identity=entry.credentialIdHash?{name:entry.name,username:entry.username,credentialIdHash:entry.credentialIdHash}:undefined
-  const next=remoteCredential(entry.publicKey,entry.username,route,identity)
-  const target=entries.find(item=>item.id===next.id)
-  if(target&&(!target.remote||target.publicKey!==entry.publicKey||target.username!==entry.username||
-    (target.credentialIdHash&&entry.credentialIdHash&&target.credentialIdHash!==entry.credentialIdHash)))
-   throw new Error('登录凭据冲突，原登录方式已保留')
-  // The route is part of the persisted ID. Move host references in the same
-  // encrypted snapshot, reusing a matching record created by earlier versions.
-  const updated=entries.filter(item=>item.id!==id && item.id!==next.id)
-  updated.push(target?.credentialIdHash?target:next)
-  const rebind=(ref:string)=>ref==='fido:'+id?'fido:'+next.id:ref
-  for(const binding of data.bindings){
-   binding.credential=rebind(binding.credential)
-   if(binding.alternates)binding.alternates=binding.alternates.map(rebind)
+ // Reconcile old route-specific copies only when the SSH public key,
+ // account and any known credential ID digest agree. Rebind in one commit.
+ private reconcileHardware(data:Data, additions:StoredResidentCredential[]=[]){
+  const db=this.database!
+  const previous=db.read(fidoDocument)
+  let document=previous
+  const staged={read:()=>document,write:(_name:string,value:string)=>{document=value}}
+  if(additions.length)rememberFidoCredentials(staged,additions)
+  const entries=listFidoCredentials(staged)
+  const byKey=new Map<string,StoredResidentCredential>()
+  const aliases=new Map<string,string>()
+  // Local records take precedence, followed by previews with a digest.
+  const ordered=[...entries].sort((a,b)=>Number(!!a.remote)-Number(!!b.remote)||
+    Number(!!b.credentialIdHash)-Number(!!a.credentialIdHash))
+  for(const entry of ordered){
+   if(!entry.publicKey?.startsWith('sk-'))continue
+   const key=JSON.stringify([entry.publicKey,entry.username])
+   const primary=byKey.get(key)
+   if(!primary){byKey.set(key,entry);continue}
+   if(!entry.remote)continue
+   const digest=primary.remote?primary.credentialIdHash:primary.id
+   if(entry.credentialIdHash && digest!==entry.credentialIdHash)continue
+   aliases.set('fido:'+entry.id,'fido:'+primary.id)
   }
-  this.database.writeDocuments([[fidoDocument,JSON.stringify({version:1,entries:updated})],['credentials-v1.json',JSON.stringify(data)]])
-  return next.id
- })}
- removeHardware(entry:ResidentCredential){return this.serial(async()=>{
+  if(!aliases.size){
+   if(document!==undefined&&document!==previous)db.write(fidoDocument,document)
+   return entries
+  }
+  const unique=entries.filter(entry=>!aliases.has('fido:'+entry.id))
+  for(const binding of data.bindings){
+   const ids=[...new Set([binding.credential,...binding.alternates??[]].map(id=>aliases.get(id)??id))]
+   binding.credential=ids[0]
+   binding.alternates=ids.length>1?ids.slice(1):undefined
+  }
+  db.writeDocuments([[fidoDocument,JSON.stringify({version:1,entries:unique})],['credentials-v1.json',JSON.stringify(data)]])
+  return unique
+ }
+ hardwareRecords(additions:StoredResidentCredential[]=[],guard:()=>void=()=>{}){return this.serial(async()=>{
   if(!this.database)throw new Error('加密数据库不可用')
-  const data=await this.read(), removed='fido:'+entry.id
-  const bindings=data.bindings.flatMap(binding=>{
+  const data=await this.read()
+  guard()
+  return this.reconcileHardware(data,additions)
+ })}
+ private withoutCredential(data:Data,removed:string){
+  return data.bindings.flatMap(binding=>{
    const remaining=[binding.credential,...binding.alternates??[]].filter(id=>id!==removed)
    return remaining.length ? [{...binding,credential:remaining[0],alternates:remaining.length>1?remaining.slice(1):undefined}] : []
   })
+ }
+ removeHardware(entry:ResidentCredential){return this.serial(async()=>{
+  if(!this.database)throw new Error('加密数据库不可用')
+  const data=await this.read(), removed='fido:'+entry.id
+  const bindings=this.withoutCredential(data,removed)
   const updated=withoutLocalFidoCredential(this.database,entry)
   if(updated===undefined)return false
   this.database.writeDocuments([[fidoDocument,updated],['credentials-v1.json',JSON.stringify({...data,bindings})]])
@@ -166,14 +192,14 @@ export class Vault {
   }
   next.revision=(existing.revision??0)+1
   data.entries[data.entries.indexOf(existing)]=next
-  if(existing.username!==username)data.bindings=data.bindings.filter(binding=>binding.credential!==id)
+  if(existing.username!==username)data.bindings=this.withoutCredential(data,id)
   await this.write(data);return this.meta(next,data)
  })}
  remember(host:Host,input:{password?:string;privateKey?:string;passphrase?:string}){return this.serial(async()=>{const data=await this.read();const binding=data.bindings.find(b=>b.hostId===host.id&&b.endpoint===endpoint(host));const existing=binding&&data.entries.find(e=>e.id===binding.credential);const fresh=this.make({name:'',username:host.username,kind:host.auth==='key'?'key':'password',...input});
   const match=data.entries.find(value=>this.sameCredential(value,fresh));
   if(match){data.bindings=data.bindings.filter(b=>b.hostId!==host.id);data.bindings.push({hostId:host.id,endpoint:endpoint(host),credential:match.id,name:host.name,address:host.address});await this.write(data);return this.meta(match,data)}
   // Shared credentials are never overwritten as a side effect of saving one host.
-  if(existing&&data.bindings.filter(b=>b.credential===existing.id).length===1){fresh.revision=(existing.revision??0)+1;fresh.id=existing.id;fresh.created=existing.created;fresh.name=existing.name;data.entries[data.entries.indexOf(existing)]=fresh}else data.entries.push(fresh)
+  if(existing&&data.bindings.filter(b=>b.credential===existing.id||b.alternates?.includes(existing.id)).length===1){fresh.revision=(existing.revision??0)+1;fresh.id=existing.id;fresh.created=existing.created;fresh.name=existing.name;data.entries[data.entries.indexOf(existing)]=fresh}else data.entries.push(fresh)
   data.bindings=data.bindings.filter(b=>b.hostId!==host.id);data.bindings.push({hostId:host.id,endpoint:endpoint(host),credential:fresh.id,name:host.name,address:host.address});await this.write(data);return this.meta(fresh,data)
  })}
  // A verified SSH listener move retains the original login and its recovery record.
@@ -299,15 +325,33 @@ export class Vault {
   }
   const entry=data.entries.find(item=>item.id===binding.credential)
   if(!entry||entry.kind!==host.auth)return null
-  return {...this.meta(entry,data),...(entry.username!==undefined?{username:host.username}:{})}
+  return {...this.meta(entry,data),...(entry.kind==='key'?{alternates:binding.alternates??[]}:{}),...(entry.username!==undefined?{username:host.username}:{})}
  })}
+ private software(entry:Entry):ResolvedCredential{
+  return {password:entry.password,privateKey:entry.privateKey,passphrase:entry.passphrase}
+ }
  resolve(host:Host):Promise<ResolvedCredential>{return this.serial(async()=>{
   const data=await this.read()
   const binding=data.bindings.find(item=>item.hostId===host.id&&item.endpoint===endpoint(host))
   if(binding&&isFidoReference(binding.credential))return this.hardware(host,binding.credential,binding.alternates)
   const entry=binding&&data.entries.find(item=>item.id===binding.credential)
   if(!entry||entry.kind!==host.auth)throw new Error('该主机没有可用的已保存凭据，请重新关联或输入')
-  return {password:entry.password,privateKey:entry.privateKey,passphrase:entry.passphrase}
+  return this.software(entry)
+ })}
+ // A team session may use one matching credential, never a personal
+ // host binding, an alternate credential, or an implicit account override.
+ resolveTeamCredential(username:string,id:string,revision:number,desktop:boolean){return this.serial(async()=>{
+  if(isFidoReference(id)){
+   const hardware=this.hardwareEntries().find(e=>'fido:'+e.id===id)
+   if(desktop||!username||!hardware||hardware.username!==username||revision!==0)
+    throw Error('YubiKey 登录钥匙已变化或与授权账号不匹配，请重新选择')
+   validateLoginGroup([hardware],username)
+   return {name:fidoDisplayName(hardware),hardware}
+  }
+  const entry=(await this.read()).entries.find(e=>e.id===id)
+  if(!entry||!username||entry.username!==username||(entry.revision??0)!==revision||desktop&&entry.kind!=='password')
+    throw Error('本机凭据已变化或与授权账号不匹配，请重新选择')
+  return {name:entry.name,password:entry.password,privateKey:entry.privateKey,passphrase:entry.passphrase}
  })}
  resolveCredential(host:Host,id:string):Promise<ResolvedCredential>{return this.serial(async()=>{
   const data=await this.read()
@@ -318,11 +362,11 @@ export class Vault {
   const entry=data.entries.find(value=>value.id===id)
   if(!entry)throw new Error('所选凭据已不存在，请重新选择')
   if(entry.kind!==(host.auth==='key'?'key':'password'))throw new Error('凭据类型与主机认证方式不匹配')
-  const bound=data.bindings.some(binding=>binding.hostId===host.id&&binding.endpoint===endpoint(host)&&binding.credential===id)
+  const bound=data.bindings.find(binding=>binding.hostId===host.id&&binding.endpoint===endpoint(host)&&binding.credential===id)
   if(entry.username===undefined){if(!bound)throw new Error('请先在密钥管理补充凭据账号')}
   else if(entry.username!==host.username&&!bound)throw new Error('凭据账号与主机登录账号不匹配')
   // Selecting an identity for one connection must not create or change a saved binding.
-  return{password:entry.password,privateKey:entry.privateKey,passphrase:entry.passphrase}
+  return this.software(entry)
  })}
  bind(host:Host,id:string|null,expectedId?:string|string[]|null,alternates?:string[]){return this.serial(async()=>{
   const data=await this.read()
@@ -333,14 +377,17 @@ export class Vault {
    ? JSON.stringify(expectedId)!==JSON.stringify(current?[current.credential,...(current.alternates??[])]:[])
    : expectedId!==undefined&&expectedId!==currentId&&currentId!==id
   if(stale)throw new Error('主机的凭据关联已更改，请刷新后重新选择')
-  if(alternates!==undefined&&!validFidoAlternates(id,alternates))throw new Error('主机登录钥匙无效')
+  if(alternates===undefined&&isFidoReference(id)&&currentId===id&&current?.endpoint===endpoint(host))alternates=current.alternates
+  if(alternates!==undefined&&(!isSshHost(host)||host.auth!=='key'||
+     !Array.isArray(alternates)||alternates.length&&!validFidoAlternates(id,alternates)))
+    throw new Error('主机登录钥匙无效，只有 YubiKey FIDO2 可多选')
   if(isFidoReference(id)){
-   if(alternates===undefined&&currentId===id)alternates=current?.alternates
    this.hardware(host,id,alternates)
   }
   else if(id!==null){
    const entry=data.entries.find(value=>value.id===id)
    if(!entry||entry.kind!==host.auth)throw new Error('凭据类型与主机认证方式不匹配')
+   if(!alternates?.length)alternates=undefined
    // Backfill only on an explicit save, in the same atomic write as its host binding.
    if(entry.username===undefined){entry.username=account(host.username);entry.revision=(entry.revision??0)+1}
    else if(entry.username!==host.username&&!data.bindings.some(binding=>binding.hostId===host.id&&binding.endpoint===endpoint(host)&&binding.credential===id))throw new Error('凭据账号与主机登录账号不匹配')
@@ -351,7 +398,7 @@ export class Vault {
  })}
  unbind(hostId:string,expectedId?:string){return this.serial(async()=>{const data=await this.read();if(expectedId!==undefined&&data.bindings.find(b=>b.hostId===hostId)?.credential!==expectedId)throw new Error('凭据关联已更改，请重新确认');data.bindings=data.bindings.filter(b=>b.hostId!==hostId);await this.write(data)})}
  rename(id:string,name:string){return this.serial(async()=>{const data=await this.read(),e=data.entries.find(e=>e.id===id);if(!e)throw new Error('凭据不存在');const nextName=title(name);this.requireUniqueName(data,nextName,id);e.name=nextName;e.revision=(e.revision??0)+1;await this.write(data)})}
- remove(id:string,expectedRevision?:number){return this.serial(async()=>{const data=await this.read();if(expectedRevision!==undefined&&(data.entries.find(e=>e.id===id)?.revision??0)!==expectedRevision)throw new Error('凭据已更改，请重新确认删除');data.entries=data.entries.filter(e=>e.id!==id);data.bindings=data.bindings.filter(b=>b.credential!==id);await this.write(data)})}
+ remove(id:string,expectedRevision?:number){return this.serial(async()=>{const data=await this.read();if(expectedRevision!==undefined&&(data.entries.find(e=>e.id===id)?.revision??0)!==expectedRevision)throw new Error('凭据已更改，请重新确认删除');data.entries=data.entries.filter(e=>e.id!==id);data.bindings=this.withoutCredential(data,id);await this.write(data)})}
  publicKey(id:string){return this.serial(async()=>{const data=await this.read(),e=data.entries.find(e=>e.id===id);if(!e?.publicKey)throw new Error('该凭据没有公钥');return e.publicKey})}
  async generate(name:string,passphrase:string,username?:string){title(name);if(username!==undefined)account(username);if(!text(passphrase,8192))throw new Error('口令无效');await this.requireEncryption();const pair=await new Promise<{private:string;public:string}>((yes,no)=>utils.generateKeyPair('ed25519',passphrase?{passphrase,cipher:'aes256-cbc',rounds:16}:{},(e,p)=>e?no(new Error('密钥生成失败')):yes(p)));return this.insert({kind:'key',name,username,privateKey:pair.private,passphrase},username===undefined)}
 }

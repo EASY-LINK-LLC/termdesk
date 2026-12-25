@@ -1,26 +1,29 @@
 <script setup lang="ts">
 import type { GroupRow } from '../../../shared/hostGroups'
-import { nextTick, onMounted, onBeforeUnmount, ref, watch, computed } from 'vue'
+import { provide, nextTick, onMounted, onBeforeUnmount, ref, watch, computed } from 'vue'
 import Firewall from './operations/Firewall.vue'
 import MachinePerformance from './operations/MachinePerformance.vue'
+import ForwardingDialog from './ForwardingDialog.vue'
 import OperationsPanel from './operations/Panel.vue'
 import type {FirewallTemplate} from '../../../shared/operations'
-import { Activity, ShieldCheck, Wrench, Fingerprint, Usb, ChevronDown, ChevronUp, RotateCw, Search, History, PanelRightClose, PanelRightOpen, CaseSensitive, Braces } from '@lucide/vue'
+import { Activity, KeyRound, ShieldCheck, Wrench, Fingerprint, Usb, RotateCw, Search, History, PanelRightClose, PanelRightOpen, Braces } from '@lucide/vue'
 import TerminalClipboardMenu from './TerminalClipboardMenu.vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { isTerminalSearchShortcut, isWindowsTerminalPaste } from '../../../shared/window'
 import { createResizeScheduler } from '../../../shared/resizeScheduler'
+import { observeTerminalContext, terminalPaneVisible } from '../terminalContext'
 import { createTerminalActivityDetector } from '../../../shared/terminalActivity'
 import { SearchAddon } from '@xterm/addon-search'
-import { terminalPreferences, terminalThemes, terminalTypography, terminalRenderOptions, terminalSearchDecorations } from '../terminalPreferences'
+import { loadTerminalFonts, terminalPreferences, terminalThemes, terminalTypography, terminalRenderOptions, terminalSearchDecorations } from '../terminalPreferences'
 import { createTerminalAddressHighlighter } from '../terminalAddressHighlighter'
 import '@xterm/xterm/css/xterm.css'
 import type { CredentialMeta } from '../../../shared/vault'
 import type { Host } from '../../../shared/model'
-import type { Credentials, ElevationStage, SessionState } from '../../../shared/ssh'
+import type { Credentials, ElevationStage, ForwardingState, SessionState } from '../../../shared/ssh'
 import { isPresentedKeyError } from '../../../shared/security'
 import { securityState } from '../security'
+import { errorText } from './operations/client'
 import type { ConnectionSetupRequest, SaveConnection } from '../connectionSetup'
 import ConnectionProgress from './ConnectionProgress.vue'
 import ConnectionSetup from './ConnectionSetup.vue'
@@ -32,13 +35,14 @@ import LinuxUserCleanup from './LinuxUserCleanup.vue'
 import type { LinuxAccountResult } from '../../../shared/linuxAccount'
 import type { AccountTool, LoginTool } from './operations/accountToolNames'
 import LinuxAccountPanel from './LinuxAccountPanel.vue'
+import TerminalSearchPanel from './TerminalSearchPanel.vue'
+import TerminalHistoryPanel from './TerminalHistoryPanel.vue'
 import SnippetsPanel from './SnippetsPanel.vue'
 import { saveSnippet, snippetError, snippetsSupported, snippetsUnavailableReason } from '../snippets'
 import { notify } from '../tips'
-import {jumpCredential,jumpInput,type JumpTarget} from '../../../shared/sshJump'
-import { platform, shortcutLabel } from '../platform'
-const props = defineProps<{ via?:string; manualJump?:boolean; firewallTemplates?:FirewallTemplate[]; host: Host; initialCredentialId?: string; active: boolean; visible?:boolean; vaultRevision?:number; connectionTarget?:HTMLElement; sftpOnly?:boolean; saveConnection?:SaveConnection; groups?:GroupRow[] }>()
-const emit = defineEmits<{ jump:[target:JumpTarget,route:string]; directory:[path:string]; file:[path:string]; configFile:[path:string]; initialized:[host:Host]; openAccount:[host:Host, credentialId?:string]; close: []; state: [state: SessionState,message:string]; session:[id:string]; host:[host:Host]; protocol:[host:Host]; output:[]; focus:[] }>()
+import { platform } from '../platform'
+const props = defineProps<{ firewallTemplates?:FirewallTemplate[]; host: Host; initialCredentialId?: string; active: boolean; visible?:boolean; vaultRevision?:number; connectionTarget?:HTMLElement; sftpOnly?:boolean; saveConnection?:SaveConnection; groups?:GroupRow[] }>()
+const emit = defineEmits<{ directory:[path:string]; file:[path:string]; configFile:[path:string]; initialized:[host:Host]; openAccount:[host:Host, credentialId?:string]; close: []; state: [state: SessionState,message:string]; session:[id:string]; host:[host:Host]; protocol:[host:Host]; output:[]; focus:[] }>()
 const connectionHost=ref<Host>({...props.host,tags:[...props.host.tags]})
 const paneVisible=computed(()=>props.visible??props.active)
 const activity=createTerminalActivityDetector()
@@ -78,6 +82,7 @@ const opened=ref(false),terminalReady=ref(false)
 const detailsOpen=ref(false), state=ref<SessionState>('idle'), message=ref(''), submitting=ref(false)
 const log=ref<string[]>([]), workspaceElement=ref<HTMLElement>(),terminalElement=ref<HTMLDivElement>(), sessionId=ref('')
 let windowBlocked=false,stopGeometry=()=>{}
+let contextObserver:ReturnType<typeof observeTerminalContext>|undefined
 let term:Terminal, fit:FitAddon, observer:ResizeObserver, unsubscribe=()=>{}, disposed=false
 let screenObserver: IntersectionObserver | undefined
 let screenVisible = false
@@ -95,10 +100,38 @@ const toolTabs = [
 ] as const
 const defaultTool='performance'
 const toolsOpen=ref(true), tool=ref<(typeof toolTabs)[number]['id']>(defaultTool),query=ref(''),caseSensitive=ref(false),searchResult=ref({resultIndex:-1,resultCount:0})
+// Each ConnectionView owns one SSH session. Changing the foreground tab
+// must not restart tools, discard in-flight reads or reset sampling history.
+if(!props.sftpOnly)provide(terminalPaneVisible,paneVisible)
+const sessionToolsOpen=computed(()=>state.value==='connected' && toolsOpen.value && !securityState.locked)
 const accountTool=ref<AccountTool|null>(null)
 const loginPanels=ref<LoginTool[]>([])
 const accountRecovery=ref<LinuxAccountResult>()
-watch(sessionId,()=>{accountRecovery.value=undefined})
+const forwarding=ref<ForwardingState>({available:false,enabled:false})
+const switchingForwarding=ref(false)
+watch([sessionId,state],([id,status],[previous])=>{
+ if(id!==previous || status!=='connected'){
+   forwarding.value={available:false,enabled:false}
+   switchingForwarding.value=false
+ }
+},{flush:'sync'})
+async function setForwarding(enabled:boolean){
+ const id=sessionId.value
+ if(!api || !id || switchingForwarding.value || !forwarding.value.available || (enabled && restricted.value))return
+ switchingForwarding.value=true
+ try{
+   await api.setHardwareForwarding(id,enabled)
+   if(!disposed && id===sessionId.value && !securityState.locked && forwarding.value.enabled===enabled)
+     notify(enabled?'已为当前会话开启硬件钥匙转发':'已关闭硬件钥匙转发')
+ }catch(error){if(!disposed && id===sessionId.value)notify(errorText(error),'error')}
+ finally{if(id===sessionId.value)switchingForwarding.value=false}
+}
+const inputLocked=ref(false)
+const terminalContext=ref<'restricted'|'user'|'root'>('restricted')
+const shellRoot=computed(()=>terminalContext.value==='root')
+const restricted=computed(()=>terminalContext.value==='restricted')
+watch(sessionId,()=>{accountRecovery.value=undefined;terminalContext.value='restricted';inputLocked.value=false})
+watch(inputLocked,locked=>{if(term)term.options.disableStdin=locked},{flush:'sync'})
 watch(accountTool,id=>{
  if(id && id!=='cleanup' && !loginPanels.value.includes(id))loginPanels.value.push(id)
 })
@@ -106,7 +139,7 @@ const initializedHost = ref<Host>()
 function rememberInitializedLogin(username:string,port:number,finished:boolean) {
  const previous=connectionHost.value
  initializedHost.value = {...previous,id:previous.id.replace(/^quick-/,''),username,port,auth:'key'}
- if (finished && previous.port!==port) {connectionHost.value={...previous,port};if(props.via)emit('host',connectionHost.value)}
+ if (finished && previous.port!==port) connectionHost.value={...previous,port}
  emit('initialized',initializedHost.value)
 }
 function rememberSshPort(port:number,finished:boolean) {
@@ -126,9 +159,8 @@ function openAccountSession(username:string,port:number,credentialId?:string) {
 const history=ref<string[]>([]),expandedHistory=ref(''),historyFilter=ref(''),historyError=ref(''),historyLoading=ref(false),historyLoaded=ref(false),draft=ref('')
 const historySaveBusy=ref(false),historyActionError=ref(''),operationError=ref(''),selectedSnippetId=ref('')
 let historyRevision=0
-const visibleHistory=computed(()=>history.value.filter(command=>command.toLowerCase().includes(historyFilter.value.toLowerCase())))
 const selectedTheme=computed(()=>terminalThemes.find(t=>t.id===terminalPreferences.value.theme)||terminalThemes[0])
-const searchField=ref<HTMLInputElement>()
+const searchField=ref<InstanceType<typeof TerminalSearchPanel>>()
 let search:SearchAddon
 function find(previous=false,incremental=false){if(!search)return;if(!query.value){search.clearDecorations();searchResult.value={resultIndex:-1,resultCount:0};return}const options={caseSensitive:caseSensitive.value,incremental,decorations:terminalSearchDecorations(selectedTheme.value)};if(previous)search.findPrevious(query.value,options);else search.findNext(query.value,options)}
 let focusSearchPending=false
@@ -145,7 +177,7 @@ async function refreshHistory(){
  catch{if(current())historyError.value='无法读取历史，请检查连接、SFTP 服务和文件权限'}
  finally{if(current())historyLoading.value=false}
 }
-function fillCommand(){if(state.value!=='connected'||!draft.value)return;term.paste(draft.value);term.focus()}
+function fillCommand(){if(inputLocked.value||state.value!=='connected'||!draft.value)return;term.paste(draft.value);term.focus()}
 function pasteCommand(command:string){
  if(state.value!=='connected'||!command)return
  const buffer=term.buffer.active,lineIndex=buffer.baseY+buffer.cursorY,line=buffer.getLine(lineIndex)
@@ -175,6 +207,54 @@ watch([query,caseSensitive],()=>{search?.clearDecorations();find(false,true)})
 watch(toolsOpen,async()=>{await nextTick();fitTerminal()})
 watch(terminalPreferences,async()=>{if(term){term.options=terminalRenderOptions(selectedTheme.value);addressHighlights?.setColor(selectedTheme.value.addressColor);search?.clearDecorations();term.options.fontSize=terminalPreferences.value.fontSize;await nextTick();fitTerminal();if(query.value)find(false,true)}},{deep:true})
 const api=window.termdesk?.ssh
+const managementTab=(id:string)=>id==='ops'||id==='firewall'
+let requestTargetCheck=(_delay=0)=>{}
+let firstPrompt=()=>{}
+// Keep the same context across tab switches. Only a new session, unlock,
+// observed transition or explicit refresh needs a status read.
+watch([sessionId,state,()=>securityState.locked],([id,status,locked],_,cleanup)=>{
+ if(status!=='connected'||locked)terminalContext.value='restricted'
+ if(!api||!id||status!=='connected'||locked||props.sftpOnly)return
+ let stopped=false,running=false,pending=false,timer:ReturnType<typeof setTimeout>|undefined
+ let initial=true,promptSeen=false
+ // Login scripts can still be in the foreground on connection. Retry only
+ // if the initial read was inconclusive and the first prompt has arrived.
+ firstPrompt=()=>{
+   promptSeen=true
+   if(!initial && restricted.value)requestTargetCheck()
+ }
+ async function check(){
+   if(stopped||inputLocked.value)return
+   running=true
+   let next:typeof terminalContext.value='restricted'
+   try{
+     const result=await api!.operation(id,'terminalStatus')
+     if(result?.restricted===false){
+       // A foreground program (e.g. the su password prompt) grants no new privileges.
+       next=result.root===undefined ? terminalContext.value : result.root?'root':'user'
+     }
+   }catch{/* An unverified target cannot accept management requests. */}
+   running=false
+   if(stopped)return
+   if(initial && promptSeen && next==='restricted')pending=true
+   initial=false
+   if(pending){pending=false;requestTargetCheck(0);return}
+   if(inputLocked.value)return
+   terminalContext.value=next
+   if(next==='restricted'){
+     accountTool.value=null
+     loginPanels.value=[]
+     if(managementTab(tool.value))tool.value=defaultTool
+   }
+ }
+ requestTargetCheck=(delay=40)=>{
+   if(running){pending=true;return}
+   clearTimeout(timer)
+   timer=setTimeout(check,delay)
+ }
+ cleanup(()=>{stopped=true;clearTimeout(timer);requestTargetCheck=()=>{};firstPrompt=()=>{}})
+ void check()
+},{immediate:true})
 const busy=()=>['connecting','verifying','authenticating'].includes(state.value)
 const connecting=computed(()=>submitting.value||busy())
 function setState(value:SessionState,text:string){
@@ -189,6 +269,7 @@ function setState(value:SessionState,text:string){
  const previous=state.value
  if(value==='connected')opened.value=true
  if(value==='idle')opened.value=false
+ if(value!=='connected')inputLocked.value=false
  state.value=value;message.value=text
  if(value==='idle'||value==='closed'||value==='error'){elevation.value='closed';sudoPin.value='';accountTool.value=null;resetHistory()}
  if(value==='connected' && previous!=='connected' && !props.sftpOnly){
@@ -198,37 +279,14 @@ function setState(value:SessionState,text:string){
    focusSearchPending=false
    void refreshHistory()
  }
- command.reset();emit('state',value,text);log.value=[...log.value.slice(-49),text]
+ emit('state',value,text);log.value=[...log.value.slice(-49),text]
 }
 const resizeScheduler=createResizeScheduler(fitTerminal)
 function fitTerminal(){
  if(!screenVisible||windowBlocked||disposed||!terminalReady.value||!paneVisible.value||document.visibilityState!=='visible'||!terminalElement.value?.clientWidth||!terminalElement.value?.clientHeight)return
  try{const dimensions=fit.proposeDimensions();if(dimensions&&Number.isFinite(dimensions.cols)&&Number.isFinite(dimensions.rows)&&(term.cols!==dimensions.cols||term.rows!==dimensions.rows))term.resize(dimensions.cols,dimensions.rows)}catch{/* Hidden windows will fit when visible. */}
 }
-async function send(data:string){if(!api||!sessionId.value||state.value!=='connected')return;const id=sessionId.value,revision=connectRevision;try{for(let i=0;i<data.length;i+=16384){if(disposed||id!==sessionId.value||state.value!=='connected')return;await api.write(id,data.slice(i,i+16384))}}catch{if(!disposed&&id===sessionId.value&&revision===connectRevision&&state.value==='connected')message.value=operationError.value='终端输入发送失败，请稍后重试'}}
-const command=jumpInput()
-let jumping=false
-async function terminalInput(data:string){
- if(disposed || state.value!=='connected' || jumping || securityState.locked)return
- if(!api?.prepareJump || !props.active || !paneVisible.value || term.buffer.active.type!=='normal'){
-   command.reset()
-   return send(data)
- }
- const buffer=term.buffer.active
- const line=buffer.getLine(buffer.baseY+buffer.cursorY)?.translateToString(true,Math.max(0,buffer.cursorX-16),buffer.cursorX)??''
- const target=command.read(data,/[#$%❯➜>]\s*$/.test(line),connectionHost.value.username)
- if(!target)return send(data)
- const id=sessionId.value
- jumping=true
- try{
-   const route=await api.prepareJump(id)
-   if(disposed||sessionId.value!==id||state.value!=='connected'||securityState.locked)return
-   if(!route)return await send(data)
-   emit('jump',target,route)
- }catch(error){
-   if(!disposed&&sessionId.value===id&&!securityState.locked)notify(error instanceof Error?error.message:'无法准备 SSH 跳转','error')
- }finally{jumping=false}
-}
+async function send(data:string){if(inputLocked.value||!api||!sessionId.value||state.value!=='connected')return;const id=sessionId.value,revision=connectRevision;try{for(let i=0;i<data.length;i+=16384){if(inputLocked.value||disposed||id!==sessionId.value||state.value!=='connected')return;await api.write(id,data.slice(i,i+16384))}}catch{if(!inputLocked.value&&!disposed&&id===sessionId.value&&revision===connectRevision&&state.value==='connected')message.value=operationError.value='终端输入发送失败，请稍后重试'}}
 let preparingLogin=false
 let pendingLogin:ConnectionSetupRequest|undefined
 function clearLogin(request?: Credentials) {
@@ -236,7 +294,6 @@ function clearLogin(request?: Credentials) {
 }
 watch(()=>securityState.locked,locked=>{
  if(!locked)return
- command.reset()
  sudoPin.value=''
  elevationRequest.value=null
  clearLogin(pendingLogin)
@@ -271,10 +328,10 @@ async function connect(request?:ConnectionSetupRequest){
    if(!current())return
   }
   connectionHost.value={...host,tags:[...host.tags]};emit('host',connectionHost.value)
-  const id=await api.create(JSON.parse(JSON.stringify(host)),props.sftpOnly?'sftp':'terminal',props.via)
+  const id=await api.create(JSON.parse(JSON.stringify(host)),props.sftpOnly?'sftp':'terminal')
   if(!current()){await api.close(id);return}
   sessionId.value=id;emit('session',id)
-  activity.reset();if(!props.sftpOnly)term.reset();addressHighlights?.refresh()
+  activity.reset();contextObserver?.reset();if(!props.sftpOnly)term.reset();addressHighlights?.refresh()
   if(!props.sftpOnly)await api.resize(id,term.cols,term.rows)
   if(!current())return
   const authentication:Credentials=useSaved?{useSaved:true}:attempt?.credentialId?{credentialId:attempt.credentialId}:{...(host.auth==='password'?{password:attempt?.password}:{keyToken:attempt?.keyToken,passphrase:attempt?.passphrase}),remember:Boolean(attempt?.save&&secure.value)}
@@ -284,7 +341,7 @@ async function connect(request?:ConnectionSetupRequest){
   clearLogin(authentication)
   await connecting
   if(current()&&secure.value){const value=await window.termdesk!.vault.forHost(JSON.parse(JSON.stringify(host)));if(current())saved.value=value}
- }catch(error){if(current())setState('error',error instanceof Error?error.message:'连接启动失败')}
+ }catch(error){if(current())setState('error',error instanceof Error?errorText(error):'连接启动失败')}
  finally{clearLogin(attempt);if(pendingLogin===attempt)pendingLogin=undefined;if(current()){preparingLogin=false;submitting.value=false}}
 }
 async function loadSaved(auto=false){
@@ -298,12 +355,7 @@ async function loadSaved(auto=false){
   credentialError.value=''
   if(auto&&terminalReady.value&&paneVisible.value&&!autoAttempted&&!submitting.value&&state.value==='idle'){
    if(props.initialCredentialId){autoAttempted=true;await connect({host,credentialId:props.initialCredentialId,save:false})}
-   else if(!props.manualJump && saved.value){autoAttempted=true;await connect()}
-   else if(props.via && !props.manualJump){
-    const key=jumpCredential(credentials.value,host.username)
-    autoAttempted=true
-    if(key)await connect({host:{...host,auth:'key'},credentialId:key,save:false})
-   }
+   else if(saved.value){autoAttempted=true;await connect()}
   }
  }catch{if(current()){secure.value=false;saved.value=null;credentials.value=[];credentialError.value='无法读取加密凭据，请检查凭据库；可使用本次输入连接'}}
  finally{if(current())credentialsLoading.value=false}
@@ -311,7 +363,14 @@ async function loadSaved(auto=false){
 async function submitFidoPin(pin:string){
  const id=sessionId.value
  if(!needsFidoPin.value||!api||!id)return
- try{await api.submitPin(id,pin)}catch(error){if(id===sessionId.value)notify(error instanceof Error?error.message:'PIN 提交失败','error')}
+ needsFidoPin.value=false
+ message.value=''
+ try{await api.submitPin(id,pin)}catch(error){
+  if(id===sessionId.value && state.value==='authenticating' && !message.value){
+   needsFidoPin.value=true
+   notify(error instanceof Error?error.message:'PIN 提交失败','error')
+  }
+ }
 }
 function restartSetup(){if(disposed||connecting.value)return;autoAttempted=true;opened.value=false;setState('idle','');void loadSaved()}
 function reconnect(){restartSetup();if(saved.value)void connect()}
@@ -320,7 +379,7 @@ function reconnectOnEnter(event:KeyboardEvent){
  event.preventDefault();event.stopPropagation();reconnect();return true
 }
 function pasteText(text: string) {
- if(disposed || !props.active || !paneVisible.value || securityState.locked || state.value!=='connected')return
+ if(inputLocked.value || disposed || !props.active || !paneVisible.value || securityState.locked || state.value!=='connected')return
  if(text.length>65536){notify('粘贴内容过大，请分批输入','error');return}
  if(text)term.paste(text)
 }
@@ -338,15 +397,16 @@ onMounted(async()=>{
   terminalReady.value=true;void loadSaved(true);return
  }
  stopGeometry=window.termdesk?.window?.onGeometry(value=>{windowBlocked=value.transitioning||value.minimized;document.documentElement.dataset.windowTransition=windowBlocked?'true':'false';syncAddressHighlighting();if(windowBlocked)resizeScheduler.cancel();else resizeScheduler.schedule()})||(()=>{})
- // Load the bundled face before xterm measures cells; a late fallback swap changes wrapping.
- try{await Promise.all([document.fonts.load('400 14px "Source Code Pro"'),document.fonts.load('700 14px "Source Code Pro"'),document.fonts.load('italic 400 14px "Source Code Pro"')])}catch{/* The system monospace fallback remains available. */}
+ await loadTerminalFonts()
  if(disposed)return
  term=new Terminal({...terminalTypography,...terminalRenderOptions(selectedTheme.value),fontSize:terminalPreferences.value.fontSize,rightClickSelectsWord:false,cursorBlink:true,scrollback:5000,allowProposedApi:true,allowTransparency:false})
  fit=new FitAddon();search=new SearchAddon({highlightLimit:1000});term.loadAddon(fit);term.loadAddon(search);term.open(terminalElement.value!);search.onDidChangeResults(value=>{searchResult.value=value});document.addEventListener('keydown',shortcut)
  addressHighlights=createTerminalAddressHighlighter(term,selectedTheme.value.addressColor,paneVisible.value&&!windowBlocked&&document.visibilityState==='visible')
  document.addEventListener('visibilitychange',syncWindowVisibility)
  terminalElement.value!.addEventListener('paste',paste,true)
- term.onData(data=>{void terminalInput(data)})
+ contextObserver=observeTerminalContext(term,()=>requestTargetCheck())
+ // Forward all terminal data unchanged. Only the remote screen can signal a switch.
+ term.onData(data=>{if(!disposed&&!securityState.locked)void send(data)})
  term.onResize(({cols,rows})=>{if(api&&sessionId.value)void api.resize(sessionId.value,cols,rows).catch(()=>{})})
  term.attachCustomKeyEventHandler(e=>{
   if(reconnectOnEnter(e))return false
@@ -356,7 +416,7 @@ onMounted(async()=>{
    if(e.repeat)e.preventDefault()
    return false
   }
-  if(((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='j')||(e.ctrlKey&&e.key==='Tab'))return false
+  if((e.metaKey&&!e.ctrlKey&&e.key.toLowerCase()==='j')||(e.ctrlKey&&e.key==='Tab'))return false
   if(isTerminalSearchShortcut(e)){if(e.type==='keydown')void openSearch();return false}
   if(e.type==='keydown'&&(e.metaKey&&e.key.toLowerCase()==='c'||e.ctrlKey&&e.shiftKey&&e.key.toLowerCase()==='c')&&term.hasSelection()){void navigator.clipboard.writeText(term.getSelection()).catch(()=>{});return false}
   return true
@@ -371,14 +431,32 @@ onMounted(async()=>{
  observer=new ResizeObserver(()=>{if(paneVisible.value&&!windowBlocked&&document.visibilityState==='visible')resizeScheduler.schedule();else resizeScheduler.cancel()});observer.observe(terminalElement.value!)
  unsubscribe=api?.onEvent(event=>{
   if(event.id!==sessionId.value||disposed)return
-  if(event.type==='account-shell-changed'){accountShellRevision.value++;return}
+  if(event.type==='hardware-forwarding'){
+    if(state.value==='connected'){
+      forwarding.value=event.state
+      if(event.error)notify(event.error,'error')
+    }
+    return
+  }
+  if(event.type==='terminal-input-lock'){
+    inputLocked.value=event.locked
+    return
+  }
+  if(event.type==='elevation-error'){notify(event.message,'error');return}
   if(event.type==='elevation-unavailable'){notify('未能开启 SSH 代理转发，本次终端无法请求 Mac 授权 su 或 sudo。请检查服务器是否允许转发。','error');return}
-  if(event.type==='cleanup-command-ready'){focusTerminal();notify('请在当前 root 终端按回车执行已确认的用户清理','info');return}
   if(event.type==='state'){setState(event.state,event.message);if(event.state==='connected')void nextTick(()=>{if(!disposed&&paneVisible.value&&event.id===sessionId.value){fitTerminal();const element=document.activeElement;const ownsFocus=!element||element===document.body||Boolean(terminalElement.value?.contains(element))||Boolean(workspaceElement.value?.querySelector('.connection-setup')?.contains(element));if(props.active&&ownsFocus)term.focus()}})}
   else if(event.type==='software-elevation'){signingHost.value=event.target?{...connectionHost.value,...event.target}:undefined;elevationRequest.value=event.requestId}
   else if(event.type==='elevation'){sudoPin.value='';portLoginTarget.value=event.login??'';remoteLoginMessage.value=event.remoteMessage??'';elevation.value=event.stage}
   else if(event.type==='fido-pin'){opened.value=false;needsFidoPin.value=true}
-  else if(event.type==='data'){const bytes=Uint8Array.from(atob(event.data),c=>c.charCodeAt(0)),visible=activity.write(bytes);term.write(bytes,()=>{api?.ack(event.id,event.bytes);if(visible&&!disposed&&event.id===sessionId.value)emit('output')})}
+  else if(event.type==='data'){
+    const bytes=Uint8Array.from(atob(event.data),c=>c.charCodeAt(0)),visible=activity.write(bytes)
+    term.write(bytes,()=>{
+      api?.ack(event.id,event.bytes)
+      if(disposed||event.id!==sessionId.value)return
+      if(event.prompt&&!inputLocked.value&&contextObserver?.prompt())firstPrompt()
+      if(visible)emit('output')
+    })
+  }
  })||(()=>{})
  terminalReady.value=true
  fitTerminal()
@@ -390,37 +468,45 @@ watch(()=>props.vaultRevision,()=>{if(!busy()&&state.value!=='connected')void lo
 onBeforeUnmount(()=>{disposed=true;connectRevision++;savedLoadRevision++;resetHistory();stopGeometry();resizeScheduler.cancel();document.removeEventListener('keydown',shortcut);document.removeEventListener('visibilitychange',syncWindowVisibility);unsubscribe();screenObserver?.disconnect();observer?.disconnect();terminalElement.value?.removeEventListener('paste',paste,true);addressHighlights?.dispose();term?.dispose();if(api&&sessionId.value)void api.close(sessionId.value).catch(()=>{})})
 function showConnectionDetails(){if(!disposed)detailsOpen.value=true}
 function showSftpConnection(){if(disposed||state.value==='connected')return;detailsOpen.value=false;if(!busy()&&(state.value==='closed'||state.value==='error')){autoAttempted=false;setState('idle','');void loadSaved(true)}}
-const accountShellRevision=ref(0)
-function focusTerminal(){if(!elevationRequest.value && !disposed&&props.active&&paneVisible.value&&opened.value){term.focus();return true}return false}
+function focusTerminal(){if(!forwarding.value.request && !elevationRequest.value && !disposed&&props.active&&paneVisible.value&&opened.value){term.focus();return true}return false}
 function restoreTerminalFocus(event:Event){if(focusTerminal())event.preventDefault()}
 function closeFromDetails(){detailsOpen.value=false;emit('close')}
 defineExpose({showConnectionDetails,showSftpConnection,focusTerminal})
 </script>
 <template>
 <section ref="workspaceElement" class="live-session" aria-label="SSH 连接工作区" @pointerdown.capture="requestFocus" @focusin="requestFocus">
- <Teleport :to="connectionTarget" :disabled="!connectionTarget"><ConnectionSetup v-show="!opened" :jump="!!via" v-model:credential-id="selectedCredentialId" :needs-fido-pin="needsFidoPin" @pin="submitFidoPin" :host="connectionHost" :state="state" :busy="connecting" :message="message" :logs="log" :credentials="credentials" :credentials-loading="credentialsLoading" :secure="secure" :can-save="Boolean(saveConnection)" :initial-credential-id="saved?.id" :sftp-only="sftpOnly" :groups="groups" @connect="connect" @protocol="!sftpOnly&&!connecting&&emit('protocol',$event)" @restart="restartSetup" @retry-credentials="loadSaved()" @close="$emit('close')"/></Teleport>
+ <Teleport :to="connectionTarget" :disabled="!connectionTarget"><ConnectionSetup v-show="!opened" v-model:credential-id="selectedCredentialId" :needs-fido-pin="needsFidoPin" @pin="submitFidoPin" :host="connectionHost" :state="state" :busy="connecting" :message="message" :logs="log" :credentials="credentials" :credentials-loading="credentialsLoading" :secure="secure" :can-save="Boolean(saveConnection)" :initial-credential-id="saved?.id" :sftp-only="sftpOnly" :groups="groups" @connect="connect" @protocol="!sftpOnly&&!connecting&&emit('protocol',$event)" @restart="restartSetup" @retry-credentials="loadSaved()" @close="$emit('close')"/></Teleport>
  <div v-if="!sftpOnly" v-show="opened" class="live-terminal" :style="{background:selectedTheme.colors.background}">
-  <Teleport to="#terminal-title-actions"><div v-show="active&&opened" class="terminal-title-buttons"><Button v-if="state!=='connected'" variant="ghost" size="icon" aria-label="重新连接" title="重新连接" @click="reconnect"><RotateCw/></Button><Button variant="ghost" size="icon" :aria-label="toolsOpen?'收起终端工具':'展开终端工具'" :title="toolsOpen?'收起终端工具':'展开终端工具'" :aria-expanded="toolsOpen" @click="toolsOpen=!toolsOpen"><PanelRightClose v-if="toolsOpen"/><PanelRightOpen v-else/></Button></div></Teleport>
+  <Teleport to="#terminal-title-actions"><div v-show="active&&opened" class="terminal-title-buttons">
+   <Button v-if="forwarding.enabled" variant="ghost" size="icon" aria-label="关闭硬件钥匙转发" title="硬件钥匙转发已开启，点击关闭" :disabled="switchingForwarding" @click="setForwarding(false)"><KeyRound/></Button>
+   <Button v-if="state!=='connected'" variant="ghost" size="icon" aria-label="重新连接" title="重新连接" @click="reconnect"><RotateCw/></Button><Button variant="ghost" size="icon" :aria-label="toolsOpen?'收起终端工具':'展开终端工具'" :title="toolsOpen?'收起终端工具':'展开终端工具'" :aria-expanded="toolsOpen" @click="toolsOpen=!toolsOpen"><PanelRightClose v-if="toolsOpen"/><PanelRightOpen v-else/></Button></div></Teleport>
   <div class="terminal-workspace">
-   <div ref="canvas" class="terminal-canvas" style="position:relative"><TerminalClipboardMenu :active="active && paneVisible && opened" :connected-session="state==='connected'?sessionId:''" :get-selection="() => term?.getSelection() || ''" @paste="pasteText" @focus="focusTerminal"><div ref="terminalElement" class="xterm-container"/></TerminalClipboardMenu><p v-if="state==='closed'||state==='error'" class="terminal-ended">连接已结束，终端内容已保留。按回车重新连接。</p></div>
+   <div ref="canvas" class="terminal-canvas" style="position:relative"><TerminalClipboardMenu :active="active && paneVisible && opened" :connected-session="!inputLocked && state==='connected'?sessionId:''" :get-selection="() => term?.getSelection() || ''" @paste="pasteText" @focus="focusTerminal"><div ref="terminalElement" class="xterm-container"/></TerminalClipboardMenu><p v-if="inputLocked" class="terminal-ended" role="status">运维操作正在使用当前终端，输入已暂停</p><p v-else-if="state==='closed'||state==='error'" class="terminal-ended">连接已结束，终端内容已保留。按回车重新连接。</p></div>
    <Transition name="terminal-drawer" @after-enter="focusSearch"><ResizableSidebar v-show="toolsOpen" side="right" aria-label="终端工具">
-    <nav :style="{'--tool-index':toolTabs.findIndex(item=>item.id===tool)}" class="terminal-tool-tabs" aria-label="终端工具切换"><Button v-for="item in toolTabs" :key="item.id" variant="ghost" size="icon" :aria-label="item.name" :title="item.name" :aria-pressed="tool===item.id" :class="{selected:tool===item.id}" @click="accountTool=null;tool=item.id"><component :is="item.icon"/></Button></nav>
-    <LinuxUserCleanup v-if="state==='connected' && accountTool==='cleanup'" :key="sessionId" :session-id="sessionId" :shell-revision="accountShellRevision" :address="connectionHost.address" :port="connectionHost.port" @back="accountTool=null"/>
+    <nav :style="{'--tool-index':toolTabs.findIndex(item=>item.id===tool)}" class="terminal-tool-tabs" aria-label="终端工具切换"><Button v-for="item in toolTabs" :key="item.id" variant="ghost" size="icon" :aria-label="item.name" :disabled="restricted && managementTab(item.id)" :title="restricted && managementTab(item.id)?'返回原 SSH 主机后可用':item.name" :aria-pressed="tool===item.id" :class="{selected:tool===item.id}" @click="accountTool=null;tool=item.id"><component :is="item.icon"/></Button></nav>
+    <LinuxUserCleanup v-if="!restricted && state==='connected' && accountTool==='cleanup'" :key="sessionId" :session-id="sessionId" :shell-root="shellRoot" @check-shell="requestTargetCheck(0)" :address="connectionHost.address" :port="connectionHost.port" @back="accountTool=null"/>
     <template v-if="state==='connected'">
-     <LinuxAccountPanel v-for="id in loginPanels" v-show="accountTool===id" :recovery="accountRecovery?.recoveryTool===id?accountRecovery:undefined" @recovery="accountRecovery=$event" :tool="id" :key="sessionId+id" :shell-revision="accountShellRevision" :host="connectionHost" :session-id="sessionId" :visible="accountTool===id && toolsOpen && paneVisible" :vault-revision="vaultRevision" @back="accountTool=null" @port-saved="rememberSshPort" @login-saved="rememberInitializedLogin" @open-account="openAccountSession"/>
+     <LinuxAccountPanel v-for="id in (restricted?[]:loginPanels)" v-show="accountTool===id" :recovery="accountRecovery?.recoveryTool===id?accountRecovery:undefined" @recovery="accountRecovery=$event" :tool="id" :key="sessionId+id" :shell-root="shellRoot" @check-shell="requestTargetCheck(0)" :host="connectionHost" :session-id="sessionId" :visible="accountTool===id && sessionToolsOpen" :vault-revision="vaultRevision" @back="accountTool=null" @port-saved="rememberSshPort" @login-saved="rememberInitializedLogin" @open-account="openAccountSession"/>
     </template>
     <Transition v-if="!accountTool" name="terminal-panel" mode="out-in" @after-enter="focusSearch">
-      <section v-if="tool==='firewall' && state==='connected'" :key="'firewall-'+sessionId" class="ops-panel firewall-panel" aria-label="防火墙快捷设置">
-        <Firewall :visible="paneVisible && toolsOpen" :session="sessionId" :host="connectionHost.address" :templates="firewallTemplates??[]"/>
+      <section v-if="!restricted && tool==='firewall' && state==='connected'" :key="'firewall-'+sessionId" class="ops-panel firewall-panel" aria-label="防火墙快捷设置">
+        <Firewall :shell-root="shellRoot" :visible="sessionToolsOpen" :session="sessionId" :host="connectionHost.address" :templates="firewallTemplates??[]"/>
       </section>
       <MachinePerformance v-else-if="tool==='performance' && state==='connected'" :key="'performance-'+sessionId"
         @file="emit('file',$event)" @directory="emit('directory',$event)"
-        :session="sessionId" :host="connectionHost.address" :visible="paneVisible && toolsOpen && !securityState.locked"/>
-      <OperationsPanel :recovery-tool="accountRecovery?.recoveryTool" @terminal="focusTerminal()" v-else-if="tool==='ops'&&state==='connected'" :key="sessionId" :session="sessionId" :visible="paneVisible&&toolsOpen" @config-file="emit('configFile',$event)" @account="accountTool=$event"/><p v-else-if="tool==='ops' || tool==='firewall' || tool==='performance'" class="terminal-tool-hint">请先连接 SSH 终端</p><SnippetsPanel v-else-if="tool==='snippets'" key="snippets" :connected="state==='connected'" :selected-id="selectedSnippetId" @paste="pasteCommand"/><section v-else-if="tool==='search'" key="search" class="terminal-tool-panel"><form class="terminal-search" @submit.prevent="find()"><Search/><input ref="searchField" v-model="query" aria-label="搜索终端输出" :placeholder="`搜索终端 · ${shortcutLabel('F')}`" maxlength="256" @keydown.escape="toolsOpen=false;term.focus()" @keydown.enter.shift.prevent="find(true)" autocorrect="off" autocapitalize="off" spellcheck="false"/><Button type="button" variant="ghost" size="icon-sm" aria-label="上一个匹配" :disabled="!query" @click="find(true)"><ChevronUp/></Button><Button type="submit" variant="ghost" size="icon-sm" aria-label="下一个匹配" :disabled="!query"><ChevronDown/></Button></form><div class="terminal-search-options"><Button variant="ghost" size="sm" :aria-pressed="caseSensitive" :class="{selected:caseSensitive}" @click="caseSensitive=!caseSensitive"><CaseSensitive/>区分大小写</Button><span role="status">{{query?(searchResult.resultCount?`${searchResult.resultIndex+1} / ${searchResult.resultCount}`:'无匹配'):''}}</span></div></section>
-    <section v-else-if="tool==='history'" key="history" class="terminal-tool-panel history-panel"><div class="terminal-search"><Search/><input v-model="historyFilter" aria-label="筛选命令历史" placeholder="搜索命令历史…" maxlength="256" autocorrect="off" autocapitalize="off" spellcheck="false"/><Button variant="ghost" size="icon-sm" aria-label="刷新命令历史" title="读取远程已保存历史" :disabled="state!=='connected'||historyLoading" @click="refreshHistory"><RotateCw :class="{spinning:historyLoading}"/></Button></div><div class="terminal-history-list"><div v-for="(command,i) in visibleHistory" :key="i" class="command-row history-row" :class="{selected:expandedHistory===command,expanded:expandedHistory===command}"><button class="command-row-main history-command" :title="command" aria-description="单击展开完整命令，双击填入终端，不执行" :aria-expanded="expandedHistory===command" @click="expandedHistory=expandedHistory===command?'':command" @dblclick="pasteCommand(command)">{{command}}</button><div class="command-row-actions"><Button variant="ghost" size="sm" :aria-label="`保存命令片段 ${command}`" :title="snippetsSupported?'保存到 Snippets':snippetsUnavailableReason" :disabled="historySaveBusy||!snippetsSupported" @click.stop="$event.detail<2&&saveHistorySnippet(command)" @dblclick.stop>Save</Button><Button variant="ghost" size="sm" :aria-label="`填入历史命令 ${command}，不执行`" title="填入终端，不执行" :disabled="state!=='connected'" @click.stop="$event.detail<2&&pasteCommand(command)" @dblclick.stop>Paste</Button></div></div><p v-if="!visibleHistory.length&&(historyLoading||historyLoaded)" class="terminal-tool-hint">{{historyLoading?'正在读取…':historyFilter?'没有匹配的命令':'没有已保存的 Bash / Zsh 历史'}}</p></div></section>
+        :session="sessionId" :host="connectionHost.address" :visible="sessionToolsOpen"/>
+      <OperationsPanel :forwarding="forwarding" :switching="switchingForwarding" @toggle-forwarding="setForwarding" :recovery-tool="accountRecovery?.recoveryTool" v-else-if="!restricted&&tool==='ops'&&state==='connected'" :key="sessionId" :shell-root="shellRoot" :session="sessionId" :visible="sessionToolsOpen" @config-file="emit('configFile',$event)" @account="accountTool=$event"/><p v-else-if="tool==='ops' || tool==='firewall' || tool==='performance'" class="terminal-tool-hint">请先连接 SSH 终端</p><SnippetsPanel v-else-if="tool==='snippets'" key="snippets" :connected="state==='connected'" :selected-id="selectedSnippetId" @paste="pasteCommand"/>
+      <TerminalSearchPanel v-else-if="tool==='search'" ref="searchField" v-model="query" v-model:case-sensitive="caseSensitive"
+        :search-result="searchResult" @find="find" @close="toolsOpen=false;term.focus()"/>
+      <TerminalHistoryPanel v-else-if="tool==='history'" v-model:filter="historyFilter" v-model:expanded="expandedHistory"
+        :history="history" :connected="state==='connected'" :history-loading="historyLoading" :history-loaded="historyLoaded"
+        :history-save-busy="historySaveBusy" @refresh="refreshHistory" @paste="pasteCommand" @save="saveHistorySnippet"/>
    </Transition></ResizableSidebar></Transition>
   </div>
  </div>
+ <ForwardingDialog v-if="active && forwarding.request && !securityState.locked" :key="forwarding.request.requestId"
+   :request="forwarding.request" :session="sessionId" :source="connectionHost" :container="canvas"
+   :switching="switchingForwarding" @disable="setForwarding(false)" @close-auto-focus="restoreTerminalFocus"/>
  <SshSigningDialog :request-id="securityState.mode==='password'?visibleElevation:null" :container="canvas" :host="signingHost??connectionHost"
    :busy="confirmingRequest!==null" :confirm-password="password=>answerElevation(false,password)" @cancel="answerElevation(true)" @close-auto-focus="restoreTerminalFocus"/>
  <Dialog :open="elevation!=='closed' && active" :container="canvas" :title-icon="elevation==='insert'?Usb:Fingerprint"

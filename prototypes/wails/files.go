@@ -577,7 +577,7 @@ func (t *transfer) copy(ctx context.Context, c, d *connection, base string, r ob
 			src, dst = dst, src
 		}
 	}
-	if r["direction"] == "remote-copy" && c.route == d.route && strings.EqualFold(str(c.host["address"]), str(d.host["address"])) && c.host["port"] == d.host["port"] && (src == dst || strings.HasPrefix(dst, src+"/")) {
+	if r["direction"] == "remote-copy" && strings.EqualFold(str(c.host["address"]), str(d.host["address"])) && c.host["port"] == d.host["port"] && (src == dst || strings.HasPrefix(dst, src+"/")) {
 		return fileError
 	}
 	type item struct {

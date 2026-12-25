@@ -218,3 +218,32 @@ it('rejects conflicting duplicate names without changing secrets, including edit
  await vault.bind(host,saved.id)
  expect((await vault.resolve(host)).password).toBe('first-secret')
 })
+
+it('rejects multiple software keys and uses only the primary in older workspaces',async()=>{
+ const target={...host,auth:'key' as const}
+ const [a,b,c]=await Promise.all(['first','second','third'].map(name=>vault.generate(name,'',host.username)))
+ const unrelated=await vault.generate('other','','another')
+ const password=await vault.save({name:'pwd',kind:'password',username:host.username,password:'test'})
+ for(const invalid of [a.id,unrelated.id,password.id,'missing','fido:'+'b'.repeat(64)]){
+  await expect(vault.bind(target,a.id,null,[invalid])).rejects.toThrow('登录钥匙无效')
+ }
+ await expect(vault.bind(host,password.id,null,[a.id])).rejects.toThrow('登录钥匙无效')
+ await expect(vault.bind(target,a.id,null,[b.id,c.id])).rejects.toThrow('只有 YubiKey')
+ await vault.bind(target,a.id,null,[])
+ const envelope=JSON.parse(await readFile(file,'utf8'))
+ const data=JSON.parse((await provider.decrypt(Buffer.from(envelope.encrypted,'base64'))).result)
+ data.bindings[0].alternates=[b.id,c.id]
+ envelope.encrypted=(await provider.encrypt(JSON.stringify(data))).toString('base64')
+ await writeFile(file,JSON.stringify(envelope))
+ const restart=new Vault(file,provider)
+ expect(await restart.forHost(target)).toMatchObject({id:a.id,alternates:[]})
+ expect((await restart.list()).find(item=>item.id===b.id)?.hosts).toEqual([])
+ const resolved=await restart.resolve(target)
+ expect(resolved).not.toHaveProperty('otherKeys')
+ expect(await restart.resolveCredential(target,a.id)).toEqual(resolved)
+ await expect(restart.bind(target,a.id,[a.id,b.id],[])).rejects.toThrow('已更改')
+ await restart.bind(host,password.id,[a.id])
+ expect((await restart.list()).map(item=>item.id)).toEqual(expect.arrayContaining([a.id,b.id,c.id]))
+ expect((await restart.resolve(host)).password).toBe('test')
+ expect(await restart.forHost(target)).toBeNull()
+})

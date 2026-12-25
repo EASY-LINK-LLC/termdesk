@@ -5,6 +5,34 @@ import type { SshEvent } from '../shared/ssh'
 import type { RdpListing } from '../shared/rdp'
 let fileListSequence=0
 const api: DesktopApi = {
+  team:{
+    profiles:()=>ipcRenderer.invoke('team:profiles'),
+    renameProfile:(id,note)=>ipcRenderer.invoke('team:renameProfile',id,note),
+    removeProfile:id=>ipcRenderer.invoke('team:removeProfile',id),
+    enterProfile:(id,manual)=>ipcRenderer.invoke('team:enterProfile',id,manual),
+    login:server=>ipcRenderer.invoke('team:login',server),
+    authenticate:(id,credentials)=>ipcRenderer.invoke('team:authenticate',id,credentials),
+    logout:()=>ipcRenderer.invoke('team:logout'),
+    refresh:()=>ipcRenderer.invoke('team:refresh'),
+    connect:(id,grantId,cols,rows,local)=>ipcRenderer.invoke('team:connect',id,grantId,cols,rows,local),
+    write:(id,data)=>ipcRenderer.invoke('team:write',id,data),
+    resize:(id,cols,rows)=>ipcRenderer.invoke('team:resize',id,cols,rows),
+    history:id=>ipcRenderer.invoke('team:history',id),
+    performance:id=>ipcRenderer.invoke('team:performance',id),
+    close:id=>ipcRenderer.invoke('team:close',id),
+    file:(id,request)=>ipcRenderer.invoke('team:file',id,request),
+    rdp:(id,instruction)=>ipcRenderer.invoke('team:rdp',id,instruction),
+    saveDesktopFile:(id,name,type,data)=>ipcRenderer.invoke('team:saveDesktopFile',id,name,type,data),
+    sign:payload=>ipcRenderer.invoke('team:sign',payload),
+    plans:()=>ipcRenderer.invoke('team:plans'),
+    signPlan:id=>ipcRenderer.invoke('team:signPlan',id),
+    stopPlan:id=>ipcRenderer.invoke('team:stopPlan',id),
+    onEvent:callback=>{
+      const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/team').TeamEvent)=>callback(value)
+      ipcRenderer.on('team:event',listener)
+      return ()=>ipcRenderer.removeListener('team:event',listener)
+    }
+  },
   terminalSettings: process.platform==='win32' ? {
     read:()=>ipcRenderer.sendSync('settings:terminal'),
     write:value=>ipcRenderer.sendSync('settings:terminal',value)!==null
@@ -60,9 +88,9 @@ const api: DesktopApi = {
       return () => ipcRenderer.removeListener('serial:event', listener)
     }
   },
+  pivCard:request=>ipcRenderer.invoke('piv:card',request),
   fido:{
     approveLogin:id=>ipcRenderer.invoke('fido:approve-login',id),
-    setLoginRoute:(id,route)=>ipcRenderer.invoke('fido:set-login-route',id,route),
     removeLocal:id=>ipcRenderer.invoke('fido:remove-local',id),list:()=>ipcRenderer.invoke('fido:list'),
     manage:(action,session)=>ipcRenderer.invoke('fido:manage',action,session),
     submitPin:(id,request)=>ipcRenderer.invoke('fido:pin',id,request),
@@ -107,6 +135,7 @@ const api: DesktopApi = {
       return ()=>ipcRenderer.removeListener('security:yubikey-prompt',listener)
     },
     selectDevice:(id,serial)=>ipcRenderer.invoke('security:select-device',id,serial),
+    submitLoginPin:(id,pin)=>ipcRenderer.invoke('security:login-pin',id,pin),
     cancelOperation:id=>ipcRenderer.invoke('security:cancel',id),exportDatabase:token=>ipcRenderer.invoke('database:export',token),
     selectBackup:token=>ipcRenderer.invoke('database:select',token),importBackup:(password,token)=>ipcRenderer.invoke('database:import',password,token),status:()=>ipcRenderer.invoke('security:status'),setup:(password,minutes)=>ipcRenderer.invoke('security:setup',password,minutes),unlock:password=>ipcRenderer.invoke('security:unlock',password),lock:()=>ipcRenderer.invoke('security:lock'),setLockMinutes:minutes=>ipcRenderer.invoke('security:minutes',minutes),changePassword:(currentPassword,nextPassword,token)=>ipcRenderer.invoke('security:password',currentPassword,nextPassword,token),activity:()=>ipcRenderer.send('security:activity'),onChange:callback=>{const listener=(_event:Electron.IpcRendererEvent,state:import('../shared/security').SecurityState)=>callback(state);ipcRenderer.on('security:state',listener);return()=>ipcRenderer.removeListener('security:state',listener)}},
   window:{platform:process.platform,setTitleBarColors:colors=>ipcRenderer.invoke('window:titlebar-colors',colors),bootstrap:()=>ipcRenderer.invoke('window:bootstrap'),create:()=>ipcRenderer.invoke('window:create'),duplicate:host=>ipcRenderer.invoke('window:duplicate',host),onGeometry:callback=>{let active=true;const listener=(_event:Electron.IpcRendererEvent,value:import('../shared/window').WindowGeometry)=>{if(active)callback(value)};ipcRenderer.on('window:geometry',listener);void ipcRenderer.invoke('window:geometry').then(value=>{if(active)callback(value)}).catch(()=>{});return()=>{active=false;ipcRenderer.removeListener('window:geometry',listener)}}},
@@ -143,10 +172,8 @@ const api: DesktopApi = {
     onTransfer:callback=>{const listener=(_event:Electron.IpcRendererEvent,value:Transfer)=>callback(value);ipcRenderer.on('files:event',listener);return()=>ipcRenderer.removeListener('files:event',listener)}
   },
   ssh: {
-    prepareJump:id=>ipcRenderer.invoke('ssh:prepare-jump',id),
-    create: (host,mode,via) => via===undefined?ipcRenderer.invoke('ssh:create',host,mode):ipcRenderer.invoke('ssh:create',host,mode,via), connect: (id,credentials) => ipcRenderer.invoke('ssh:connect',id,credentials),
+    create: (host,mode) => ipcRenderer.invoke('ssh:create',host,mode), connect: (id,credentials) => ipcRenderer.invoke('ssh:connect',id,credentials),
     loginAccountAdminEnabled:id=>ipcRenderer.invoke('ssh:login-account-admin-enabled',id),
-    terminalAccountRoot:id=>ipcRenderer.invoke('ssh:terminal-account-root',id),
     listAuthorizedAccountKeys:id=>ipcRenderer.invoke('ssh:list-authorized-account-keys',id),
     configureLoginAccount:(id,username,ids,admin,change)=>ipcRenderer.invoke('ssh:configure-login-account',id,username,ids,admin,change),
     isRootSession:id=>ipcRenderer.invoke('ssh:is-root-session',id),
@@ -162,6 +189,8 @@ const api: DesktopApi = {
     history: id => ipcRenderer.invoke('ssh:history',id),
     confirmElevation:(id,requestId,password)=>ipcRenderer.invoke('ssh:confirm-elevation',id,requestId,password),
     cancelElevation:(id,requestId)=>ipcRenderer.invoke('ssh:cancel-elevation',id,requestId),
+    setHardwareForwarding:(id,enabled)=>ipcRenderer.invoke('ssh:hardware-forwarding',id,enabled),
+    answerForwarding:(id,request,answer,pin)=>ipcRenderer.invoke('ssh:answer-forwarding',id,request,answer,pin),
     submitPin:(id,pin)=>ipcRenderer.invoke('ssh:fido-pin',id,pin),
     chooseKey: () => ipcRenderer.invoke('ssh:key'), write: (id,data) => ipcRenderer.invoke('ssh:write',id,data), resize: (id,cols,rows) => ipcRenderer.invoke('ssh:resize',id,cols,rows),
     ack: (id,bytes) => ipcRenderer.send('ssh:ack',id,bytes), close: id => ipcRenderer.invoke('ssh:close',id),

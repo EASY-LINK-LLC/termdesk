@@ -11,7 +11,7 @@ import Input from './ui/Input.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
-import { Eye, EyeOff, Settings2, ArrowRight, Fingerprint } from '@lucide/vue'
+import { Eye, EyeOff, Settings2, ArrowRight } from '@lucide/vue'
 import { isMac } from '../platform'
 import { isPresentedKeyError } from '../../../shared/security'
 import { notify } from '../tips'
@@ -23,7 +23,7 @@ const api=window.termdesk?.rdp
 const owned=new Set<string>()
 const setupOpen=ref(false), newPort=ref(''), working=ref(false)
 const sessionId=ref(''), connected=ref(false)
-const canSharePublicKeys=isMac&&Boolean(window.termdesk?.fido)
+const canAuthorizeRdp=isMac&&Boolean(window.termdesk?.fido)
 function afterKeyPrompt(id:string){
  const restore=surface.value?.captureInputFocus()
  const revision=lockRevision
@@ -35,7 +35,7 @@ function afterKeyPrompt(id:string){
  }
 }
 async function approveLogin(id:string){
- if(!canSharePublicKeys||id!==sessionId.value||!connected.value||!props.visible||working.value||securityState.locked||disposed)return
+ if(!canAuthorizeRdp||id!==sessionId.value||!connected.value||!props.visible||working.value||securityState.locked||disposed)return
  const finish=afterKeyPrompt(id)
  working.value=true
  try{await window.termdesk!.fido!.approveLogin(id)}
@@ -43,9 +43,8 @@ async function approveLogin(id:string){
   if(!disposed&&!securityState.locked&&!isPresentedKeyError(error))notify(error instanceof Error?error.message:'远程登录授权失败','error')
  }finally{await finish()}
 }
-async function sharePublicKeys(){
- const id=sessionId.value
- if(!id||!connected.value||!props.visible||working.value||securityState.locked||!window.termdesk?.fido)return
+async function respondToPublicKeyRequest(id:string){
+ if(!canAuthorizeRdp||!id||id!==sessionId.value||!connected.value||!props.visible||working.value||securityState.locked||disposed||!window.termdesk?.fido)return
  const finish=afterKeyPrompt(id)
  working.value=true
  try{
@@ -97,7 +96,7 @@ const bridge:RdpPrototypeApi|undefined=api?{
    return
   }
   if(event.type==='public-key-request'){
-   if(canSharePublicKeys && event.id===sessionId.value && !setupOpen.value && !disposed)void sharePublicKeys()
+   if(!setupOpen.value)void respondToPublicKeyRequest(event.id)
    return
   }
   listener(event)
@@ -138,24 +137,35 @@ watch(()=>props.visible,value=>{
   for(const id of owned){void api?.releaseInput(id).catch(()=>{});void api?.bounds({id,rect:{x:0,y:0,width:1,height:1},visible:false,focused:false}).catch(()=>{})}
  }
 },{flush:'sync'})
-onMounted(async()=>{
- let autoConnect=false
+async function connectWithSavedPassword(reconnect:boolean){
+ if(reconnect&&(loading.value||connected.value||securityState.locked||disposed))return
+ const revision=lockRevision, host=props.host
+ loading.value=true
  try{
-  const credential=await window.termdesk?.vault.forHost(JSON.parse(JSON.stringify(props.host)))
+  // A password may have been saved, changed or unbound since this tab opened.
+  const credential=await window.termdesk?.vault.forHost(JSON.parse(JSON.stringify(host)))
+  if(disposed||securityState.locked||revision!==lockRevision||props.host!==host)return
   saved.value=credential?.kind==='password'
   useSaved.value=saved.value
-  autoConnect=saved.value
+  if(!(props.visible||props.setupTarget))return
+  if(!saved.value){
+   if(reconnect){remember.value=false;surface.value?.openForm()}
+   return
+  }
+  if(!reconnect&&host.id.startsWith('quick-'))return
+  loading.value=false
+  await surface.value?.connect()
  }
- catch(error){notify(error instanceof Error?error.message:'无法读取已保存凭据','error')}
- finally{if(!disposed){loading.value=false;if(autoConnect&&(props.visible||props.setupTarget)&&!props.host.id.startsWith('quick-'))await surface.value?.connect()}}
-})
+ catch(error){if(!disposed&&revision===lockRevision)notify(error instanceof Error?error.message:'无法读取已保存凭据','error')}
+ finally{loading.value=false}
+}
+onMounted(()=>connectWithSavedPassword(false))
 onBeforeUnmount(()=>{disposed=true;for(const id of owned)void api?.close(id).catch(()=>{});owned.clear()})
 defineExpose({showConnectionDetails:()=>surface.value?.showConnectionDetails(),showSftpConnection:()=>{},focusTerminal:()=>surface.value?.focusTerminal()||false})
 </script>
 <template>
-<RdpSurface ref="surface" embedded :setup-target="setupTarget" :target="target" :bridge="bridge" :visible="visible" :covered="setupOpen" @state="state" @session="session" @close="emit('close')">
+<RdpSurface ref="surface" embedded :setup-target="setupTarget" :target="target" :bridge="bridge" :visible="visible" :covered="setupOpen" @toolbar-hidden="setupOpen=false" @state="state" @session="session" @reconnect="connectWithSavedPassword(true)" @close="emit('close')">
  <template #access-tools="{ready}">
-  <Button v-if="canSharePublicKeys" variant="ghost" :disabled="!ready||working" @click="sharePublicKeys"><Fingerprint/>发送公钥</Button>
   <Button variant="ghost" :disabled="!ready||working" @click="openSetup"><Settings2/>登录设置</Button>
  </template>
  <template #authentication="{form}">

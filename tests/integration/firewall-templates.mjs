@@ -23,7 +23,7 @@ window.termdesk = {ssh:{operation:async (_,kind)=>{
 }}}
 createApp({render:()=>h('main', [
   h(Templates,{templates:templates.value,commit}),
-  h(Firewall,{templates:templates.value,visible:true,session:'fixture',host:'example.test'})
+  h(Firewall,{shellRoot:true,templates:templates.value,visible:true,session:'fixture',host:'example.test'})
 ])}).mount('#fixture')
 `
 const server = await createServer({configFile:'config/vite.web.config.ts',server:{host:'127.0.0.1',port:5190,strictPort:false},plugins:[{

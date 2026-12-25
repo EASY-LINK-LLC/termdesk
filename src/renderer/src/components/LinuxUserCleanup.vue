@@ -10,43 +10,39 @@ import Dialog from './ui/Dialog.vue'
 import Button from './ui/Button.vue'
 import Select from './ui/Select.vue'
 
-const props=defineProps<{sessionId:string;address:string;port:number;shellRevision:number}>()
-defineEmits<{back:[]}>()
+const props=defineProps<{sessionId:string;address:string;port:number;shellRoot:boolean}>()
+const emit=defineEmits<{back:[];checkShell:[]}>()
 const users=ref<LinuxUser[]>([]),choice=ref(''),busy=ref(false),readError=ref('')
 const selected=computed(()=>users.value.find(user=>user.username===choice.value))
-const isRoot=ref<boolean>()
-const shellRoot=ref(false)
+const isRoot=computed(()=>props.shellRoot && !securityState.locked)
 const confirmation=ref<LinuxUser>()
 const refreshing=ref(false), snapshotValid=ref(false)
-const canRemove=computed(()=>(isRoot.value===true || shellRoot.value) && snapshotValid.value && !securityState.locked && !busy.value && selected.value?.status==='ok')
-watch(()=>securityState.locked, locked=>{ if(locked) {shellRoot.value=false;confirmation.value=undefined} },{flush:'sync'})
-watch(()=>props.shellRevision,()=>{shellRoot.value=false;confirmation.value=undefined})
+const canRemove=computed(()=>isRoot.value===true && snapshotValid.value && !securityState.locked && !busy.value && selected.value?.status==='ok')
+watch(()=>securityState.locked, locked=>{ if(locked) {confirmation.value=undefined} },{flush:'sync'})
+watch(isRoot,()=>{confirmation.value=undefined})
 const reasons={ok:'',login:'当前 SSH 登录账号',system:'系统账号',external:'非本地账号',shared:'共享 UID',path:'特殊账号或目录'}
 const options=computed(()=>users.value.map(user=>({
   value:user.username,label:user.username+' · '+(reasons[user.status]||user.home),disabled:user.status!=='ok'
 })))
 function message(e:unknown){return e instanceof Error?e.message.replace(/^Error invoking remote method '[^']+': Error: /,''):'用户操作失败'}
 async function read(){
-  const revision=props.shellRevision
   const snapshot=await window.termdesk!.ssh.listLinuxUsers(props.sessionId)
-  const elevated=!snapshot.isRoot && await window.termdesk!.ssh.terminalAccountRoot(props.sessionId)
   const previous=selected.value
   const keepChoice=previous && snapshot.users.some(user=>user.status==='ok' &&
     user.username===previous.username && user.uid===previous.uid && user.home===previous.home)
   if (!keepChoice) choice.value=''
   readError.value=''
-  snapshotValid.value=true
   users.value=snapshot.users
-  isRoot.value=snapshot.isRoot
-  shellRoot.value=elevated && revision===props.shellRevision && !securityState.locked
+  snapshotValid.value=true
   confirmation.value=undefined
 }
 async function refresh(showResult=false){
   if (refreshing.value || busy.value) return
+  if(showResult)emit('checkShell')
   refreshing.value=true
   try{
     await read()
-    if(showResult && (isRoot.value || shellRoot.value)) notify('已确认 root 权限')
+    if(showResult) notify('已刷新用户列表')
   }catch(e){
     snapshotValid.value=false
     confirmation.value=undefined
@@ -80,7 +76,7 @@ onMounted(()=>refresh())
   <section class="terminal-tool-panel user-cleanup" :aria-label="accountToolNames.cleanup">
     <ToolHeader :title="accountToolNames.cleanup" refresh-label="刷新用户列表" :busy="busy" :refreshing="refreshing" @back="$emit('back')" @refresh="refresh(true)"/>
     <p>{{ address }}:{{ port }}</p>
-    <RootSessionNotice v-if="isRoot===false && !shellRoot"/>
+    <RootSessionNotice v-if="isRoot===false"/>
     <label>服务器用户<Select v-model="choice" :options="options" :disabled="busy || !options.length" :placeholder="busy?'正在处理…':snapshotValid && !options.length?'没有可清理的用户':'选择要清理的用户'" label="服务器用户"/></label>
     <p v-if="selected">主目录 · {{ selected.home }}</p>
     <Button variant="destructive" :disabled="!canRemove" :aria-disabled="refreshing || !canRemove" @click="confirmRemoval">删除用户和主目录…</Button>

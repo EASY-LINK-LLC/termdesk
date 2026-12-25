@@ -86,6 +86,7 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
       else change()
     } else if (event.type === 'fullscreen') {
       tab.fullscreen = event.enabled
+      if (!tab.fullscreen && !tab.toolbarVisible) tab.diagnosticsVisible = false
       change()
     } else if (event.type === 'metrics') {
       for (const [key, value] of Object.entries(event.metrics).slice(0, 48)) if (key.length <= 80 && (value === null || typeof value === 'number' && Number.isFinite(value) || typeof value === 'string' || typeof value === 'boolean')) tab.metrics[key] = typeof value === 'string' ? value.slice(0, 512) : value
@@ -161,8 +162,21 @@ export function createPrototypeModel(api: RdpPrototypeApi | undefined, options: 
   function openForm() { if (disposed || state.locked) return; deactivate(active()); state.formOpen = true; activateSelected(); change() }
   function closeForm() { if (disposed || state.locked || !state.tabs.length) return; state.formOpen = false; activateSelected(); change() }
   function closeTab(key: string) { const index = state.tabs.findIndex(tab => tab.key === key); if (index < 0) return; const tab = state.tabs[index]; deactivate(tab); state.tabs.splice(index, 1); if (tab.id) { rememberRetired(tab.id); if (api) safe(() => api.close(tab.id)) } if (state.activeKey === key) state.activeKey = state.tabs[Math.min(index, state.tabs.length - 1)]?.key || ''; if (!state.tabs.length) state.formOpen = true; activateSelected(); change() }
-  function toggleToolbar() { const tab = active(); if (!tab || state.locked || state.formOpen) return; tab.toolbarVisible = !tab.toolbarVisible; change() }
-  function toggleDiagnostics() { const tab = active(); if (!tab || state.locked || state.formOpen) return; tab.diagnosticsVisible = !tab.diagnosticsVisible; change() }
+  function toggleToolbar() {
+    const tab = active()
+    if (!tab || state.locked || state.formOpen) return
+    tab.toolbarVisible = !tab.toolbarVisible
+    if (!tab.toolbarVisible) tab.diagnosticsVisible = false
+    change()
+  }
+  function toggleDiagnostics() {
+    const tab = active()
+    if (!tab || state.locked || state.formOpen) return
+    tab.diagnosticsVisible = !tab.diagnosticsVisible
+    // The title-bar connection details action can also open diagnostics.
+    if (tab.diagnosticsVisible && !tab.fullscreen) tab.toolbarVisible = true
+    change()
+  }
   function notify(message: string) { state.notice = message.slice(0, 512); options.onNotice?.(state.notice); change() }
   function failSession(id: string, code: string, message: string) { const tab = state.tabs.find(tab => tab.id === id); if (!tab) return; tab.state = 'error'; tab.code = code; tab.message = message; deactivate(tab); activateSelected(); if (api) safe(() => api.close(id)); change() }
   function suspend(locked: boolean) { if (disposed || state.locked === locked) return; if (locked) clearLogins(); state.locked = locked; for (const tab of state.tabs) deactivate(tab); activateSelected(); change(); if (api) suspension = suspension.catch(() => {}).then(() => api.suspend({ locked })).catch(() => { if (!disposed && state.locked === locked) notify('暂停状态更新失败，请关闭当前连接。') }) }

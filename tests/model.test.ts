@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { createEmptyWorkspace, parseWorkspace } from '../src/shared/model'
+import { groupRows, moveHostGroup, type GroupPlacement, type StoredGroup } from '../src/shared/hostGroups'
+import { mergeWorkspace } from '../src/shared/workspaceMerge'
 import { createDemo } from './fixtures/workspace'
 describe('workspace validation', () => {
   it('starts a new installation with no hosts or groups', () => {
@@ -61,5 +63,40 @@ describe('nested host groups', () => {
     for(const group of [{id:'extra',name:'6',parent:'g4'}, {id:'extra',name:'循环',parent:'extra'}, {id:'extra',name:'孤立',parent:'missing'}, {id:'g4',name:'重复',parent:''}, {id:'extra',name:'层2',parent:'g0'}]){
       expect(()=>parseWorkspace({...workspace, groups:[...nested,group]})).toThrow()
     }
+  })
+})
+
+describe('host group drag and drop', () => {
+  const collator = new Intl.Collator('zh-CN',{numeric:true})
+  const groups: StoredGroup[] = ['A','B','C',{id:'child',name:'子组',parent:'A'},{id:'leaf',name:'主机组',parent:'child'}]
+  const move = (id:string,target:string,placement:GroupPlacement = 'inside') => moveHostGroup(groups,id,target,placement,collator)
+  it('retains legacy IDs, nested host assignments and unrelated edits across workspace saves',()=>{
+    const host = {...createDemo().hosts[0],group:'leaf'}
+    const base = {...createEmptyWorkspace(),groups,hosts:[host]}
+    const saved = mergeWorkspace(base,{...base,groups:move('A','B')},{...base,hosts:[{...host,name:'同步'}]})
+    expect(saved.hosts).toEqual([{...host,name:'同步'}])
+    expect(groupRows(saved.groups).find(g=>g.id==='leaf')?.lineage).toEqual(['B','A','child','leaf'])
+    expect(move('child','')[3]).toMatchObject({id:'child',parent:''})
+    expect(move('child','A')).toBe(groups)
+  })
+  it('persists before and after placement independently of the original array order',()=>{
+    const base = {...createEmptyWorkspace(),groups}
+    for (const [placement, expected] of [['before',['C','A','B']],['after',['A','C','B']]] as const) {
+      const saved = mergeWorkspace(base,{...base,groups:move('C','A',placement)},base)
+      const rows = groupRows(parseWorkspace(JSON.parse(JSON.stringify(saved))).groups,collator)
+      expect(rows.filter(g=>!g.parent).map(g=>g.id)).toEqual(expected)
+      expect(rows.find(g=>g.id==='leaf')?.lineage).toEqual(['A','child','leaf'])
+    }
+    expect(move('A','B','before')).toBe(groups)
+    expect(move('B','child','after')[1]).toMatchObject({id:'B',parent:'A',order:1})
+  })
+  it('rejects cycles, duplicate siblings, stale targets and excessive depth including descendants',()=>{
+    expect(()=>move('A','leaf')).toThrow('子分组')
+    expect(()=>move('A','child','after')).toThrow('自身')
+    expect(()=>move('B','gone')).toThrow('变更')
+    expect(()=>moveHostGroup([...groups,{id:'duplicate',name:'子组',parent:'B'}],'child','B','inside',collator)).toThrow('同级')
+    const deep = [...groups,{id:'d',name:'D',parent:'B'},{id:'e',name:'E',parent:'d'}]
+    expect(()=>moveHostGroup(deep,'A','e','inside',collator)).toThrow('五级')
+    expect(()=>groupRows([{id:'x',name:'X',parent:'',order:-1}])).toThrow('顺序')
   })
 })

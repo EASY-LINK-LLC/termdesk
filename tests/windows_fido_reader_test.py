@@ -48,6 +48,21 @@ class WindowsReaderTests(unittest.TestCase):
     def discover(self):
         return win.open_windows_devices(self.stack, self.stages.append, credentials.UserError)[0]
 
+    def test_shared_reader_never_probes_local_hid_or_usb(self):
+        def shared():
+            return win.open_windows_devices(self.stack, self.stages.append, credentials.UserError,
+                                            multiple=True, redirected=True)
+        with self.assertRaisesRegex(credentials.UserError, "未检测到"):
+            shared()
+        self.reader.name = "Yubico CCID 0"
+        self.readers.return_value = [self.reader]
+        with patch.object(win, "_open_reader", side_effect=ValueError()):
+            with self.assertRaisesRegex(credentials.UserError, "FIDO over CCID"):
+                shared()
+        self.assertIsInstance(shared()[0], win.CtapPcscDevice)
+        self.hid.assert_not_called()
+        self.present.assert_not_called()
+
     def test_already_plugged_generic_reader_verified_by_usb_vendor(self):
         self.device_id.return_value = r'USB\VID_1050&PID_0407&MI_02\TEST'
         self.readers.return_value = [self.reader]

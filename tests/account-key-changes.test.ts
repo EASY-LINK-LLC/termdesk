@@ -1,4 +1,8 @@
-import {createHash,randomBytes} from 'node:crypto'
+import {sudoSetup,suSetup} from '../src/main/sudoSetup'
+import {elevationPayload,loginPayload,RdpElevation} from '../src/main/rdpLogin'
+import type {HardwareIdentity} from '../src/main/fidoAgent'
+import {sudoNamespace} from '../src/main/sudoAgent'
+import {createHash,randomBytes,generateKeyPairSync,sign} from 'node:crypto'
 import {spawn,spawnSync} from 'node:child_process'
 import {Client,utils,type ConnectConfig} from 'ssh2'
 import {expect,it,vi} from 'vitest'
@@ -81,17 +85,7 @@ for key in '${b}' '${c}'; do grep -Fxq -- "$key" "$auth"; grep -Fxq -- "tdkeys $
 // Opt in to a private systemd namespace only for the socket/service matrix.
 // No host mounts, published ports, or connection to the regular SSH lab.
 const systemdMode=process.env.TERMDESK_ACCOUNT_TEST_SYSTEMD
-it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE).each(['tdlogin','root'])('initializes through %s, verifies the real new SSH listener and rotates root securely',async(username)=>{
-  const image=process.env.TERMDESK_ACCOUNT_TEST_IMAGE!
-  if(systemdMode) expect(['service','generator','static']).toContain(systemdMode)
-  const boot=systemdMode ? [
-    '--cgroupns','private','--cap-add','SYS_ADMIN','--tmpfs','/run','--tmpfs','/run/lock','--tmpfs','/tmp',
-    '-e','container=docker','--entrypoint','/bin/sh',image,'-ec',`
-mount -o remount,bind,rw,nosuid,nodev,noexec /sys/fs/cgroup
-ssh-keygen -A >/dev/null
-systemctl --root=/ disable ufw.service firewalld.service 2>/dev/null || :
-exec setpriv --bounding-set=-sys_admin /usr/lib/systemd/systemd --unit=multi-user.target`
-  ] : ['--entrypoint','sleep',image,'90']
+function isolatedSsh(boot:string[]) {
   const start=spawnSync('docker',['run','--rm','--pull','never','--network','none','-d',...boot],{encoding:'utf8'})
   expect(start.status,start.stderr).toBe(0)
   const id=start.stdout.trim()
@@ -116,6 +110,21 @@ while True:
     const sock=Duplex.from({readable:child.stdout,writable:child.stdin})
     return connect.call(this,{...cfg,sock})
   })
+  return {id,exec,proxy}
+}
+
+it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE).each(['tdlogin','root'])('initializes with the verified root shell for %s without exposing input',async(username)=>{
+  const image=process.env.TERMDESK_ACCOUNT_TEST_IMAGE!
+  if(systemdMode) expect(['service','generator','static']).toContain(systemdMode)
+  const boot=systemdMode ? [
+    '--cgroupns','private','--cap-add','SYS_ADMIN','--tmpfs','/run','--tmpfs','/run/lock','--tmpfs','/tmp',
+    '-e','container=docker','--entrypoint','/bin/sh',image,'-ec',`
+mount -o remount,bind,rw,nosuid,nodev,noexec /sys/fs/cgroup
+ssh-keygen -A >/dev/null
+systemctl --root=/ disable ufw.service firewalld.service 2>/dev/null || :
+exec setpriv --bounding-set=-sys_admin /usr/lib/systemd/systemd --unit=multi-user.target`
+  ] : ['--entrypoint','sleep',image,'90']
+  const {id,exec,proxy}=isolatedSsh(boot)
   let sessions:SshSessions|undefined
   try {
     // No NET_ADMIN in the network-isolated fixture. Test the no-firewall path.
@@ -156,8 +165,13 @@ ${restart}`)
     let recoverySaved=false
     const elevationKeys=new Map<string,Buffer>()
     const verifyPolicy=systemdMode==='service'
+    const locks:boolean[]=[]
     let draft='',saved=false,tail='',changed=false,verified=false,signed=false
     sessions=new SshSessions(event=>{
+      if(event.type==='terminal-input-lock'){
+        locks.push(event.locked)
+        if(event.locked)expect(()=>sessions!.write(event.id,'cannot-enter')).toThrow('输入已暂停')
+      }
       if(event.type==='software-elevation' && event.requestId){
         signed=true
         void sessions!.answerElevation(event.id,event.requestId,'test')
@@ -181,16 +195,35 @@ ${restart}`)
     }:undefined)
     const sid=sessions.create({username,port:22222,address:'example.test',auth:'key',id:'fixture',name:'fixture',group:'',note:'',tags:[],favorite:false})
     sessions.connect(sid,{},Buffer.from(login.private))
-    const waitFor=async(pattern:RegExp)=>vi.waitFor(()=>expect(pattern.test(tail)).toBe(true),{timeout:8000})
+    const waitFor=async(pattern:RegExp)=>vi.waitFor(()=>expect(pattern.test(tail),String(pattern)).toBe(true),{timeout:8000})
     if(username!=='root') {
       await waitFor(/\$\s*$/)
-      expect(await sessions.terminalAccountRoot(sid)).toBe(false)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:false})
       sessions.write(sid,'su -\r')
       await waitFor(/Password:\s*$/)
       sessions.write(sid,before+'\r')
+      await waitFor(/#\s*$/)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
+      sessions.write(sid,'echo untouched')
+      await expect(sessions.rootLoginPolicy(sid)).rejects.toThrow('当前输入')
+      sessions.write(sid,'\r')
+      await waitFor(/untouched[\s\S]*untouched/)
+      await waitFor(/#\s*$/)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
+      expect(await sessions.rootLoginPolicy(sid)).toBeTruthy()
+      if(exec('command -v sudo || :')){
+        tail=''
+        sessions.write(sid,'sudo -i\r')
+        await waitFor(/#\s*$/)
+        expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
+        expect(await sessions.rootLoginPolicy(sid)).toBeTruthy()
+        tail=''
+        sessions.write(sid,'exit\r')
+        await waitFor(/#\s*$/)
+      }
     }
     await waitFor(/#\s*$/)
-    expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+    expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
     if(verifyPolicy) {
       const only={mode:'maintenance' as const,username,sudo:false as const}
       const config=exec('sha256sum /etc/ssh/sshd_config')
@@ -203,7 +236,7 @@ ${restart}`)
       expect(exec('sha256sum /etc/ssh/sshd_config')).toBe(config)
       expect(exec('getent shadow root | sha256sum')).not.toBe(original)
       original=exec('getent shadow root | sha256sum')
-      expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
     }
     expect(await sessions.initializationUsed(sid)).toBe(false)
     const account={...(verifyPolicy?{mode:'initialize' as const,rootPolicy:'no' as const}:{}),username:'devops',port:25222,sudo:true,credentialId:'00000000-0000-4000-a000-000000000001',rootPassword:password}
@@ -213,18 +246,18 @@ ${restart}`)
     expect(exec('cat /etc/ssh/td-allow.conf')).toBe('AllowUsers root tdlogin')
     expect(exec('sshd -T | grep ^allowusers')).toBe('allowusers devops\nallowusers root\nallowusers tdlogin')
     expect(await sessions.initializationUsed(sid)).toBe(true)
-    expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+    expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
     await expect(sessions.createAccount(sid,{...account,username:'seconduser'},[next.public.split(' ').slice(0,2).join(' ')])).rejects.toThrow('已执行过')
-    expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+    expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
     await expect(sessions.createAccount(sid,{mode:'maintenance',oneClick:true,username,sudo:false,rootPassword:standalonePassword},[])).rejects.toThrow('已执行过')
     expect(exec('! getent passwd seconduser')).toBe('')
     if(verifyPolicy){
       expect(signed).toBe(true)
       expect(result.rootPolicy).toBe('no')
       expect(exec('sshd -T | grep ^permitrootlogin')).toBe('permitrootlogin no')
-      expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
       expect(await sessions.rootLoginPolicy(sid)).toBe('no')
-      expect(await sessions.terminalAccountRoot(sid)).toBe(true)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:true})
       const edit=await sessions.createAccount(sid,{mode:'maintenance',username,sudo:false,rootPolicy:'yes'},[])
       expect(edit.rootPolicy).toBe('yes')
       expect(exec('sshd -T | grep ^permitrootlogin')).toBe('permitrootlogin yes')
@@ -233,6 +266,17 @@ ${restart}`)
     expect(saved).toBe(true)
     expect(draft).toBe('')
     expect(changed).toBe(false)
+    if(username!=='root'){
+      expect(locks.length).toBeGreaterThan(1)
+      expect(locks.at(-1)).toBe(false)
+      expect(tail).not.toContain('termdesk-op.')
+      expect(tail).not.toContain('cannot-enter')
+      tail=''
+      sessions.write(sid,'exit\r')
+      await waitFor(/\$\s*$/)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:false})
+      await expect(sessions.rootLoginPolicy(sid)).rejects.toThrow('root')
+    }
     expect(exec('getent shadow root | sha256sum')).not.toBe(original)
     expect(exec('find /run -maxdepth 1 -name "termdesk-rotate.*"')).toBe('')
     expect(exec('ss -H -ltn "sport = :22222"')).toBe('')
@@ -320,3 +364,183 @@ END_SCRIPT
 [ "$(sshd -T | grep ^allowusers)" = "allowusers root" ]
 `)
 },65000)
+
+it.skipIf(!process.env.TERMDESK_ACCOUNT_TEST_IMAGE).each([
+  {remote:false,proved:true},{remote:false,proved:false},
+  {remote:true,proved:true},{remote:true,proved:false}
+])('checks the enrolled host key before YubiKey su (remote=$remote, proved=$proved)',async ({remote,proved})=>{
+  const {id,exec,proxy}=isolatedSsh(['--entrypoint','sleep',process.env.TERMDESK_ACCOUNT_TEST_IMAGE!,'60'])
+  let sessions:SshSessions|undefined
+  try {
+    const rp='ssh:termdesk-test', algorithm='sk-ecdsa-sha2-nistp256@openssh.com'
+    const generate=()=>generateKeyPairSync('ec',{namedCurve:'prime256v1'})
+    const key=generate()
+    const field=(b:Buffer)=>{const len=Buffer.alloc(4);len.writeUInt32BE(b.length);return Buffer.concat([len,b])}
+    const encode=(pair:ReturnType<typeof generate>)=>{
+      const {x,y}=pair.publicKey.export({format:'jwk'})
+      const point=Buffer.concat([Buffer.from([4]),Buffer.from(x!,'base64url'),Buffer.from(y!,'base64url')])
+      return algorithm+' '+Buffer.concat([Buffer.from(algorithm),Buffer.from('nistp256'),point,Buffer.from(rp)].map(field)).toString('base64')
+    }
+    const publicKey=encode(key),other=encode(generate())
+    const [server,registered]=exec(`set -eu
+mkdir -p /run/sshd
+ssh-keygen -A >/dev/null
+printf 'Port 22222\\nHostKey /etc/ssh/ssh_host_ed25519_key\\nHostKey /etc/ssh/ssh_host_ecdsa_key\\nUsePAM yes\\n' >/etc/ssh/sshd_config
+useradd -u 19812 -m -s /bin/bash -p '*' devops
+install -d -m 700 -o devops /home/devops/.ssh
+printf '%s\\n' '${publicKey}' >/home/devops/.ssh/authorized_keys
+/usr/sbin/sshd
+cut -d' ' -f2 /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub`).split('\n')
+    // The account was initialized via ECDSA, but this session negotiates Ed25519.
+    const ns=sudoNamespace(proved?Buffer.from(registered,'base64'):randomBytes(32),'devops')
+    exec(`(
+${sudoSetup('devops','19812',ns)}
+) <<'KEYS'
+${other}
+${publicKey}
+KEYS`)
+    if(remote){
+      // Exercise the existing-account upgrade, then use the real PAM stack.
+      exec(`set -eu
+base=/etc/termdesk-sudo
+before=$(sha256sum "$base/devops/signers" "$base/devops/namespace" /etc/pam.d/su)
+for file in "$base/.su/auth" "$base/devops/auth"; do printf '#!/bin/sh\\nexit 1\\n' > "$file"; done
+(
+${suSetup('devops',ns,true)}
+)
+test "$before" = "$(sha256sum "$base/devops/signers" "$base/devops/namespace" /etc/pam.d/su)"
+test "$(sha256sum < "$base/.su/auth")" = "$(sha256sum < "$base/devops/auth")"`)
+    }
+    const stages:string[]=[]
+    let forwarding:import('../src/shared/ssh').ForwardingState|undefined
+    let tail='',state='',prompt=false
+    sessions=new SshSessions(event=>{
+      if(event.type==='data' && event.prompt)prompt=true
+      if(event.type==='hardware-forwarding')forwarding=event.state
+      if(event.type==='elevation')stages.push(event.stage)
+      if(event.type==='state')state=event.state
+      if(event.type==='data')tail=(tail+Buffer.from(event.data,'base64').toString()).slice(-1024)
+    },async(_,hostKey)=>hostKey.toString('base64')===server)
+    const sid=sessions.create({username:'devops',port:22222,address:'example.test',auth:'key',id:'fixture',name:'fixture',group:'',note:'',tags:[],favorite:false})
+    let counter=0
+    const signFixture=(challenge:string)=>{
+      const flags=Buffer.from([remote?5:1,0,0,0,++counter])
+      const bytes=Buffer.concat([createHash('sha256').update(rp).digest(),flags,Buffer.from(challenge,'base64')])
+      const raw=sign('sha256',bytes,{key:key.privateKey,dsaEncoding:'ieee-p1363'})
+      const integer=(value:Buffer)=>{
+        while(value.length>1 && value[0]===0 && value[1]<128)value=value.subarray(1)
+        return field(value[0]>=128?Buffer.concat([Buffer.from([0]),value]):value)
+      }
+      return Buffer.concat([integer(raw.subarray(0,32)),integer(raw.subarray(32)),flags])
+    }
+    const approvals=new RdpElevation(),scope={}
+    const identity:HardwareIdentity=remote?{
+      publicKey,remoteRoute:'mac',
+      async sign(){throw Error('unexpected local signing')},
+      async remoteLogin(request,data){
+        const checked=approvals.resolve(scope,loginPayload(request),{}).group[0]
+        expect(checked.data).toEqual(data)
+        approvals.remember(scope,request)
+        return signFixture(checked.challenge)
+      },
+      async remoteSudo(request,data,_signal,proofs){
+        const approval=approvals.resolve(scope,elevationPayload(request,data,proofs),{})
+        expect(approval.elevation).toBe(true)
+        expect(approval.group[0].data).toEqual(data)
+        return signFixture(approval.group[0].challenge)
+      }
+    }:{publicKey,touchOnly:true,sudo:true,async sign(_pin,challenge,_signal,touch){
+      touch()
+      return signFixture(challenge)
+    }}
+    sessions.connect(sid,{},undefined,identity)
+    await vi.waitFor(()=>{expect(state).toBe('connected');expect(/\$\s*$/.test(tail)).toBe(true)},{timeout:6000})
+    if(!proved){
+      sessions.write(sid,'su\r')
+      await vi.waitFor(()=>expect(/su: System error/.test(tail)).toBe(true),{timeout:6000})
+      expect(stages).toEqual([])
+      expect(counter).toBe(1)
+      await expect(sessions.loginAccountAdminEnabled(sid)).rejects.toThrow('无法读取')
+      return
+    }
+    for(const command of ['su','su -','sudo -v']){
+      tail=''
+      stages.length=0
+      prompt=false
+      sessions.write(sid,command+'\r')
+      const validateOnly=command==='sudo -v'
+      const result=validateOnly?/\$\s*$/:/#\s*$|su: /
+      await vi.waitFor(()=>expect(result.test(tail)).toBe(true),{timeout:6000})
+      expect(stages).toEqual(remote?['insert','closed']:['insert','touch','closed'])
+      expect(prompt).toBe(true)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:!validateOnly})
+      if(validateOnly)continue
+      prompt=false
+      sessions.write(sid,'exit\r')
+      await vi.waitFor(()=>expect(/\$\s*$/.test(tail)).toBe(true))
+      expect(prompt).toBe(true)
+      expect(await sessions.operation(sid,'terminalStatus',undefined)).toEqual({restricted:false,root:false})
+    }
+    expect(counter).toBe(4)
+    expect(await sessions.loginAccountAdminEnabled(sid)).toBe(true)
+    expect(exec('cat /etc/termdesk-sudo/devops/namespace')).toBe(ns)
+    if(remote){
+      expect(()=>sessions!.setHardwareForwarding(sid,true)).toThrow()
+      return
+    }
+    // Independent sshd host key, ordinary OpenSSH client on A. No external network.
+    expect(forwarding).toMatchObject({available:true,enabled:false})
+    const target=exec(`set -eu
+ssh-keygen -q -t ed25519 -N '' -f /tmp/host_b
+useradd -m -s /bin/bash -p '*' second
+install -d -m 700 -o second /home/second/.ssh
+printf '%s\\n' '${publicKey}' >/home/second/.ssh/authorized_keys
+test ! -e /home/devops/.ssh/known_hosts
+/usr/sbin/sshd -f /dev/null -p 22223 -h /tmp/host_b -o PidFile=/tmp/sshd_b.pid -o UsePAM=yes
+cut -d' ' -f2 /tmp/host_b.pub`)
+    const fingerprint='SHA256:'+createHash('sha256').update(Buffer.from(target,'base64')).digest('base64').replace(/=+$/,'')
+    const attempt=()=>{
+      tail=''
+      sessions!.write(sid,'ssh -o PreferredAuthentications=publickey -o StrictHostKeyChecking=ask -p 22223 second@127.0.0.1 id -un\r')
+    }
+    sessions.setHardwareForwarding(sid,true)
+    for(const answer of ['no','yes']){
+      attempt()
+      await vi.waitFor(()=>expect(tail).toContain('yes/no'),{timeout:4000})
+      expect(tail).toContain(fingerprint)
+      expect(forwarding?.request).toBeUndefined()
+      expect(counter).toBe(4)
+      sessions.write(sid,answer+'\r')
+      if(answer==='no'){
+        await vi.waitFor(()=>expect(tail).toContain('Host key verification failed'),{timeout:4000})
+        expect(forwarding?.request).toBeUndefined()
+      }
+    }
+    await vi.waitFor(()=>expect(forwarding?.request,tail).toMatchObject({username:'second',fingerprint,stage:'confirm'}),{timeout:4000})
+    expect(forwarding?.request?.matchedEndpoint).toBeUndefined()
+    expect(counter).toBe(4)
+    const first=forwarding!.request!.requestId
+    sessions.answerForwarding(sid,first,'confirm')
+    await vi.waitFor(()=>expect(tail).toMatch(/[\r\n]second\r\n/),{timeout:4000})
+    expect(counter).toBe(5)
+    sessions.setHardwareForwarding(sid,false)
+    attempt()
+    await vi.waitFor(()=>expect(tail).toContain('Permission denied'),{timeout:4000})
+    expect(tail).not.toContain('yes/no')
+    expect(counter).toBe(5)
+    sessions.setHardwareForwarding(sid,true)
+    attempt()
+    await vi.waitFor(()=>expect(forwarding?.request?.stage).toBe('confirm'),{timeout:4000})
+    expect(tail).not.toContain('yes/no')
+    expect(forwarding?.request?.requestId).not.toBe(first)
+    sessions.lock()
+    expect(forwarding?.enabled).toBe(false)
+    expect(forwarding?.request).toBeUndefined()
+    await vi.waitFor(()=>expect(tail).toContain('Permission denied'),{timeout:4000})
+    expect(counter).toBe(5)
+  } finally {
+    sessions?.closeAll()
+    proxy.mockRestore()
+    spawnSync('docker',['stop','-t','1',id])
+  }
+},30000)

@@ -31,14 +31,62 @@
  	const BOOL printer = cprinter && rdpdr->capabilities[CAP_PRINTER_TYPE];
  	UINT16 count = 1;
  	if (drives)
+--- a/channels/rdpdr/client/rdpdr_main.h
++++ b/channels/rdpdr/client/rdpdr_main.h
+@@ -72 +72,6 @@
+-	BOOL ignoreInvalidDevices;
++	BOOL ignoreInvalidDevices;
++	/* One server-confirmed SCARD endpoint per RDPDR channel. No local
++	 * device, contexts or handles survive suspension. */
++	UINT32 cardEndpoint;
++	UINT32 removedCards[8];
++	size_t nextRemovedCard;
+--- a/channels/rdpdr/client/devman.c
++++ b/channels/rdpdr/client/devman.c
+@@ -116 +116,5 @@
+-	device->id = devman->id_sequence++;
++	rdpdrPlugin* plugin = devman->plugin;
++	if (device->type == RDPDR_DTYP_SMARTCARD && plugin->cardEndpoint)
++		device->id = plugin->cardEndpoint;
++	else
++		device->id = devman->id_sequence++;
 --- a/channels/rdpdr/client/rdpdr_main.c
 +++ b/channels/rdpdr/client/rdpdr_main.c
-@@ -1917,8 +1917,12 @@
+@@ -1213 +1213,4 @@
+-	rdpdr->devman = devman_new(rdpdr);
++	ZeroMemory(rdpdr->removedCards, sizeof(rdpdr->removedCards));
++	rdpdr->nextRemovedCard = 0;
++	rdpdr->cardEndpoint = 0;
++	rdpdr->devman = devman_new(rdpdr);
+@@ -1583 +1586,2 @@
+-	IRP* irp = irp_new(rdpdr->devman, rdpdr->pool, s, rdpdr->log, &error);
++	const size_t requestStart = Stream_GetPosition(s);
++	IRP* irp = irp_new(rdpdr->devman, rdpdr->pool, s, rdpdr->log, &error);
+@@ -1587 +1591,15 @@
+-		if ((error == CHANNEL_RC_OK) ||
++		/* An I/O request queued before hot-unplug can arrive after removal.
++		 * Fail only that request. Keep normal handling for malformed packets,
++		 * unknown IDs and any new device registered under the same ID. */
++		if (error == ERROR_DEV_NOT_EXIST && Stream_SetPosition(s, requestStart))
++		{
++			const UINT32 id = Stream_Get_UINT32(s);
++			if (id && id == rdpdr->cardEndpoint)
++				return dummy_irp_response(rdpdr, s);
++			for (size_t x = 0; id && x < ARRAYSIZE(rdpdr->removedCards); x++)
++			{
++				if (rdpdr->removedCards[x] == id)
++					return dummy_irp_response(rdpdr, s);
++			}
++		}
++		if ((error == CHANNEL_RC_OK) ||
+@@ -1917,8 +1935,14 @@
  						Stream_Read_UINT32(s, deviceId);
  						Stream_Read_UINT32(s, status);
  
 +						DEVICE* card = devman_get_device_by_type(rdpdr->devman, RDPDR_DTYP_SMARTCARD);
 +						const BOOL matching = card && card->id == deviceId;
++						if (matching || (status && rdpdr->cardEndpoint == deviceId))
++							rdpdr->cardEndpoint = status ? 0 : deviceId;
  						if (status != 0)
  							devman_unregister_device(rdpdr->devman, (void*)((size_t)deviceId));
 +						if (matching && rdpdr->context.SmartcardResult)
@@ -46,7 +94,7 @@
  						error = CHANNEL_RC_OK;
  					}
  
-@@ -2162,6 +2166,57 @@
+@@ -2162,6 +2186,77 @@
  		                "rdpdr_virtual_channel_open_event_ex reported an error");
  }
  
@@ -74,7 +122,21 @@
 +			/* The smartcard service allocates its own ID. Use the live ID,
 +			 * not the initial zero in the configuration object. */
 +			const UINT32 id = card->id;
-+			rc = ctx->RdpdrUnregisterDevice(ctx, 1, &id);
++			/* Windows may ignore another SCARD announcement after a
++			 * removal. Retain only its accepted wire ID. Destroying the
++			 * service cancels pending I/O and releases every PC/SC context.
++			 * Unconfirmed announcements must still be withdrawn. */
++			if (id == plugin->cardEndpoint)
++			{
++				DEVICE* retired = ListDictionary_Take(plugin->devman->devices, (void*)(uintptr_t)id);
++				rc = (retired == card && retired->Free) ? retired->Free(retired) : ERROR_INTERNAL_ERROR;
++			}
++			else
++				rc = ctx->RdpdrUnregisterDevice(ctx, 1, &id);
++			if (devman_get_device_by_type(plugin->devman, RDPDR_DTYP_SMARTCARD))
++				rc = ERROR_INTERNAL_ERROR;
++			else if (rc == CHANNEL_RC_OK && id != plugin->cardEndpoint)
++				plugin->removedCards[plugin->nextRemovedCard++ % ARRAYSIZE(plugin->removedCards)] = id;
 +		}
 +		ctx->SmartcardResult(FALSE, rc == CHANNEL_RC_OK);
 +		return;
@@ -89,11 +151,17 @@
 +		if (config)
 +		{
 +			UINT32 ignored = 0;
-+			const UINT rc = ctx->RdpdrRegisterDevice(ctx, config, &ignored);
++			const BOOL resume = plugin->cardEndpoint != 0;
++			const UINT rc = resume ? devman_load_device_service(plugin->devman, config, plugin->rdpcontext)
++			                       : ctx->RdpdrRegisterDevice(ctx, config, &ignored);
 +			freerdp_device_free(config);
 +			card = devman_get_device_by_type(plugin->devman, RDPDR_DTYP_SMARTCARD);
 +			if (card && rc == CHANNEL_RC_OK)
-+				return; /* Wait for PAKID_CORE_DEVICE_REPLY. */
++			{
++				if (resume)
++					ctx->SmartcardResult(TRUE, TRUE);
++				return; /* First attach waits for PAKID_CORE_DEVICE_REPLY. */
++			}
 +			if (card)
 +				devman_unregister_device(plugin->devman, (void*)(uintptr_t)card->id);
 +		}
@@ -104,7 +172,7 @@
  static DWORD WINAPI rdpdr_virtual_channel_client_thread(LPVOID arg)
  {
  	rdpdrPlugin* rdpdr = (rdpdrPlugin*)arg;
-@@ -2199,6 +2254,11 @@
+@@ -2199,6 +2294,11 @@
  			if (message.id == WMQ_QUIT)
  				break;
  
@@ -116,7 +184,7 @@
  			if (message.id == 0)
  			{
  				wStream* data = (wStream*)message.wParam;
-@@ -2417,6 +2477,7 @@
+@@ -2417,6 +2517,7 @@
  
  	rdpdr->context.handle = rdpdr;
  	rdpdr->context.RdpdrHotplugDevice = handle_hotplug;

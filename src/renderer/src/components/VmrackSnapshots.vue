@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import ActionTip from './ui/ActionTip.vue'
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
-import {ArrowDownUp,Monitor,Plus,RotateCcw,RotateCw,Search,Trash2} from '@lucide/vue'
+import {ArrowDownUp,Monitor,Plus,RotateCcw,RotateCw,Trash2} from '@lucide/vue'
 import type {VmrackApi,VmrackServer,VmrackDetail} from '../../../shared/vmrack'
 import {displayResourceField,type ResourceRow,type SnapshotCommand} from '../../../shared/vmrackResources'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
+import VmrackSearch from './VmrackSearch.vue'
 import Input from './ui/Input.vue'
 import Select from './ui/Select.vue'
 import HostSystemIcon from './HostSystemIcon.vue'
@@ -122,8 +123,8 @@ onBeforeUnmount(()=>{alive=false})
   </header>
   <div class="box">
     <div class="filters">
+      <VmrackSearch v-model="query" placeholder="搜索实例、快照或 ID"/>
       <Select v-model="status" label="快照状态" :options="[...states,{value:'expired',label:'已过期'}]"/>
-      <label><Search/><input v-model="query" type="search" placeholder="搜索实例、快照或 ID" aria-label="搜索实例、快照或 ID" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
       <button v-if="query||status!=='all'" class="link" @click="query='';status='all'">重置</button>
     </div>
     <p v-if="warning" class="warning" role="alert">{{warning}}</p>
@@ -177,15 +178,12 @@ onBeforeUnmount(()=>{alive=false})
 </template>
 <style scoped src="./vmrackResourceList.css"></style>
 <style scoped>
-header,.filters,.filters label,th button,.os,footer{display:flex;align-items:center;gap:8px}
+header,.filters,th button,.os,footer{display:flex;align-items:center;gap:8px}
 header,footer{justify-content:flex-end;flex-wrap:wrap}header{margin-bottom:16px}.snapshots header h1,.snapshots header span{margin-right:auto}
-header svg,th svg,.filters svg{width:15px;height:15px;flex:none}
+header svg,th svg{width:15px;height:15px;flex:none}
 .box{background:var(--card);border:1px solid var(--toolbar-divider);border-radius:12px;overflow:hidden}
-.filters{padding:12px 14px;flex-wrap:wrap}.filters,footer,.empty,header span,dt{font-size:12px;color:var(--muted-foreground)}
-.filters :deep(.input),footer :deep(.input){height:32px;font-size:12px;width:112px}
-.filters label{background:var(--control-background);border-radius:6px;padding:0 10px;height:32px;flex:1 1 160px;max-width:250px}
-.filters input[type=search]{background:none;border:none;font:inherit;color:var(--foreground);min-width:0;width:100%;outline:none}
-.filters label:focus-within{outline:2px solid var(--primary)}
+.filters{padding:14px 16px;gap:12px;flex-wrap:wrap}.filters,footer,.empty,header span,dt{font-size:12px;color:var(--muted-foreground)}
+footer :deep(.input){height:32px;font-size:12px;width:112px}
 .scroll{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}
 th,td{padding:11px 10px;border-top:1px solid var(--toolbar-divider)}th{font-size:12px;font-weight:500;background:var(--control-background);color:var(--muted-foreground);white-space:nowrap}
 th button{padding:0;gap:5px}th[aria-sort]{color:var(--primary)}

@@ -1,7 +1,7 @@
 import { expect,it } from 'vitest'
 import { nginxSiteDefaults, inspectSite, nginxTemplate, variableError, previewNginxSite, type NginxSiteForm } from '../src/shared/nginxSiteConfig'
 import { previewSupervisorConfig, supervisorTemplate } from '../src/shared/supervisorConfig'
-import { managedTerminalScript, requestBody } from '../src/main/operations'
+import { requestBody } from '../src/main/operations'
 import { generateSoftwareConfig } from '../src/shared/softwareConfig'
 
 it('generates native configuration formats with the selected values',()=>{
@@ -39,7 +39,6 @@ it('binds existing Supervisor file edits to a process, path and revision',()=>{
   const input={...target,revision:'a'.repeat(64),text:program}
   expect(JSON.parse(requestBody('readSupervisorConfig',input)).input).toEqual(target)
   expect(JSON.parse(requestBody('updateSupervisorConfig',input)).input).toEqual(input)
-  expect(managedTerminalScript('updateSupervisorConfig',input)).toContain(requestBody('updateSupervisorConfig',input))
   for(const change of [{path:'../other'},{process:''},{revision:''},{text:'  '},{text:'\0'}]){
     expect(()=>requestBody('updateSupervisorConfig',{...input,...change})).toThrow()
   }
@@ -50,7 +49,6 @@ it('restricts Docker controls and logs to a single full container ID',()=>{
   for(const action of ['start','stop','restart']){
     const data=requestBody('dockerContainerAction',{id,action,extra:true})
     expect(JSON.parse(data).input).toEqual({id,action})
-    expect(managedTerminalScript('dockerContainerAction',{id,action})).toContain(data)
   }
   for(const bad of ['-a','all',id.slice(0,12),id+'x']){
     expect(()=>requestBody('dockerContainerAction',{id:bad,action:'start'})).toThrow()
@@ -67,7 +65,6 @@ it('only sends a single named Supervisor instance and a supported action or stre
   expect(JSON.parse(requestBody('supervisorProcessAction',action)).input).toEqual(action)
   expect(JSON.parse(requestBody('supervisorLog',logs)).input).toEqual(logs)
   expect(JSON.parse(requestBody('supervisorLog',{...logs,logFile:'/tmp/ignore'})).input).toEqual(logs)
-  expect(managedTerminalScript('supervisorLog',logs)).toContain(requestBody('supervisorLog',logs))
   for(const invalid of ['all','jobs:*','jobs:','one two','-f','x\n','a:b:c','']){
     expect(()=>requestBody('supervisorProcessAction',{...action,process:invalid})).toThrow()
     expect(()=>requestBody('supervisorLog',{...logs,process:invalid})).toThrow()
@@ -93,7 +90,6 @@ it('sends only validated Supervisor text and the optional overwrite revision',()
   for(const filename of ['../api','/tmp/test.conf','x\\y','a.ini.conf','bad\n','a'.repeat(251),false]){
     expect(()=>requestBody(kind,{text,filename})).toThrow()
   }
-  expect(managedTerminalScript(kind,{text})).toContain("\n"+body+"\nTD_OPERATION_INPUT\n")
   expect(()=>requestBody(kind,{text:supervisorTemplate})).toThrow('程序名称')
   expect(()=>requestBody(kind,{text:program,revision:'invalid'})).toThrow('确认覆盖')
 })

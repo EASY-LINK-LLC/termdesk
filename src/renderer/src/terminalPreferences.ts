@@ -2,6 +2,10 @@ import { ref, watch } from 'vue'
 import { createSkinTokens } from './themeUi'
 import type { ITheme, ITerminalOptions } from '@xterm/xterm'
 export const terminalTypography={fontFamily:'"Source Code Pro", "SFMono-Regular", Consolas, monospace',fontWeight:400,fontWeightBold:700,lineHeight:1,letterSpacing:0} satisfies Pick<ITerminalOptions,'fontFamily'|'fontWeight'|'fontWeightBold'|'lineHeight'|'letterSpacing'>
+export async function loadTerminalFonts(){
+ // Load the bundled face before xterm measures cells; a late fallback swap changes wrapping.
+ try{await Promise.all([document.fonts.load('400 14px "Source Code Pro"'),document.fonts.load('700 14px "Source Code Pro"'),document.fonts.load('italic 400 14px "Source Code Pro"')])}catch{/* The system monospace fallback remains available. */}
+}
 export interface TerminalTheme { id:string; name:string; addressColor:string; uiColor:string; colors:ITheme }
 // Terminal and address highlight colors for the five built-in palettes.
 export const terminalThemes:TerminalTheme[]=[

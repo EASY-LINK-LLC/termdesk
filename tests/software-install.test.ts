@@ -1,9 +1,6 @@
 import { databaseCompose, dockerDatabases } from '../src/shared/dockerDatabase'
-import { EventEmitter } from 'node:events'
-import { execFileSync } from 'node:child_process'
-import type { ClientChannel } from 'ssh2'
 import { describe, expect, it } from 'vitest'
-import { waitForInstall, reviewedInstall, removeCommand, softwareProduct, databaseActionScript } from '../src/main/softwareInstall'
+import { reviewedInstall, removeCommand, softwareProduct, databaseActionScript } from '../src/main/softwareInstall'
 import type { SoftwareChoice, SoftwareCatalog, SoftwareInventory } from '../src/shared/software'
 
 const choice:SoftwareChoice={name:'docker-ce',version:'3:29.0-1',action:'install',preferred:true,
@@ -50,18 +47,6 @@ describe('software removal',()=>{
     for(const packages of [{},{'docker.io':'26'},{nginx:'1'},{"docker.io;echo":'27'}])
       expect(()=>removeCommand({...selection,packages:packages as Record<string,string>},current)).toThrow()
   })
-})
-
-it.each([0,42])('waits for the actual package transaction exit code %s',async code=>{
-  const channel=new EventEmitter() as ClientChannel
-  const done=waitForInstall(channel,"/bin/sh -c 'exit "+code+"'",line=>{
-    channel.emit('data',Buffer.from(line+'\r\n'))
-    const output=execFileSync('/bin/sh',['-c',line])
-    for(const byte of output)channel.emit('data',Buffer.from([byte]))
-  },new AbortController().signal)
-  if(code)await expect(done).rejects.toThrow('安装失败')
-  else await expect(done).resolves.toBeUndefined()
-  expect(channel.listenerCount('data')).toBe(0)
 })
 
 

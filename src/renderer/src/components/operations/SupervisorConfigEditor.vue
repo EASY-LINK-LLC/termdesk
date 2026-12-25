@@ -60,7 +60,7 @@ function locateIssue(){
     <p role="status" :class="{invalid:firstIssue}">
       <template v-if="firstIssue">{{ firstIssue.line?'第 '+firstIssue.line+' 行 · ':'' }}{{ firstIssue.message }}<template v-if="issues.length>1">，共 {{ issues.length }} 处待完善</template></template>
       <template v-else-if="hint">{{hint}}</template>
-      <template v-else-if="readonly">当前为只读模式。切换到 root 并刷新服务状态后可编辑。</template>
+      <template v-else-if="readonly">当前为只读模式。在当前终端切换到 root 后可编辑。</template>
       <template v-else-if="path">保存后点击「重载」应用变更。</template>
       <template v-else>将写入 Supervisor 的配置目录，不会自动重载服务。</template>
     </p>

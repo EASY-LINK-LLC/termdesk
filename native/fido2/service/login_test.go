@@ -29,7 +29,7 @@ func TestLoginResponse(t *testing.T) {
 		wire  string
 		valid bool
 	}{
-		{"nonce:" + sig, true}, {"nonce:card:QQ==", true}, {"old:" + sig, false}, {"nonce:cancel", false},
+		{"nonce:" + sig, true}, {"nonce:card:QQ==", false}, {"old:" + sig, false}, {"nonce:cancel", false},
 		{"nonce:match:0", true}, {"nonce:match:1", true}, {"nonce:match:127", true},
 		{"nonce:match:128", false}, {"nonce:match:-1", false}, {"nonce:match:01", false},
 		{"nonce:touch:" + sig, false}, {"nonce:touch:QQ==", false},

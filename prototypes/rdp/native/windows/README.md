@@ -65,7 +65,11 @@ Electron **主进程直接启动 exe**，不经过 PowerShell/Shell，`windowsHi
 {"type":"connect","host":"rdp.example.invalid","port":3389,"username":"operator","domain":"","password":"<runtime stdin only>","width":1600,"height":900,"parentHandle":"0x1234","rect":{"x":0,"y":48,"width":1200,"height":700},"network":"auto"}
 ```
 
-`parentHandle` 是父窗口 HWND 的十六进制文本。`rect` 使用父 HWND 客户区的**物理像素**，不是未转换的 CSS DIP；由主进程将经过校验的实际标签区域转换后提交。初始宿主隐藏并报告 `connecting/awaiting-bounds`；收到活动前台标签的 visible/focused bounds 后才真正调用 Connect，避免证书窗口先于标签意图到达。后台新标签可保持待启动，激活后开始连接。初始远端分辨率在首次可见 bounds 到达后、调用 Connect 前，按实际控件 ClientSize 的物理像素确定；单边不超过 8192、总像素不超过 16Mi，超限按比例收缩。控件从启动时就使用完整视口。等待登录时宿主仅露出一个像素，手动登录或登录成功后展示完整区域。自 Windows 0.1.9 起，连接后先保持 SmartSizing 本地适应，视口稳定约 250ms 后调用 IMsRdpClient9.UpdateSessionDisplaySettings 请求更新远程分辨率；连续尺寸合并为最新值并去重，隐藏/最小化/锁定取消待发更新。服务器/控件拒绝更新时保持本地缩放，不断开重连。显示尺寸纯计算回归可执行 tests/run-display-size.ps1；诊断保留初始 desktopWidth/desktopHeight、当前 viewportWidth/viewportHeight，以及 requestedDesktopWidth/requestedDesktopHeight 和 displayUpdateAccepted。最后一项仅表示调用未抛异常，不证明远端已应用。
+`parentHandle` 是父窗口 HWND 的十六进制文本。`rect` 使用父 HWND 客户区的**物理像素**，不是未转换的 CSS DIP；由主进程将经过校验的实际标签区域转换后提交。初始宿主隐藏并报告 `connecting/awaiting-bounds`；收到活动前台标签的 visible/focused bounds 后才真正调用 Connect，避免证书窗口先于标签意图到达。后台新标签可保持待启动，激活后开始连接。等待视口稳定至少 150 ms，按实际物理像素设置初始分辨率，宽度取偶数，单边不超过 8192，总像素不超过 16Mi。等待登录时宿主仅露出一个像素，手动登录或登录成功后展示完整区域。
+
+视口变化稳定约 250 ms 后通过 IMsRdpClient9.UpdateSessionDisplaySettings 请求远程分辨率，失败后 1 秒重试一次。连续尺寸合并为最新值并去重，隐藏、最小化、锁定取消待发更新。控件与视口宽高各相差不超过 4 像素时按原始像素居中，差距更大时保留 SmartSizing。尺寸计算回归可执行 tests/run-display-size.ps1。
+
+诊断保留初始 desktopWidth/desktopHeight、当前 viewportWidth/viewportHeight 和最近请求 requestedDesktopWidth/requestedDesktopHeight。displayUpdateAccepted 表示 HRESULT 为 S_OK，失败码记录在 displayUpdateError。remoteWidth/remoteHeight 来自 OnRemoteDesktopSizeChange，未收到时为空，pixelAligned 先按初始尺寸判断。
 
 后续支持：
 

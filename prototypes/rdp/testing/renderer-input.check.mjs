@@ -260,10 +260,10 @@ try {
   }))
   await page.goto(server.resolvedUrls.local[0] + 'authorization.html')
   await page.evaluate(async project => {
-    const fixture = window.fixture = { calls: [], ready: false, inputs: [] }
+    const fixture = window.fixture = { calls: [], ready: false, inputs: [], connections: [], saved: true }
     window.termdesk = {
       window: { platform: 'darwin' },
-      vault: { forHost: async () => ({kind: 'password'}) },
+      vault: { forHost: async () => fixture.saved ? {kind: 'password'} : null },
       security:{onYubiKeyPrompt:handler=>{fixture.prompt=handler;return ()=>{}}},
       fido: { manage: async (...args) => { fixture.calls.push(args) },
         submitPin:async id=>{await fixture.prompt({id,stage:'touch'})},
@@ -284,7 +284,12 @@ try {
       rdp: {
         info: async () => ({ platform: 'darwin', rendering: 'frames', available: true }),
         onEvent: listener => { fixture.emit = listener; return () => {} },
-        connect: async () => ({ id: 'active' }), activate: async () => {}, bounds: async () => {},
+        connect: async request => {
+          const id=fixture.connections.length ? 'retry-'+fixture.connections.length : 'active'
+          fixture.connections.push({id,host:request.host.id,saved:request.useSaved===true,manual:'password' in request})
+          if(request.remember)fixture.saved=true
+          return {id}
+        }, activate: async () => {}, bounds: async () => {},
         input: async event=>fixture.inputs.push(event), releaseInput: async () => {}, close: async () => {}
       }
     }
@@ -299,7 +304,10 @@ try {
   }, project)
   await page.waitForFunction(() => window.fixture.ready, null, { timeout: 5000 })
   await page.evaluate(() => window.fixture.emit({type:'state',id:'active',state:'connected'}))
-  await page.getByRole('button', { name: '发送公钥' }).waitFor({timeout:5000})
+  await page.getByRole('button', { name: '登录设置' }).waitFor({timeout:5000})
+  assert.equal(await page.getByRole('button', { name: '发送公钥' }).count(), 0)
+  assert.equal(await page.getByRole('button', { name: '共享智能卡' }).count(), 1)
+  assert.deepEqual(await page.evaluate(() => window.fixture.calls), [])
   await page.evaluate(() => {
     for (const id of ['other','active','active']) window.fixture.emit({type:'public-key-request',id})
   })
@@ -361,6 +369,38 @@ try {
   await page.evaluate(()=>window.fixture.prompt({id:'elevate',stage:'closed'}))
   assert.equal(await page.evaluate(()=>window.fixture.inputs.length),6)
   assert.equal(await page.locator('.key-prompt').count(),0)
+  const retry=page.getByRole('button',{name:'重新连接',exact:true})
+  const password=page.locator('.rdp-password input')
+  const disconnect=async(state='closed')=>{
+    await page.evaluate(state=>{
+      const {emit,connections}=window.fixture
+      emit({type:'state',id:connections.at(-1).id,state})
+    },state)
+    await retry.waitFor({timeout:3000})
+  }
+  const checkReconnect=async count=>{
+    await retry.click()
+    await page.waitForFunction(n=>window.fixture.connections.length===n,count,{timeout:3000})
+    assert.equal(await page.locator('.rdp-connection-form').count(),0)
+    assert.deepEqual(await page.evaluate(()=>window.fixture.connections.at(-1)),{
+      id:'retry-'+(count-1),host:'saved',saved:true,manual:false
+    })
+  }
+  await disconnect()
+  await checkReconnect(2)
+  await disconnect('error')
+  await page.evaluate(()=>{window.fixture.saved=false})
+  await retry.click()
+  await password.waitFor({timeout:3000})
+  assert.equal(await password.inputValue(),'')
+  assert.equal(await page.evaluate(()=>window.fixture.connections.length),2)
+  await password.fill('fixture-only')
+  await page.getByRole('checkbox',{name:'保存密码',exact:true}).check()
+  await page.getByRole('button',{name:'连接',exact:true}).click()
+  await page.waitForFunction(()=>window.fixture.connections.length===3,null,{timeout:3000})
+  await disconnect()
+  await checkReconnect(4)
+  process.stdout.write('Passed RDP reconnect with saved, removed and newly saved passwords.\n')
   await page.close()
   process.stdout.write('Passed automatic public-key authorization routing.\n')
   const vault = await browser.newPage()
@@ -380,13 +420,6 @@ try {
           window.fixture.saved??={...key,id:'a'.repeat(64),remote:'mac'}
           return {savedIds:[window.fixture.saved.id],previews:[]}
         },
-        setLoginRoute:async(id,route)=>{
-          if(id!==window.fixture.saved.id)throw new Error('stale')
-          window.fixture.changes.push(route)
-          const nextId=(route==='mac'?'a':'b').repeat(64)
-          window.fixture.saved={...key,id:nextId,remote:route}
-          return nextId
-        },
         removeLocal:async()=>{window.fixture.saved=null;return true}
       }
     }
@@ -394,7 +427,7 @@ try {
     const { createApp, h, ref, securityState, VaultManager } = await import('/@fs/' + project + 'prototypes/rdp/testing/authorization-fixture.mjs')
     securityState.locked=false
     const received = ref([])
-    window.fixture={securityState,received,changes:[]}
+    window.fixture={securityState,received}
     createApp({render:()=>h(VaultManager,{
       hosts:[{id:'h',name:'测试主机',address:'192.0.2.12',port:22,protocol:'ssh'}], receivedKeys:received.value, 'onUpdate:receivedKeys':keys=>{received.value=keys}
     })}).mount('#app')
@@ -403,7 +436,6 @@ try {
   const card = vault.locator('.keychain-tile').filter({hasText:'master'})
   const detail = vault.getByRole('dialog', {name:'密钥详情'})
   const method=label=>detail.getByRole('button',{name:label,exact:true})
-  const selected=async label=>assert.equal(await method(label).getAttribute('aria-pressed'),'true')
   await read.click()
   await card.waitFor()
   assert.equal(await card.count(),1)
@@ -418,49 +450,26 @@ try {
   await card.click({button:'right'})
   await vault.getByRole('menuitem',{name:'查看详情'}).click()
   await detail.waitFor()
-  await selected('客户端授权')
+  assert.doesNotMatch(await detail.innerText(),/登录方式|客户端授权|共享智能卡/)
   assert.deepEqual(await detail.locator('dt').allTextContents(),['名称','用户名','类型','RP ID','凭据 ID 摘要','公钥'])
   assert.deepEqual(await detail.locator('dd').allTextContents(),['master','devops','FIDO2','ssh:fixture','c'.repeat(64),'fixture-only'])
   assert.doesNotMatch(await detail.innerText(),/Mac|临时公钥|保存为登录凭据|输入 PIN/)
   assert.equal(await detail.locator('input').count(),0)
-  const bounds=await detail.boundingBox(),copy=await method('复制公钥').boundingBox(),done=await method('完成').boundingBox()
-  assert.equal(bounds.width,500)
-  assert.equal(done.x-copy.x-copy.width,10)
-  assert.equal(bounds.x+bounds.width-done.x-done.width,25)
-  await method('共享智能卡').click()
-  await method('保存修改').waitFor()
+  assert.equal(await method('复制公钥').count(),1)
   await vault.keyboard.press('Escape')
   await detail.waitFor({state:'hidden'})
-  assert.deepEqual(await vault.evaluate(()=>window.fixture.changes),[])
-  for(const [before,after,route] of [['客户端授权','共享智能卡','smartcard'],['共享智能卡','客户端授权','mac']]){
-    await card.dblclick()
-    await selected(before)
-    await method(after).click()
-    await selected(after)
-    await method('保存修改').click()
-    await detail.waitFor({state:'hidden'})
-    assert.equal(await vault.evaluate(()=>window.fixture.changes.at(-1)),route)
-    await read.click()
-    assert.equal(await card.count(),1)
-    await card.hover()
-    await card.locator('.keychain-host-button').click()
-    await vault.getByText('测试主机').waitFor()
-    await vault.keyboard.press('Escape')
-    await card.dblclick()
-    await selected(after)
-    await method('完成').click()
-    await detail.waitFor({state:'hidden'})
-  }
-  assert.deepEqual(await vault.evaluate(()=>window.fixture.changes),['smartcard','mac'])
+  // A shared reader and the client preview use identical card and detail UI.
   await vault.evaluate(()=>{
-    const remote=window.fixture.saved
-    window.termdesk.fido.list=async()=>[remote,{...remote,id:remote.credentialIdHash,remote:undefined,credentialIdHash:undefined}]
+    const {remote,credentialIdHash,...local}=window.fixture.saved
+    window.fixture.saved={...local,id:credentialIdHash}
   })
   await read.click()
-  await card.getByText('FIDO2 · devops · 本机',{exact:true}).waitFor()
-  await card.getByText('FIDO2 · devops · 客户端授权',{exact:true}).waitFor()
-  await vault.evaluate(()=>{window.termdesk.fido.list=async()=>window.fixture.saved?[window.fixture.saved]:[]})
-  await read.click()
+  await card.dblclick()
+  await detail.waitFor()
+  assert.doesNotMatch(await detail.innerText(),/登录方式|客户端授权|共享智能卡/)
+  assert.deepEqual(await detail.locator('dd').allTextContents(),['master','devops','FIDO2','ssh:fixture','c'.repeat(64),'fixture-only'])
+  await vault.keyboard.press('Escape')
+  await detail.waitFor({state:'hidden'})
   await card.getByText('FIDO2 · devops',{exact:true}).waitFor()
   await card.hover()
   await card.getByRole('button',{name:'删除 master'}).click()
@@ -476,5 +485,5 @@ try {
   await vault.locator('.keychain-tile').waitFor({state:'hidden'})
   assert.equal(await vault.evaluate(()=>window.fixture.received.value.length),0)
   await vault.close()
-  process.stdout.write('Passed remote credential autosave UI, layout, route editing, reread and lock checks.\n')
+  process.stdout.write('Passed remote credential autosave UI, unified details, reread and lock checks.\n')
 } finally { await browser?.close(); await server.close() }

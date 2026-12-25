@@ -17,7 +17,7 @@ import Dialog from '../ui/Dialog.vue'
 import RootSessionNotice from '../RootSessionNotice.vue'
 
 const props=defineProps<{session:string;product:DockerDatabase;visible:boolean;refreshing:boolean;inventory?:OpsResponse['softwareInventory'];inventoryError:string}>()
-const emit=defineEmits<{back:[];refresh:[];terminal:[]}>()
+const emit=defineEmits<{back:[];refresh:[]}>()
 const spec=dockerDatabases[props.product]
 const profile={
   mysql:{icon:Database,account:'root',check:'MySQL · SELECT 1',description:'InnoDB 数据目录持久化'},
@@ -48,7 +48,6 @@ async function submit(action:DatabaseAction) {
   review.value=false
   submitting.value=true;removeId.value=''
   try {
-    emit('terminal')
     await read(props.session,'dockerDatabase',action)
     if(!disposed)notify(action.action==='deploy'?'数据库已部署并通过健康检查':'已移除容器，数据已保留')
   } catch(e) {
@@ -67,7 +66,7 @@ async function submit(action:DatabaseAction) {
       <span class="op-state" role="status">{{deployment}}</span>
     </div>
     <RootSessionNotice v-if="inventory?.terminalRoot===false"/>
-    <p v-else-if="inventory?.terminalRoot===null" class="op-note">请回到空闲终端后刷新权限。</p>
+
     <p v-if="error" class="op-error" role="status">{{error}}</p>
     <p v-if="inventory && Object.keys(inventory.products[product]).length" class="op-note">检测到已有系统包，Docker 部署使用独立的数据目录。</p>
     <details v-if="!managed" :open="!containers.length">

@@ -109,6 +109,7 @@ export interface NginxSite {
 }
 export interface SupervisorFileTarget {process:string;path:string}
 export interface OpsResponse {
+  terminalStatus:{restricted:boolean;root?:boolean}
   serviceOverview:{state:'running'|'stopped'|'unknown';manager:string}
   serviceAction:boolean
   readSupervisorConfig:{text:string;revision:string}
@@ -121,14 +122,14 @@ export interface OpsResponse {
   tuning:TuningOverview
   tuningLimits:LimitDetails
   applyTuning:string
-  softwareInventory:SoftwareInventory & {terminalRoot:boolean|null}
+  softwareInventory:SoftwareInventory & {terminalRoot:boolean}
   dockerDatabase:{completed:boolean}
-  softwareRemove:{submitted:boolean}
+  softwareRemove:{command:string}
   softwareVersions:SoftwareCatalog
   softwareInstall:{installed:boolean}
   services:{status:'missing'|'inactive'|'ready';rows:{name:string;state:string}[]}
   supervisorProcessAction:boolean
-  supervisorLog:string|null|{following:true}
+  supervisorLog:string|{following:true}
   stopManagedLog:boolean
   supervisorServices:{name:string;state:string;config:string}[]
   unitConfig:string[]
@@ -136,7 +137,7 @@ export interface OpsResponse {
   databaseMetrics:Record<string,number>
   dockerContainerAction:boolean
   containers:{id:string;name:string;project:string;image:string;state:string;status:string}[]
-  logs:{lines:string[];restarts:number;exit:number;running:boolean;following?:boolean}|null
+  logs:{lines:string[];restarts:number;exit:number;running:boolean;following?:boolean}
   mounts:{path:string;used:number;total:number;inodes:number}[]
   directories:{path:string;size:number;kind:'file'|'directory'}[]
   performance:{
@@ -146,11 +147,12 @@ export interface OpsResponse {
     disks:OpsResponse['mounts']
   }
   network:NetworkSample
-  firewall:{manager:FirewallManager;zone?:string;zoneStatus?:string;interfaces?:string[];policies?:string;policyError?:string;status:string;active:boolean|null;port:number;peer:string;terminalOnly?:boolean}
+  firewall:{manager:FirewallManager;zone?:string;zoneStatus?:string;interfaces?:string[];policies?:string;policyError?:string;status:string;active:boolean|null;port:number;peer:string;permissionDenied?:boolean}
   setZoneTarget:{target:ZoneTarget}
   apply:{done:number;error:string}
 }
 export interface OpsInput {
+  terminalStatus?:never
   serviceOverview:{product:ManagedService}
   serviceAction:{product:ManagedService;action:ServiceAction}
   readSupervisorConfig:SupervisorFileTarget
@@ -176,7 +178,7 @@ export interface OpsInput {
   databaseMetrics:{id:string;product:DockerDatabase}
   dockerContainerAction:{id:string;action:ProcessAction}
   services?:never; journal:{unit:string;minutes:number}; containers?:never; logs:{id:string;lines:number;token?:string}
-  performance?:never; mounts?:never; directories:{path:string}; network?:never; firewall?:{useTerminal:boolean}; apply:{rules:FirewallRule[];manager:FirewallManager;zone?:string;allowPolicyReload?:boolean;enable?:boolean;useTerminal?:boolean}
+  performance?:never; mounts?:never; directories:{path:string}; network?:never; firewall?:never; apply:{rules:FirewallRule[];manager:FirewallManager;zone?:string;allowPolicyReload?:boolean;enable?:boolean}
 }
 export type OpsKind = keyof OpsResponse
 export const newRule = (direction:RuleDirection='in'):FirewallRule=>({direction,action:'allow',protocol:'tcp',port:443,source:'0.0.0.0/0',note:''})

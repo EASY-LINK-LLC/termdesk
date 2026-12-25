@@ -2,14 +2,14 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { KeyRound, Plus } from '@lucide/vue'
 import type { AccountKeySnapshot, AuthorizedAccountKey } from '../../../shared/linuxAccount'
-import type { CredentialMeta } from '../../../shared/vault'
+import { accountLoginKeys, type CredentialMeta } from '../../../shared/vault'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 import Select from './ui/Select.vue'
 import { notify } from '../tips'
 import { errorText } from './operations/client'
 
-const props=defineProps<{session:string; username:string; endpoint:string; visible:boolean; refresh:number; permitted:boolean; checking:boolean; admin:'enabled'|'disabled'|'loading'|'unknown'; keys:CredentialMeta[]; keysLoading:boolean}>()
+const props=defineProps<{session:string; temporary?:boolean; username:string; endpoint:string; visible:boolean; refresh:number; permitted:boolean; checking:boolean; admin:'enabled'|'disabled'|'loading'|'unknown'; keys:CredentialMeta[]; keysLoading:boolean}>()
 const emit=defineEmits<{busy:[value:boolean]; settled:[]}>()
 const snapshot=ref<AccountKeySnapshot>(), loading=ref(false), failure=ref(''), saving=ref(false)
 const review=ref(false),enableAdmin=ref(false)
@@ -23,7 +23,12 @@ const candidates=computed(()=>local.value.filter((k,i,a)=>a.findIndex(x=>x.finge
 const addOptions=computed(()=>candidates.value
   .filter(k=>!isInstalled(k.fingerprint!))
   .map(k=>({value:k.id,label:k.name+' · '+k.fingerprint!.slice(-10)})))
-const addedKeys=computed(()=>candidates.value.filter(k=>added.value.includes(k.id)))
+const byId=computed(()=>new Map(candidates.value.map(key=>[key.id,key])))
+const addedKeys=computed(()=>added.value.flatMap(id=>byId.value.get(id)??[]))
+const loginNames=computed(()=>accountLoginKeys(added.value).map(id=>{
+  const key=byId.value.get(id)
+  return key?.name || key?.fingerprint?.slice(-10)
+}).join('、'))
 const existingAdminKeys=computed(()=>installed.value.filter(k=>!k.restricted&&!removed.value.includes(k.fingerprint)).flatMap(k=>byFingerprint.value.get(k.fingerprint)??[]))
 const grants=computed(()=>enableAdmin.value&&props.admin==='disabled'?[...existingAdminKeys.value,...addedKeys.value]:addedKeys.value)
 const remaining=computed(()=>installed.value.filter(k=>!k.restricted&&!removed.value.includes(k.fingerprint)).length)
@@ -56,7 +61,7 @@ async function apply(){
   let reloaded=false
   saving.value=true;emit('busy',true)
   try {
-    await window.termdesk!.ssh.configureLoginAccount(session,username,keys.map(k=>k.id),enableAdmin.value,{revision:before,remove,fingerprints,adminEnabled:props.admin==='enabled'})
+    await window.termdesk!.ssh.configureLoginAccount(session,username,keys.map(k=>k.id),enableAdmin.value,{addedIds:addedKeys.value.map(k=>k.id),revision:before,remove,fingerprints,adminEnabled:props.admin==='enabled'})
     if(!current())return
     await load();reloaded=true
     if(!current())return
@@ -90,6 +95,7 @@ async function apply(){
     <div class="key-review">
       <div v-for="k in addedKeys" :key="k.id">新增授权 · {{k.name}}<small>{{k.fingerprint}}</small></div>
       <div v-for="k in installed.filter(k=>removed.includes(k.fingerprint))" :key="k.fingerprint">移除授权 · {{name(k)}}<small>{{k.fingerprint}}</small></div>
+      <p v-if="addedKeys.length&&!temporary">验证登录成功后，主机登录凭据将更新为 {{loginNames}}。</p>
       <div v-if="enableAdmin">启用 sudo 和 su。授权公钥：{{grants.map(k=>k.name).join('、')}}。</div>
       <p v-if="removed.length">仅撤销此账户在 authorized_keys 和 TermDesk 提权配置中对应的授权。本地凭据及已建立的 SSH 会话保留。</p>
       <p v-else-if="admin==='enabled'">新增公钥将继承此账户的 sudo 和 su 权限。</p>

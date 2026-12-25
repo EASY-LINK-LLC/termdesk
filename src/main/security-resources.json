@@ -1,11 +1,11 @@
 {
   "darwin-arm64": {
     "libsqlcipher.0.dylib": "7e2d3624aa20e17f61a2d18b1a00aa1565e484d6eee65865927b89732b44a7d1",
-    "termdesk-security": "393ac081f847796c603a19e61eedf6b852e3bce6989ba76fd1db843bbed21109"
+    "termdesk-security": "c3b3167f21a924dd9c79a23e38b0d0ca8fbc88932b82b4bf1246eebdcdd83964"
   },
   "win32-x64": {
     "libcrypto-4-x64.dll": "ff5bd426835acf70a03e6fd8bb51b60441806bf228de608caf4355b57f0c2340",
     "libsqlcipher-0.dll": "eba0d55806e72900018605d216979dd5b61f35068994e13e8883ffca242d3d02",
-    "termdesk-security.exe": "660bb49f1d3f0b72b59355ece79c1e18e0772ab4dc909ed872cf057f8b0b6f83"
+    "termdesk-security.exe": "56769467ced0c58e9ed93ad701a9a11f8672bd38a364a92c25ea7653bd331760"
   }
 }

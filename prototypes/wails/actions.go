@@ -32,18 +32,19 @@ type job struct {
 	token  string
 }
 type sessionState struct {
-	draft             sealed
-	accountPending    json.RawMessage
-	migrated          int
-	verifying         context.CancelFunc
-	hostKey           ssh.PublicKey
-	revision          int
-	line              string
-	editing, verified bool
-	capture           *terminalCapture
-	jobs              map[string]*job
-	logs              json.RawMessage
-	follow            *job
+	line           string
+	editing        bool
+	inputOwner     *job
+	capture        *terminalCapture
+	draft          sealed
+	accountPending json.RawMessage
+	migrated       int
+	verifying      context.CancelFunc
+	hostKey        ssh.PublicKey
+	revision       int
+	jobs           map[string]*job
+	logs           json.RawMessage
+	follow         *job
 }
 
 func (c *connection) cancelActions() {
@@ -57,7 +58,6 @@ func (c *connection) cancelActions() {
 	for _, j := range c.jobs {
 		j.cancel()
 	}
-	c.verified = false
 }
 func (c *connection) trackInput(data string) {
 	if data == "" || data == "\x1b[I" || data == "\x1b[O" {
@@ -65,19 +65,18 @@ func (c *connection) trackInput(data string) {
 	}
 	c.revision++
 	c.line = ""
-	c.editing = !strings.ContainsAny(data[len(data)-1:], "\r\n\x03")
-	if c.verified && strings.ContainsAny(data, "\r\n\x03\x04") {
-		c.verified = false
-		c.event(object{"type": "account-shell-changed"})
-	}
+	c.editing = !strings.ContainsAny(data[len(data)-1:], "\r\n\x03\x04\x1a")
 }
 func (c *connection) publish(data []byte) {
 	c.line += string(data[max(0, len(data)-1024):])
 	c.line = c.line[max(strings.LastIndexByte(c.line, '\n')+1, len(c.line)-1024):]
+	line := strings.TrimSpace(terminalControl.ReplaceAllString(c.line, ""))
+	prompt := !c.editing && c.inputOwner == nil && (bytes.Contains(data, []byte("\x1b[?2004h")) ||
+		strings.HasSuffix(line, "#") || strings.HasSuffix(line, "$") || strings.HasSuffix(line, "%"))
 	for len(data) > 0 {
 		n := min(len(data), chunkSize)
 		c.pending += n
-		c.event(object{"type": "data", "data": base64.StdEncoding.EncodeToString(data[:n]), "bytes": n})
+		c.event(object{"type": "data", "data": base64.StdEncoding.EncodeToString(data[:n]), "bytes": n, "prompt": prompt && n == len(data)})
 		data = data[n:]
 	}
 }
@@ -120,7 +119,7 @@ func (c *connection) actions(ch string, p params) (any, error) {
 	}
 	if kind == "account" {
 		for _, other := range s.sessions {
-			if other != c && other.route == c.route && (other.jobs["account"] != nil || len(other.accountPending) > 0) && other.host["address"] == c.host["address"] && other.host["port"] == c.host["port"] {
+			if other != c && (other.jobs["account"] != nil || len(other.accountPending) > 0) && other.host["address"] == c.host["address"] && other.host["port"] == c.host["port"] {
 				return nil, errors.New("请先完成该服务器的账户操作")
 			}
 		}
@@ -136,7 +135,7 @@ func (c *connection) actions(ch string, p params) (any, error) {
 		host["port"] = c.migrated
 	}
 	values, missing := p[1:].ruleArgs()
-	args := object{"action": "actions", "pending": c.accountPending, "migrated": c.migrated, "actionName": ch, "kind": kind, "host": host, "input": arg[any](p, 2), "params": values, "missing": missing, "verified": c.verified, "logs": c.logs}
+	args := object{"action": "actions", "pending": c.accountPending, "migrated": c.migrated, "actionName": ch, "kind": kind, "host": host, "input": arg[any](p, 2), "params": values, "missing": missing, "logs": c.logs}
 	if ch == "ssh:configure-login-account" {
 		ids := arg[[]string](p, 2)
 		if len(p) < 4 || ids == nil || len(ids) > 512 || len(ids) == 0 && len(list(arg[object](p, 4)["remove"])) == 0 || !bytes.Equal(p[3], encode(arg[bool](p, 3))) {
@@ -157,6 +156,10 @@ func (c *connection) actions(ch string, p params) (any, error) {
 	s.mu.Unlock()
 	raw, err := evaluate("sessionRules", args, func(vm *goja.Runtime) error { return c.actionVM(vm, ctx, revision, task) })
 	s.mu.Lock()
+	if c.inputOwner == task {
+		c.inputOwner = nil
+		c.event(object{"type": "terminal-input-lock", "locked": false})
+	}
 	if c.jobs[key] == task {
 		delete(c.jobs, key)
 		if kind == "directories" {
@@ -202,12 +205,27 @@ func (c *connection) actionVM(vm *goja.Runtime, ctx context.Context, revision in
 	vm.Set("sessionStatus", func() string {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return string(encode(object{"state": c.state, "revision": c.revision, "editing": c.editing, "line": c.line}))
+		return string(encode(object{"state": c.state, "revision": c.revision, "locked": c.inputOwner != nil, "line": c.line, "editing": c.editing}))
 	})
-	vm.Set("sessionVerified", func(value bool) {
+	vm.Set("sessionInputLock", func(locked bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		c.verified = value && c.revision == revision && ctx.Err() == nil
+		if locked {
+			if c.inputOwner != nil || c.revision != revision || c.editing || len(c.input) != 0 || ctx.Err() != nil || c.state != "connected" || s.key == nil {
+				panic(vm.NewGoError(invalid))
+			}
+			c.inputOwner = task
+		} else if c.inputOwner == task {
+			c.inputOwner = nil
+		} else {
+			return
+		}
+		c.event(object{"type": "terminal-input-lock", "locked": locked})
+	})
+	vm.Set("sessionTerminal", func(cmd string, ms int, ready func(), step func(string) string) {
+		if err := c.terminal(ctx, task, revision, cmd, ms, ready, step); err != nil {
+			panic(vm.NewGoError(invalid))
+		}
 	})
 	vm.Set("sessionNamespace", func(user string) string {
 		h := sha256.New()
@@ -294,11 +312,6 @@ func (c *connection) actionVM(vm *goja.Runtime, ctx context.Context, revision in
 	}
 	vm.Set("sessionRead", func(cmd, input string, limit, ms int) string { return run(cmd, input, limit, ms, false) })
 	vm.Set("sessionExec", func(cmd, input string, ms int, install bool) string { return run(cmd, input, 2<<20, ms, install) })
-	vm.Set("sessionTerminal", func(cmd string, ms int, ready func(), step func(string) string) {
-		if err := c.terminal(ctx, revision, cmd, ms, ready, step); err != nil {
-			panic(vm.NewGoError(invalid))
-		}
-	})
 	vm.Set("sessionFollow", func(program, source string) bool { return c.followLog(ctx, task.token, program, source) })
 	return nil
 }
@@ -348,20 +361,19 @@ func (c *connection) verifyConnection(ctx context.Context) bool {
 
 // Feed the original marker parser on its VM goroutine. Hide only tagged
 // output, and keep the foreground PTY separate from background exec streams.
-func (c *connection) terminal(ctx context.Context, rev int, cmd string, ms int, ready func(), step func(string) string) error {
-	if ms < 0 || ms > 1800000 || len(cmd) > 65536 {
+func (c *connection) terminal(ctx context.Context, task *job, rev int, cmd string, ms int, ready func(), step func(string) string) error {
+	if ms <= 0 || ms > 1800000 || len(cmd) > 65536 {
 		return invalid
 	}
 	s := c.s
 	cap := &terminalCapture{in: make(chan captured), done: make(chan struct{})}
 	s.mu.Lock()
-	if c.capture != nil || c.revision != rev || c.editing || ctx.Err() != nil || c.state != "connected" || s.key == nil {
+	if c.inputOwner != task || c.capture != nil || c.revision != rev || c.editing || ctx.Err() != nil || c.state != "connected" || s.key == nil {
 		s.mu.Unlock()
 		return invalid
 	}
-	if ms > 0 {
-		c.capture = cap
-	}
+	c.capture = cap
+	c.line = ""
 	select {
 	case c.input <- []byte(cmd):
 	default:
@@ -370,9 +382,6 @@ func (c *connection) terminal(ctx context.Context, rev int, cmd string, ms int, 
 		return invalid
 	}
 	s.mu.Unlock()
-	if ms == 0 {
-		return nil
-	}
 	complete := false
 	defer func() {
 		s.mu.Lock()
@@ -393,7 +402,7 @@ func (c *connection) terminal(ctx context.Context, rev int, cmd string, ms int, 
 		select {
 		case <-timer.C:
 			return invalid
-		case <-ctx.Done():
+		case <-c.ctx.Done():
 			return invalid
 		case packet := <-cap.in:
 			text := step(base64.StdEncoding.EncodeToString(packet.data))

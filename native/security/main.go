@@ -20,12 +20,13 @@ type identity struct {
 const maxWorkspaceKeys = 9
 
 type request struct {
-	PreviousCount int        `json:"previousCount,omitempty"`
-	Target        *identity  `json:"target,omitempty"`
-	Action        string     `json:"action"`
-	Keys          []identity `json:"keys"`
-	AAD           []byte     `json:"aad"`
-	Data          []byte     `json:"data"`
+	Card          *securitykey.CardRequest `json:"card,omitempty"`
+	PreviousCount int                      `json:"previousCount,omitempty"`
+	Target        *identity                `json:"target,omitempty"`
+	Action        string                   `json:"action"`
+	Keys          []identity               `json:"keys"`
+	AAD           []byte                   `json:"aad"`
+	Data          []byte                   `json:"data"`
 }
 
 func validateKeys(req request) ([]*ecdh.PublicKey, error) {
@@ -144,6 +145,11 @@ type discover func() ([]securitykey.Device, error)
 
 // Only the public-key sealing operation is independent of attached devices.
 func dispatch(req request, scan discover, touchReady func()) (any, error) {
+	if req.Action == "piv-card" && req.Card != nil {
+		return securitykey.ManageCard(*req.Card, func(phase string) {
+			_, _ = io.WriteString(os.Stderr, "piv-touch-"+phase+"\n")
+		})
+	}
 	if req.Action == "seal" {
 		return execute(req, nil, nil)
 	}

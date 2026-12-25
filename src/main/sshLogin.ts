@@ -1,12 +1,16 @@
 import {loginChannelErrors, type HostProof, type LoginRequest} from './rdpLogin'
 import type { SessionState } from '../shared/ssh'
 import type { FidoAgent } from './fidoAgent'
-import { rdpLocalOnly } from '../shared/fido'
+import type { HostKeyProof } from './rdpLogin'
+import { sudoChallenge, sudoNamespace } from './sudoAgent'
+import { rdpLocalOnly, modeError, modeBusy, modeChanged } from '../shared/fido'
 
 // Restrict device errors to diagnostics supplied by the local reader.
 const deviceMessages = new Set([
-  rdpLocalOnly,
-  '远程登录组件不可用，请更新两端 TermDesk 并重连 RDP','智能卡触摸未完成，请检查共享或改用 客户端授权',
+  rdpLocalOnly, modeError, modeBusy, modeChanged,
+  '共享已开启，未检测到 YubiKey，请检查读卡器和 FIDO over CCID','无法使用共享读卡器，请检查 YubiKey 的 FIDO over CCID 设置',
+  '无法访问 Windows 智能卡服务，请检查 Smart Card（SCardSvr）服务后重试。','共享读卡器返回的凭据无效',
+  '远程登录组件不可用，请更新两端 TermDesk 并重连 RDP',
   ...loginChannelErrors.values(),'请使用远程 Windows 中已安装的 TermDesk',
   'FIDO2 PIN 错误', 'FIDO2 PIN 已锁定', '请重新插拔 YubiKey 后再试', '等待触摸超时',
   '当前 YubiKey 上没有所选 SSH 凭据', '当前 YubiKey 未匹配这台主机的登录钥匙',
@@ -14,8 +18,10 @@ const deviceMessages = new Set([
   '未检测到可用的 YubiKey，请检查连接和 FIDO2 接口', '请只插入本次要操作的一把 YubiKey',
   'YubiKey 正在准备，请稍后重试', '另一项 YubiKey 操作正在进行，请在完成后重试',
   'YubiKey 操作已取消', '已取消 YubiKey 操作', '钥匙签名与已保存的公钥不匹配',
+  'YubiKey 拒绝了操作，请在提示时触摸钥匙并检查设备策略',
   'YubiKey 未完成本次登录要求的验证', 'YubiKey 操作中断，请重新读取钥匙确认状态',
-  '无法访问 YubiKey，请检查设备和 FIDO2 接口后重新读取', '请先在 Yubico Authenticator 中设置 FIDO2 PIN',
+  '无法访问 YubiKey，请检查设备和 FIDO2 接口后重新读取', '请先在「新增 FIDO2」中设置 PIN',
+  '此钥匙不支持 FIDO2 PIN', '请先使用 Yubico Authenticator 更改 FIDO2 PIN',
   '内置 FIDO2 运行组件缺失，请重新安装 TermDesk', '缺少 FIDO2 运行组件，请按 TermDesk 凭据文档安装',
   'FIDO2 运行组件不完整，请按凭据文档安装依赖',
   'TermDesk YubiKey 服务连接失败，请检查服务是否运行，并在本机已解锁的 Windows 桌面重试。'
@@ -24,6 +30,7 @@ const deviceMessages = new Set([
 type Failure = Error & {level?:string; code?:string}
 export class SshLogin {
   remoteSudo?:FidoAgent['signRequest']
+  hostProofs:HostKeyProof[]=[]
   private attempted = false
   private partial = false
   private keyUnavailable = false
@@ -60,7 +67,14 @@ export class SshLogin {
       const signature=await remoteLogin(selected,data,signal,agent.retryingWithPin)
       signal.throwIfAborted()
       if(selected.route==='mac'&&selected.mode==='terminal'&&remoteSudo){
-        this.remoteSudo=(challenge,operation)=>remoteSudo(selected,challenge,operation)
+        this.remoteSudo=(challenge,operation)=>{
+          const matches=(key:string)=>sudoChallenge(challenge,sudoNamespace(Buffer.from(key,'base64'),selected.username))
+          if(matches(selected.hostKey))return remoteSudo(selected,challenge,operation)
+          const primary=this.hostProofs.find(p=>p.hostKey===selected.hostKey)
+          const enrolled=this.hostProofs.find(p=>matches(p.hostKey))
+          if(!primary||!enrolled)throw new Error('缺少提权登记主机密钥的会话证明')
+          return remoteSudo(selected,challenge,operation,[primary,enrolled])
+        }
       }
       return signature
     }
@@ -78,7 +92,6 @@ export class SshLogin {
       return deviceMessages.has(error.message) ? error.message : 'YubiKey 验证未完成，请检查设备和授权状态'
     if (this.partial) return 'SSH 服务器要求额外认证，尚未完成登录'
     if (error?.level==='client-authentication') {
-      if (this.device?.signed && this.device.selectedIdentity.remoteRoute==='smartcard') return '智能卡已触摸但登录未通过，服务器可能要求 PIN，请改用 客户端授权'
       if (this.device?.signed) return 'YubiKey 已签名，但 SSH 登录未通过，请核对服务器认证策略'
       if (this.method!=='password' && this.keyUnavailable) return '当前 SSH 登录步骤不支持公钥认证，请核对账号和登录策略'
       if (this.device) return 'SSH 服务未确认 YubiKey 公钥，请核对目标账号和已授权的公钥'

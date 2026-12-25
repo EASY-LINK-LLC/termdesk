@@ -19,7 +19,9 @@ case "$PAM_SERVICE" in
     [ "$PAM_USER" = "$user" ] || exit 1 ;;
 esac
 base="/etc/termdesk-sudo/$user"
-[ "$(id -u "$user")" = "$(cat "$base/uid")" ] || exit 1
+uid=$(id -u "$user")
+[ "$uid" = "$(cat "$base/uid")" ] || exit 1
+gid=$(id -g "$user")
 namespace=$(cat "$base/namespace")
 socket=${SSH_AUTH_SOCK:-}
 if [ -z "$socket" ]; then
@@ -45,15 +47,19 @@ fi
 umask 077
 tmp=$(mktemp -d /run/termdesk-sudo.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
-dd if=/dev/urandom of="$tmp/challenge" bs=64 count=1 status=none
+head -c 64 /dev/urandom >"$tmp/challenge"
+[ "$(wc -c < "$tmp/challenge")" -eq 64 ] || exit 1
 for key in "$base"/*.pub; do
   [ -r "$key" ] || continue
   candidate=$(cat "$key")
   grep -Fxq -- "$user $candidate" "$base/signers" || continue
   printf '%s %s\n' "$user" "$candidate" > "$tmp/allowed"
-  if signature=$(timeout 100 setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups --no-new-privs \
+  # The user's socket and public key need no supplementary groups. On EL7
+  # setpriv only takes numeric IDs and setsid has no wait option. The pipe
+  # waits for the signature, which must still pass verification below.
+  if signature=$(timeout 100 setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs \
     env -i PATH="$PATH" SSH_AUTH_SOCK="$socket" SSH_ASKPASS_REQUIRE=never \
-    setsid --wait ssh-keygen -q -Y sign -n "$namespace" -f "$key" <"$tmp/challenge" 2>/dev/null | head -c 8192); then
+    setsid ssh-keygen -q -Y sign -n "$namespace" -f "$key" <"$tmp/challenge" 2>/dev/null | head -c 8192); then
     [ -n "$signature" ] || continue
     printf '%s\n' "$signature" >"$tmp/signature"
     ssh-keygen -q -Y verify -f "$tmp/allowed" -I "$user" -n "$namespace" -s "$tmp/signature" <"$tmp/challenge" || exit 1
@@ -68,9 +74,11 @@ for key in "$base"/*.pub; do
     # Check the length of the nested SK signature, rather than trusting the
     # last bytes of a potentially extended armor envelope.
     length_at() {
-      value=$(od --endian=big -An -tu4 -j "$1" -N4 "$tmp/blob") || return 1
-      [ -n "$value" ] || return 1
-      printf '%d' "$value"
+      # Read a network-order uint32 even on coreutils without --endian.
+      bytes=$(od -An -tu1 -j "$1" -N4 "$tmp/blob") || return 1
+      set -- $bytes
+      [ "$#" -eq 4 ] || return 1
+      printf '%d' "$(( (($1 * 256 + $2) * 256 + $3) * 256 + $4 ))"
     }
     offset=10 # SSHSIG magic + version
     for field in key namespace reserved hash; do

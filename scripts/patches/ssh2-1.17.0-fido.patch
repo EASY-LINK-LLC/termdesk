@@ -144,3 +144,100 @@
 +      if (!bits || bits.length !== 33 || bits[0] !== 0)
 +        throw new Error('Bad ED25519 public key');
 +      const pubBin = bits.subarray(1);
+--- ../client.js
++++ ../client.js
+@@ -2159,5 +2159,13 @@
+         if (!(value = sigSSHToASN1(value, type)))
+           continue;
+-        if (key.verify(verifyData, value, algo) === true)
++        if (key.verify(verifyData, value, algo) === true) {
++          // Let the approving Mac independently verify this session's hostkeys proof.
++          Object.defineProperty(key, 'termdeskProof', {
++            value: {
++              hostKey: keyPublic.toString('base64'), algorithm: type,
++              signature: value.toString('base64'),
++            },
++          });
+           ret.push(key);
++        }
+       }
+--- ../agent.js
++++ ../agent.js
+@@ -560,2 +560,7 @@
+         if (this[SYM_MSGLEN] === -1)
+           this[SYM_MSGLEN] = readUInt32BE(buffer, p);
++        if (this[SYM_MODE] === ROLE_SERVER
++            && (!this[SYM_MSGLEN] || this[SYM_MSGLEN] > 262144
++                || this[SYM_REQS].length >= 64)) {
++          return cb(new Error('Invalid agent request'));
++        }
+--- ../agent.js
++++ ../agent.js
+@@ -672,5 +677,20 @@
+           }
+         } else {
++          const end = 4 + this[SYM_MSGLEN];
++          const payload = buffer.subarray(p, end);
++          p = end;
+           switch (msgType) {
++            case 27: { // SSH_AGENTC_EXTENSION
++              const req = new AgentInboundRequest(msgType);
++              this[SYM_REQS].push(req);
++              const accept = () => {
++                if (!req.hasResponded())
++                  respond(this, req, Buffer.from([0, 0, 0, 1, 6]));
++              };
++              this.emit('extension', payload, accept);
++              if (!req.hasResponded())
++                this.failureReply(req);
++              break;
++            }
+             case SSH_AGENTC_REQUEST_IDENTITIES: {
+               const req = new AgentInboundRequest(msgType);
+--- ../agent.js
++++ ../agent.js
+@@ -679,5 +699,8 @@
+                 byte        SSH_AGENTC_REQUEST_IDENTITIES
+               */
+-              this.emit('identities', req);
++              if (payload.length)
++                this.failureReply(req);
++              else
++                this.emit('identities', req);
+               break;
+             }
+--- ../agent.js
++++ ../agent.js
+@@ -689,13 +712,15 @@
+                 uint32      flags
+               */
+-              binaryParser.init(buffer, p);
++              binaryParser.init(payload, 0);
+               let pubKey = binaryParser.readString();
+               const data = binaryParser.readString();
+               const flagsVal = binaryParser.readUInt32BE();
+-              p = binaryParser.pos();
++              const consumed = binaryParser.pos();
+               binaryParser.clear();
+-              if (flagsVal === undefined) {
++              if (flagsVal === undefined || consumed !== payload.length
++                  || !pubKey || !data) {
+                 const req = new AgentInboundRequest(msgType);
+                 this[SYM_REQS].push(req);
+-                return this.failureReply(req);
++                this.failureReply(req);
++                break;
+               }
+--- ../agent.js
++++ ../agent.js
+@@ -703,6 +728,8 @@
+               pubKey = parseKey(pubKey);
+-              if (pubKey instanceof Error) {
++              if (pubKey instanceof Error || Array.isArray(pubKey)
++                  || (pubKey.type !== 'ssh-rsa' && flagsVal !== 0)) {
+                 const req = new AgentInboundRequest(msgType);
+                 this[SYM_REQS].push(req);
+-                return this.failureReply(req);
++                this.failureReply(req);
++                break;
+               }

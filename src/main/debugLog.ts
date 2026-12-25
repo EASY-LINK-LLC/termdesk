@@ -3,7 +3,7 @@ import { constants } from 'node:os'
 import { join } from 'node:path'
 
 // These calls can run for every keystroke, frame or resize. Retain their failures.
-const frequent = new Set(['ssh:write','ssh:resize','serial:write','rdp:input','rdp:bounds','rdp:present','rdp:obstruct','window:geometry','files:transfers'])
+const frequent = new Set(['team:write','team:resize','team:performance','ssh:write','ssh:resize','serial:write','rdp:input','rdp:bounds','rdp:present','rdp:obstruct','window:geometry','files:transfers'])
 const reasons: [RegExp,string][] = [
   [/超时|timed? ?out/i,'timeout'], [/取消|cancel/i,'cancelled'],
   [/连接被拒绝|ECONNREFUSED/i,'connection-refused'], [/无法解析主机地址|ENOTFOUND/i,'dns'],

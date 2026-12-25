@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { initializationUsed } from '../src/main/sshInitialization'
 import { portCommand } from '../src/main/sshPortMigration'
 import { initialSshPort } from '../src/shared/linuxAccount'
-import { LinuxAccountOperations, validateAccountInput, isRootSession, listLinuxUsers, removeLinuxUser, terminalCleanupScript } from '../src/main/linuxAccount'
+import { LinuxAccountOperations, validateAccountInput, isRootSession, listLinuxUsers, removeLinuxUser } from '../src/main/linuxAccount'
 
 const input = {username:'fixture', rootPassword:'r4nd0m!Q'.repeat(5), sudo:true, credentialId:'fido:'+'a'.repeat(64)}
 const portAccess = {current:22,login:async()=>{},probe:async()=>{}}
@@ -352,11 +352,17 @@ sh probe
   it.each([true,false])('enrolls all selected login keys for sudo (include hardware: %s)', async (mixed) => {
     const softwareId='00000000-0000-4000-a000-000000000001', softwareKey='ssh-ed25519 AQID'
     const ssh=remote({code:0,output:'1001'},{code:0},{code:0},{code:0})
-    const session=accountOperations(async()=>{},portAccess)
-    const request={...input,port:22,credentialId:undefined,credentialIds:[softwareId,input.credentialId]}
-    const ids=mixed ? request.credentialIds : [softwareId]
-    const selected=mixed ? [softwareKey,publicKey] : [softwareKey]
-    expect(await session.create(ssh.client,{...request,credentialIds:ids},selected,ns)).toMatchObject({keyStatus:'installed'})
+    const save=vi.fn(),login=vi.fn(),probe=vi.fn()
+    const session=accountOperations(save,{...portAccess,login,probe})
+    const software2='00000000-0000-4000-a000-000000000002',hardware2='fido:'+'c'.repeat(64)
+    const ids=mixed ? [softwareId,hardware2,software2,input.credentialId] : [software2,softwareId]
+    const selected=mixed ? [softwareKey,'sk-ssh-ed25519@openssh.com BAUG','ssh-ed25519 CQgH',publicKey] : ['ssh-ed25519 CQgH',softwareKey]
+    const expected=mixed ? [hardware2,input.credentialId] : [software2]
+    const request={...input,port:22,credentialId:undefined,credentialIds:ids}
+    expect(await session.create(ssh.client,request,selected,ns)).toMatchObject({keyStatus:'installed',credentialIds:ids,credentialId:expected[0]})
+    expect(probe.mock.calls.map(call=>call[2])).toEqual(mixed?[selected[1],selected[3]]:[selected[0]])
+    expect(login).toHaveBeenCalledWith(22,input.username,expected)
+    expect(save).toHaveBeenCalledWith(input.rootPassword,{username:input.username,port:22,credentialIds:expected})
     expect(ssh.inputs.slice(1,3)).toEqual(Array(2).fill(selected.join('\n')+'\n'))
   })
 
@@ -516,6 +522,9 @@ sh probe
     await expect(operations.enableSu(ssh.client, 'fixture', ns)).rejects.toThrow('尚未')
     await operations.enableSu(ssh.client, 'fixture', ns)
     expect(ssh.inputs).toEqual(['',''])
+    expect(ssh.commands[1]).toContain('upgrade_sudo=yes')
+    expect(ssh.commands[1]).toContain('--clear-groups --no-new-privs')
+    expect(ssh.commands[1]).not.toMatch(/--init-groups|setsid --wait|od --endian/)
     expect(ssh.commands[1]).not.toMatch(/chpasswd|useradd|authorized_keys/)
   })
 
@@ -560,7 +569,6 @@ sh probe
     expect(isRoot).toBe(true)
     const daemon={...old,username:'daemon',uid:1,home:'/usr/sbin',status:'system' as const}
     await expect(removeLinuxUser(ssh.client,daemon)).rejects.toThrow('普通用户')
-    expect(()=>terminalCleanupScript(daemon)).toThrow('普通用户')
     await expect(removeLinuxUser(ssh.client,old)).rejects.toThrow('已变化')
     await removeLinuxUser(ssh.client,old)
     expect(ssh.inputs).toEqual(['','old\n1001\n/home/old\n','old\n1001\n/home/old\n'])

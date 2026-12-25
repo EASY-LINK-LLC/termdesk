@@ -71,8 +71,8 @@ async function submit(){
     <form ref="form" class="panel" @submit.prevent="openRecharge">
       <div class="inner">
         <label class="field" for="vmrack-usdt-amount">充值金额</label>
-        <div class="amount-row"><div class="input-group"><span aria-hidden="true">$</span>
-          <input id="vmrack-usdt-amount" v-model="amount" aria-label="充值金额（美元）" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="输入整数金额" :disabled="busy||pending" :aria-invalid="!!amount&&!valid" aria-describedby="vmrack-usdt-hint" autocorrect="off" autocapitalize="off" spellcheck="false"/><small>USD</small></div>
+        <div class="amount-row"><label class="vm-field input-group"><span aria-hidden="true">$</span>
+          <input id="vmrack-usdt-amount" v-model="amount" aria-label="充值金额（美元）" inputmode="numeric" maxlength="16" autocomplete="off" placeholder="输入整数金额" :disabled="busy||pending" :aria-invalid="!!amount&&!valid" aria-describedby="vmrack-usdt-hint" autocorrect="off" autocapitalize="off" spellcheck="false"/><small>USD</small></label>
           <div class="presets" role="group" aria-label="常用金额"><button v-for="n in ['25','50','100']" :key="n" type="button" :disabled="busy||pending" :aria-pressed="amount===n" @click="amount=n">{{n}}</button></div>
         </div>
         <p id="vmrack-usdt-hint" :class="{'bad':amount&&!valid}">{{amount&&!valid?'请输入大于零的整数美元金额。':'按整数美元充值'}}</p>
@@ -92,6 +92,7 @@ async function submit(){
   <p class="note"><ShieldCheck aria-hidden="true"/>请核对账号，并确保钱包的转账网络与收款单一致。</p>
 </section>
 </template>
+<style scoped src="./vmrackField.css"></style>
 <style scoped>
 .recharge{min-width:0;container-type:inline-size;color:var(--foreground)}
 .note,.actions span,.summary-label,small,.identity-details code,#vmrack-usdt-hint{color:var(--muted-foreground)}
@@ -101,7 +102,11 @@ async function submit(){
 .contours{position:absolute;right:0;top:0;z-index:-1;height:100%;width:42%;stroke:currentColor;color:color-mix(in srgb,#70a69a 12%,transparent);fill:none;pointer-events:none}
 .identity,.amount-row,.presets,.network,.actions{display:flex;align-items:center;gap:10px}.identity{min-width:0;gap:14px}.avatar,.coin,.check{display:grid;place-items:center;flex:none}.avatar{width:43px;height:43px;border-radius:13px;color:var(--primary);background:color-mix(in srgb,var(--primary) 13%,var(--card));border:1px solid color-mix(in srgb,var(--primary) 25%,var(--toolbar-divider))}.avatar svg{width:23px}.identity-details{min-width:0;overflow-wrap:anywhere}.identity-details h2{font-size:18px;margin:2px 0;font-weight:600}.identity-details code{font-size:11px}.email{font-size:14px;margin:2px 0}.summary-label,small,.actions span,#vmrack-usdt-hint{font-size:12px}
 .balance{text-align:right;min-width:0;overflow-wrap:anywhere}.balance strong{font-size:clamp(28px,5cqi,42px);font-weight:600;letter-spacing:-1.5px;line-height:1.2;font-variant-numeric:tabular-nums;display:block}.balance small{display:block;margin-top:4px}
-.section-title{font-size:19px;margin:22px 0 10px;font-weight:600}.panel{overflow:hidden}.inner{padding:20px 24px}.field{display:block;font-weight:600;font-size:14px;margin-bottom:8px;padding:0}.amount-row,.presets,.actions{flex-wrap:wrap}.presets{gap:6px}.input-group{display:flex;align-items:center;gap:10px;padding:0 12px;max-width:300px;flex:1 1 160px;border:1px solid var(--input,var(--toolbar-divider));border-radius:8px;background:var(--background)}.input-group:focus-within,.network:has(input:focus-visible),.presets button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}.input-group input{border:0;outline:0;background:none;color:inherit;min-width:0;width:100%;height:40px;font-size:18px;font-variant-numeric:tabular-nums}
+.section-title{font-size:19px;margin:22px 0 10px;font-weight:600}.panel{overflow:hidden}.inner{padding:20px 24px}.field{display:block;font-weight:600;font-size:14px;margin-bottom:8px;padding:0}.amount-row,.presets,.actions{flex-wrap:wrap}.presets{gap:6px}
+.input-group{display:flex;align-items:center;gap:8px;padding:0 10px;cursor:text}
+.input-group:focus-within span{color:var(--primary)}
+.input-group input{font-variant-numeric:tabular-nums}
+.network:has(input:focus-visible),.presets button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 .presets button,.network{background:var(--control-background);border:1px solid var(--toolbar-divider);border-radius:8px;color:inherit;cursor:pointer}.presets button{padding:5px 11px}.presets [aria-pressed=true],.network:has(input:checked){background:color-mix(in srgb,var(--primary) 10%,var(--card));border-color:color-mix(in srgb,var(--primary) 75%,var(--toolbar-divider))}
 #vmrack-usdt-hint{margin:6px 0 18px}.recharge .bad,#vmrack-usdt-hint.bad{color:var(--destructive)}fieldset{padding:0;margin:0;border:0;min-width:0}.networks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.network{position:relative;padding:11px 14px}.network input{position:absolute;opacity:0;width:1px;height:1px}.network b,.network small{display:block}.coin{width:31px;height:31px;background:color-mix(in srgb,#ea8179 15%,var(--card));color:color-mix(in srgb,#ea8179 80%,var(--foreground));border-radius:50%}.coin.eth{background:color-mix(in srgb,#889add 18%,var(--card));color:color-mix(in srgb,#889add 80%,var(--foreground))}.coin svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linejoin:round}
 .check{margin-left:auto;width:16px;height:16px;border:1px solid var(--muted-foreground);border-radius:50%}.network:has(input:checked) .check{background:var(--primary);border-color:var(--primary);color:var(--primary-foreground)}.check svg{width:12px;height:12px}.actions{justify-content:space-between;padding:14px 24px;border-top:1px solid var(--toolbar-divider)}.actions svg,.note svg{height:15px;width:15px;flex:none}.note{margin:12px 2px}

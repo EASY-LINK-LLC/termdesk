@@ -1,0 +1,26 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TermDesk · 确认团队授权</title>
+<style>
+:root{color-scheme:light dark;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+*{box-sizing:border-box}body{margin:0;height:100vh;display:flex;flex-direction:column;padding:20px 24px;gap:12px}
+h1{font-size:20px;margin:0}dl{overflow:auto;min-height:0;flex:1;margin:0;padding-right:12px}
+dl div{display:grid;grid-template-columns:144px 1fr;border-bottom:1px solid #8885;padding:5px 0}
+dt{opacity:.8}dd{margin:0;font-weight:500;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+dd.digest{font:13px/1.55 ui-monospace,Consolas,monospace}
+footer{display:flex;gap:10px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+footer label{margin-right:auto}
+@media(max-width:540px){body{padding:16px}dl div{grid-template-columns:126px 1fr}footer label{width:100%}}
+input,button{font:inherit;padding:6px 12px;border-radius:7px;border:1px solid #8888}
+button:enabled{cursor:pointer}#approve:enabled{background:#0065cf;color:white}
+#status{font-size:13px;min-height:20px}
+#original{font-size:13px;border-top:1px solid #8885;padding-top:8px}
+#original label{display:block;font-weight:600;margin-bottom:4px}
+#original input{margin:0 6px 0 0;vertical-align:middle}
+#original p{margin:0;line-height:1.45}
+</style></head>
+<body><h1 id="title">核对授权内容</h1><dl></dl>
+<div id="original" hidden><label><input type="checkbox" id="keep" disabled>保存核验原文</label><p></p></div>
+<div id="status">请核对服务、目标、权限和有效期。</div>
+<footer><label hidden>9C 签署 PIN <input type="password" maxlength="8" autocomplete="off" id="pin" size="10"></label><button id="cancel" autofocus>取消</button><button id="approve" disabled>确认并签署</button></footer>
+</body></html>

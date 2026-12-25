@@ -8,11 +8,16 @@ export function errorText(e:unknown){return e instanceof Error?e.message.replace
 
 // A quick tool switch can remount the panel while its previous SSH read is still running.
 // Share only that pending read. A later visit must check the current shell again.
-const pendingFirewallReads = new Map<string,Promise<OpsResponse['firewall']>>()
-export function readFirewallStatus(session:string) {
+const pendingFirewallReads = new Map<string,{root?:boolean; request:Promise<OpsResponse['firewall']>}>()
+export function readFirewallStatus(session:string,root?:boolean) {
   const pending = pendingFirewallReads.get(session)
-  if (pending) return pending
-  const request = read(session,'firewall',{useTerminal:true}).finally(()=>pendingFirewallReads.delete(session))
-  pendingFirewallReads.set(session,request)
+  if (pending && pending.root===root) return pending.request
+  // The SSH backend allows one firewall read per session. Never share its
+  // result across a privilege transition, even when a panel was remounted.
+  const load=()=>read(session,'firewall')
+  const request = (pending ? pending.request.then(load,load) : load()).finally(()=>{
+    if(pendingFirewallReads.get(session)?.request===request)pendingFirewallReads.delete(session)
+  })
+  pendingFirewallReads.set(session,{root,request})
   return request
 }

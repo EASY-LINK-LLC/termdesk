@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ActionTip from './ui/ActionTip.vue'
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
-import {CalendarClock,Link2,Unlink2,RotateCw,Search,Pencil,Plus} from '@lucide/vue'
+import {CalendarClock,Link2,Unlink2,RotateCw,Pencil,Plus} from '@lucide/vue'
 import type {VmrackApi,VmrackServer} from '../../../shared/vmrack'
 import {diskAttachment,type DiskCommand,resourceTypes,relatedColumns,displayResourceField as field,type ResourceKind,type ResourceRow} from '../../../shared/vmrackResources'
 import VmrackDiskCommand from './VmrackDiskCommand.vue'
@@ -12,6 +12,7 @@ import VmrackMetalDetail from './VmrackMetalDetail.vue'
 import VmrackFirewallDetail from './VmrackFirewallDetail.vue'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
+import VmrackSearch from './VmrackSearch.vue'
 import Input from './ui/Input.vue'
 import {errorText} from './operations/client'
 import {notify} from '../tips'
@@ -110,8 +111,8 @@ onBeforeUnmount(()=>{alive=false})
 <header class="resource-head"><h1>{{spec.title}}</h1><div class="tools"><slot name="tools"/><Button v-if="kind==='ssh'||kind==='firewall'" size="sm" :disabled="saving||busy" @click="startCreate"><Plus/>{{createLabel}}</Button><Button size="sm" :disabled="busy||saving" @click="load"><RotateCw/>刷新列表</Button></div></header>
 <div class="resource-box">
   <div class="filters">
-    <Select v-if="kind==='disk'" v-model="diskType" class="disk-filter" label="磁盘类型" :options="diskTypes"/>
-    <label><Search/><input v-model="query" :aria-label="'搜索'+spec.title" :placeholder="kind==='ssh'?'搜索密钥名称或公钥指纹':kind==='disk'?'搜索云硬盘名称或挂载实例':kind==='metal'?'搜索名称、公网 IP 或系统':'搜索名称、ID 或属性'" autocorrect="off" autocapitalize="off" spellcheck="false"/></label>
+    <VmrackSearch v-model="query" :label="'搜索'+spec.title" :placeholder="kind==='ssh'?'搜索密钥名称或公钥指纹':kind==='disk'?'搜索云硬盘名称或挂载实例':kind==='metal'?'搜索名称、公网 IP 或系统':'搜索名称、ID 或属性'"/>
+    <Select v-if="kind==='disk'" v-model="diskType" label="磁盘类型" :options="diskTypes"/>
     <span v-if="!busy&&!error">{{visible.length}} 项</span>
   </div>
   <p v-if="busy" class="empty" role="status">正在读取{{spec.title}}…</p>
@@ -162,13 +163,12 @@ onBeforeUnmount(()=>{alive=false})
 </template>
 <style scoped src="./vmrackResourceList.css"></style>
 <style scoped>
-.tools{display:flex;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;gap:8px}.resource-head,.filters{display:flex;align-items:center;gap:12px}.resource-head{justify-content:space-between;margin-bottom:16px;flex-wrap:wrap}.resource-head svg,.filters svg,.resource-box button svg{width:15px;height:15px}
+.tools{display:flex;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;gap:8px}.resource-head,.filters{display:flex;align-items:center;gap:12px}.resource-head{justify-content:space-between;margin-bottom:16px;flex-wrap:wrap}.resource-head svg,.resource-box button svg{width:15px;height:15px}
 .resource-box{border:1px solid var(--toolbar-divider);border-radius:12px;background:var(--card);overflow:hidden}
-.filters{padding:12px 16px;font-size:12px;color:var(--muted-foreground)}.filters label{display:flex;align-items:center;gap:8px;background:var(--control-background);padding:0 10px;height:32px;border-radius:6px;width:min(260px,75%)}.filters label:focus-within{outline:2px solid var(--primary)}.filters input{appearance:none;border:0;outline:0;font:inherit;width:100%;min-width:0;color:var(--foreground);background:transparent}
+.filters{padding:14px 16px;flex-wrap:wrap;font-size:12px;color:var(--muted-foreground)}
 .scroll{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}th,td{padding:10px 14px;border-top:1px solid var(--toolbar-divider);overflow-wrap:anywhere}th{font-weight:500;font-size:12px;background:var(--control-background);white-space:nowrap;color:var(--muted-foreground)}
 small{display:block;color:var(--muted-foreground);font-size:11px;margin-top:3px}.empty{padding:26px 16px;text-align:center;color:var(--muted-foreground)}.error{color:var(--destructive);overflow-wrap:anywhere}
 dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:9px 18px;font-size:13px}dt{color:var(--muted-foreground)}dd{margin:0;overflow-wrap:anywhere;user-select:text}
-.filters :deep(.disk-filter){width:112px;flex-shrink:0;height:32px;min-height:32px;font-size:12px}
 .filters>span{margin-left:auto;white-space:nowrap}
 .metal-list{table-layout:fixed;min-width:708px}
 .metal-list th:first-child{width:23%}

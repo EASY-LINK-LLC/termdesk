@@ -190,17 +190,7 @@ def _card_message(failure):
     return f"YubiKey 智能卡{failure.stage}失败{code}。{reason}"
 
 
-def open_redirected_card(stack, error):
-    # Never silently substitute a local USB HID authenticator.
-    readers = [reader for reader in System.readers() if _matches(reader.name)]
-    if len(readers) != 1:
-        raise error("请只共享一把支持 FIDO2 的 YubiKey")
-    device = _open_reader(readers[0])
-    stack.callback(_close_reader, device)
-    return device
-
-
-def open_windows_devices(stack, progress, error, multiple=False):
+def open_windows_devices(stack, progress, error, multiple=False, redirected=False):
     deadline = time.monotonic() + 40
     first_seen = None
     failure = None
@@ -232,6 +222,19 @@ def open_windows_devices(stack, progress, error, multiple=False):
                 devices.append(device)
                 if not multiple:
                     return devices
+        if redirected:
+            # This process runs inside the interactive RDP session. WinSCard
+            # supplies its reader context. Never enumerate the host's USB HID.
+            if devices:
+                return devices
+            if service_error:
+                raise error("无法访问 Windows 智能卡服务，请检查 Smart Card（SCardSvr）服务后重试。")
+            if not readers:
+                raise error("共享已开启，未检测到 YubiKey，请检查读卡器和 FIDO over CCID")
+            if failure not in ("reader", "applet", None):
+                raise error(failure)
+            raise error("无法使用共享读卡器，请检查 YubiKey 的 FIDO over CCID 设置")
+
         # Filter the descriptors before opening anything. A denied unrelated
         # authenticator must not prevent us from finding the YubiKey.
         try:

@@ -8,8 +8,8 @@ import DockerDatabase from './DockerDatabase.vue'
 import {isDockerDatabase} from '../../../../shared/dockerDatabase'
 import Software from './Software.vue'
 
-const props=defineProps<{session:string;visible:boolean}>()
-defineEmits<{terminal:[];configFile:[path:string]}>()
+const props=defineProps<{shellRoot?:boolean;session:string;visible:boolean}>()
+defineEmits<{configFile:[path:string]}>()
 const icons={docker:Container,nginx:Globe,mysql:Database,postgresql:Table2,redis:Layers,supervisor:Workflow}
 const product=defineModel<SoftwareId>('product')
 const inventory=ref<OpsResponse['softwareInventory']>(),error=ref('')
@@ -30,7 +30,7 @@ async function refresh(){
   }finally{if(request===revision)refreshing.value=false}
 }
 // Returning to the list discards the previous page's permissions and pending result.
-watch(product,()=>{
+watch([product,()=>props.shellRoot],()=>{
   revision++
   inventory.value=undefined
   error.value=''
@@ -39,8 +39,8 @@ watch(product,()=>{
 </script>
 
 <template>
-  <DockerDatabase v-if="product && isDockerDatabase(product)" :key="session+product" :visible="visible" :session="session" :product="product" :inventory="inventory" :refreshing="refreshing" :inventory-error="error" @back="product=undefined" @refresh="refresh" @terminal="$emit('terminal')"/>
-  <Software @config-file="$emit('configFile',$event)" v-else-if="product" back-label="返回运维工具" :key="product" :product="product" :session="session" :inventory="inventory" :inventory-error="error" :visible="visible" @back="product=undefined" @refresh="refresh" @terminal="$emit('terminal')"/>
+  <DockerDatabase v-if="product && isDockerDatabase(product)" :key="session+product" :visible="visible" :session="session" :product="product" :inventory="inventory" :refreshing="refreshing" :inventory-error="error" @back="product=undefined" @refresh="refresh"/>
+  <Software @config-file="$emit('configFile',$event)" v-else-if="product" back-label="返回运维工具" :key="product" :product="product" :session="session" :inventory="inventory" :inventory-error="error" :visible="visible" @back="product=undefined" @refresh="refresh"/>
   <section v-else class="software-manager">
     <h3>常用软件</h3>
     <div class="op-box">

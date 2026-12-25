@@ -68,3 +68,16 @@ func TestPublicKeyIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestMode(t *testing.T) {
+	for _, mode := range []string{"client", "card", "busy"} {
+		if got, err := parseMode("n", frame("n:"+mode)); err != nil || got != mode {
+			t.Fatal("unexpected mode")
+		}
+	}
+	for _, value := range []string{"other:client", "n:off", "n:", "n:card:client"} {
+		if _, err := parseMode("n", frame(value)); err == nil {
+			t.Fatal("accepted invalid state")
+		}
+	}
+}

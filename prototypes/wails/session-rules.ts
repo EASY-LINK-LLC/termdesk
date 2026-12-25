@@ -17,7 +17,6 @@ export async function sessionRules(raw:string){
  const foreground=await foregroundShellUid(call)
  switch(action){
  case 'foreground':return JSON.stringify(foreground)
- case 'ssh:terminal-account-root':return JSON.stringify(foreground==='0')
  case 'ssh:login-account-admin-enabled':return JSON.stringify(await loginAccountAdminEnabled(call,user,namespace))
  case 'ssh:list-authorized-account-keys':return JSON.stringify(await listAuthorizedAccountKeys(call,user))
  case 'ssh:initialization-used':return JSON.stringify(await initializationUsed(run))
@@ -79,7 +78,7 @@ function requireLogin(result){
 async function runActions(args){
  const {host,kind,input,actionName,params}=args
  for(const index of args.missing??[])params[index]=undefined
- let timer,reader,logs,root=args.verified
+ let timer,logs
  globalThis.setTimeout=(fn,ms)=>timer={fn,ms,done:false}
  globalThis.clearTimeout=t=>{if(t)t.done=true}
  globalThis.AbortController=class {
@@ -101,20 +100,16 @@ async function runActions(args){
    }
    ready(null,stream)
  }})
+ const state=()=>JSON.parse(sessionStatus())
  const channel={
-   once(){},on(name,cb){if(name==='data')reader=cb},
-   off(name){if(name==='data')reader=undefined},
+   once(){},off(){},
    write(command,cb){
-     const wait=timer&&!timer.done
-     sessionTerminal(command,wait?timer.ms:0,()=>cb?.(),chunk=>{
-       let data=Buffer.from(chunk,'base64')
-       if(reader)reader(data)
-       if(session.firewallCapture)data=session.firewallCapture.output(data)
+     sessionTerminal(command,timer.ms,()=>cb?.(),chunk=>{
+       const data=session.capture.output(Buffer.from(chunk,'base64'))
        return JSON.stringify({data:data.toString('base64'),done:timer.done})
      })
    }
  }
- const state=()=>JSON.parse(sessionStatus())
  const store=new AccountStore()
  let keyNumber=0,failedKey=0
  const draft={save:value=>accountDraft('save',value),clear:()=>accountDraft('clear',''),read:()=>accountDraft('read','')}
@@ -141,15 +136,14 @@ async function runActions(args){
    mode:'terminal',client,channel,host,hostKey:true,
    accounts,migratedPort:args.migrated,
    get state(){return state().state},get inputRevision(){return state().revision},
-   get promptLine(){return state().line},get editingInput(){return state().editing},
-   get shellRootVerified(){return root},set shellRootVerified(v){root=v;sessionVerified(v)},
+   get inputLocked(){return !!state().locked},get editingInput(){return state().editing},
+   get promptLine(){return state().line},set promptLine(_line){},
    get supervisorLogs(){return new Map(args.logs||[])},set supervisorLogs(value){logs=[...value]}
  }
  const original=new SessionActions(session)
  let result
  switch(actionName){
  case 'ssh:operation':result=await original.operation('',kind,input);break
- case 'ssh:terminal-account-root':result=await original.terminalAccountRoot('');break
  case 'ssh:root-policy':result=await original.rootLoginPolicy('');break
  case 'ssh:list-linux-users':result=await original.listLinuxUsers('');break
  case 'ssh:enable-account-su':result=await original.enableAccountSu('',params[0]);break

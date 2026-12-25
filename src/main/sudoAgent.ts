@@ -1,3 +1,4 @@
+import type { ForwardingAgent } from './forwardingAgent'
 import { createHash } from 'node:crypto'
 import ssh2, { type GetStreamCallback } from 'ssh2'
 import type { ElevationStage } from '../shared/ssh'
@@ -27,8 +28,9 @@ export function sudoSigningData(namespace:string, digest:Buffer) {
 }
 
 // Only SSHSIG requests in the verified host/account namespace are eligible.
-// In particular this agent cannot sign SSH user authentication or arbitrary data.
-export function sudoChallenge(data: Buffer, namespace: string) {
+// SSH logins have a separate opt-in, host-bound verification path.
+export function sudoChallenge(data: Buffer, namespace: string | string[]):boolean {
+  if(Array.isArray(namespace))return namespace.some(value=>sudoChallenge(data,value))
   const prefix = sudoPrefix(namespace)
   return data.length === prefix.length + 64 && data.subarray(0,prefix.length).equals(prefix)
 }
@@ -38,13 +40,13 @@ export class SudoAgent {
   get waitingForKey(){return !!this.pending?.signer.waitingForKey}
   private paused = false
   pause() {
-    if (this.pending) throw new Error('请先完成终端中正在进行的提权验证，再重试新端口登录')
+    if (this.pending || this.forwarding?.busy) throw new Error('请先完成当前终端的签名验证，再重试新端口登录')
     this.paused=true
   }
   resume() { this.paused=false }
   private enabled = true
-  constructor(private identity: HardwareIdentity, private namespace: () => string, private progress: (stage:ElevationStage) => void,
-    private remoteSign?:FidoAgent['signRequest']) {}
+  constructor(private identity: HardwareIdentity, private namespace: () => string | string[], private progress: (stage:ElevationStage) => void,
+    private remoteSign?:FidoAgent['signRequest'],private report?:(reason:'namespace'|'sign',error?:Error)=>void, private forwarding?:ForwardingAgent) {}
   submitPin(pin:string) {
     if (!this.pending) throw new Error('当前没有等待验证的 sudo 请求')
     if (pin) this.pending.signer.submitPin(pin)
@@ -58,9 +60,17 @@ export class SudoAgent {
     if (key instanceof Error || Array.isArray(key)) { cb(new Error('无效的 FIDO2 公钥')); return }
     const stream = new AgentProtocol(false)
     stream.on('error', () => {})
-    stream.on('identities', req => stream.getIdentitiesReply(req, [key]))
+    const login=this.forwarding?.attach(stream,key)
+    stream.on('identities', req => stream.getIdentitiesReply(req, login && !login.list()?[]:[key]))
     stream.on('sign', (req, requested, data) => {
-      if (!this.enabled || this.paused || this.pending || !requested.getPublicSSH().equals(key.getPublicSSH()) || !sudoChallenge(data, this.namespace())) {
+      if (!this.enabled || this.paused || this.pending || this.forwarding?.busy || !requested.getPublicSSH().equals(key.getPublicSSH())) {
+        stream.failureReply(req); return
+      }
+      if(login?.sign(req,data))return
+      if (!sudoChallenge(data, this.namespace())) {
+        if(data[0]===0)login?.unsupported()
+        if (data.subarray(0,6).toString()==='SSHSIG')
+          this.report?.('namespace')
         stream.failureReply(req); return
       }
       const signer = new FidoAgent(this.identity,()=>this.progress('pin'),()=>this.progress('touch'),()=>this.progress('insert'))
@@ -83,7 +93,10 @@ export class SudoAgent {
       this.pending = {signer,cancel}
       stream.once('close',cancel)
       stream.once('finish',cancel)
-      signer.sign(requested,data,(error,signature)=>finish(error ? undefined : signature))
+      signer.sign(requested,data,(error,signature)=>{
+        if (error && this.remoteSign && this.pending?.signer===signer) this.report?.('sign',error)
+        finish(error ? undefined : signature)
+      })
     })
     cb(null,stream)
   }

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { createEmptyWorkspace, parseWorkspace } from '../shared/model'
 import { groupRows, type HostGroup } from '../shared/hostGroups'
 import { parseSnippets } from '../shared/snippets'
+import { readTeamProfiles, teamDocument, workspaceKey } from './team/profiles'
 import { readVmrackRecord, vmrackAccountKey, vmrackDocument } from './vmrack'
 import { credentialEndpoint } from './hostEndpoint'
 import { isSshHost, type Host } from '../shared/model'
@@ -46,12 +47,12 @@ function workspace(local:string|undefined, incoming:string){
   const rows:HostGroup[]=groupRows(current.groups)
   const groups=[...current.groups]
   const aliases=new Map<string,string>()
-  for(const {id,name,parent} of groupRows(backup.groups)){
+  for(const {id,name,parent,order} of groupRows(backup.groups)){
     const target=aliases.get(parent)??parent
     const existing=rows.find(row=>row.id===id)??rows.find(row=>row.parent===target&&row.name===name)
     aliases.set(id,existing?.id??id)
     if(!existing){
-      groups.push({id,name,parent:target})
+      groups.push({id,name,parent:target,order})
       rows.push({id,name,parent:target})
     }
   }
@@ -150,7 +151,7 @@ export function mergeBackupDocument(name:FileName, local:string|undefined, incom
       },(b,incoming)=>{
         const host=hosts.get(b.hostId)!
         if(!isFidoReference(b.credential)){
-          if(!incoming || !changed.has(b.credential))return b
+          if(!incoming || !changed.has(b.credential)&&!b.alternates?.some(id=>changed.has(id)))return b
           const type=host.protocol==='rdp'?'RDP 登录':host.auth==='key'?'SSH 密钥':'SSH 密码'
           conflict(stats,host.name,type,'凭据账号、类型、版本或认证内容有变化')
           return
@@ -216,6 +217,16 @@ export function mergeBackupDocument(name:FileName, local:string|undefined, incom
       const merged=JSON.stringify({version:1,systems})
       parseHostSystems(Buffer.from(merged))
       return merged
+    }
+    case teamDocument: {
+      const target=readTeamProfiles(local)
+      const items=appendMissing(target,readTeamProfiles(incoming),workspaceKey)
+      const ids=new Set(target.map(row=>row.id))
+      for(const row of items.slice(target.length)){
+        if(ids.has(row.id))row.id=randomUUID()
+        ids.add(row.id)
+      }
+      return JSON.stringify({version:1,items})
     }
     case vmrackDocument: {
       const target=readVmrackRecord(local),source=readVmrackRecord(incoming)

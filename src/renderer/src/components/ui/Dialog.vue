@@ -8,16 +8,17 @@ import {
   DialogRoot,
   DialogTitle,
 } from "reka-ui";
-import { computed, ref, watch, onActivated, onDeactivated, onBeforeUnmount, type Component } from "vue";
+import { computed, inject, ref, watch, onActivated, onDeactivated, onBeforeUnmount, type Component } from "vue";
 import { X } from "@lucide/vue";
 import ActionTip from "./ActionTip.vue";
+import { terminalPaneVisible } from '../../terminalContext';
 import { securityState, securityPreview } from '../../security';
 const props = defineProps<{
   open: boolean;
   title: string;
   titleIcon?: Component;
   eyebrow?: string;
-  appearance?: 'credential' | 'signing' | 'recharge' | 'remote-key';
+  appearance?: 'credential' | 'signing' | 'recharge';
   description?: string;
   wide?: boolean;
   busy?: boolean;
@@ -29,7 +30,8 @@ const locked = computed(() => !securityPreview && securityState.locked);
 const pageActive = ref(true);
 onActivated(() => { pageActive.value = true; });
 onDeactivated(() => { pageActive.value = false; });
-const visible = computed(() => props.open && !locked.value && pageActive.value);
+const paneVisible = inject(terminalPaneVisible, null);
+const visible = computed(() => props.open && !locked.value && pageActive.value && paneVisible?.value !== false);
 const scrolling = ref(false);
 let previousFocus: HTMLElement | null = null;
 let scrollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -54,7 +56,7 @@ function openAutoFocus(event: Event) {
   header.value.focus({ preventScroll: true });
 }
 function closeAutoFocus(event: Event) {
-  if (locked.value) { event.preventDefault(); return; }
+  if (locked.value || paneVisible?.value === false) { event.preventDefault(); return; }
   emit('close-auto-focus', event);
   if (!props.container || event.defaultPrevented) return;
   event.preventDefault();
@@ -69,7 +71,7 @@ onBeforeUnmount(hideScrollbar);
       ><DialogOverlay class="dialog-overlay" :class="{ 'dialog-contained-overlay': container, 'credential-overlay': appearance === 'credential' }" /><DialogContent
         v-bind="description ? {} : { 'aria-describedby': undefined }"
         class="dialog-content"
-        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential', 'signing-dialog': appearance === 'signing', 'recharge-dialog': appearance === 'recharge', 'remote-key-dialog': appearance === 'remote-key' }"
+        :class="{ wide, 'dialog-contained-content': container, 'credential-dialog': appearance === 'credential', 'signing-dialog': appearance === 'signing', 'recharge-dialog': appearance === 'recharge' }"
         @open-auto-focus="openAutoFocus"
         @close-auto-focus="closeAutoFocus"
  @pointer-down-outside="$event.preventDefault()"
@@ -121,17 +123,6 @@ onBeforeUnmount(hideScrollbar);
 .signing-dialog .dialog-footer { display:flex; justify-content:flex-end; gap:8px; padding:13px 24px 15px; border-top:1px solid var(--border); }
 .signing-dialog .dialog-footer :deep(.button) { min-height:34px; height:auto; padding-inline:15px; }
 
-.dialog-content.remote-key-dialog{width:min(500px,calc(100vw - 32px));border-radius:16px}
-.remote-key-dialog .dialog-header{height:68px;flex:none;align-items:center;padding:0 24px}
-.remote-key-dialog .dialog-title{font-size:18px;font-weight:650}
-.remote-key-dialog .dialog-close{display:grid;place-items:center;width:34px;height:34px;margin-right:-7px;padding:0}
-.remote-key-dialog .dialog-close svg{width:18px;height:18px}
-.remote-key-dialog .dialog-body{padding:6px 24px 22px}
-.remote-key-dialog .dialog-footer{justify-content:flex-end;align-items:center;gap:10px;padding:16px 24px}
-.remote-key-dialog .dialog-footer :deep(.button){height:37px;min-height:37px;padding:0 14px;gap:7px;border-radius:8px;font-size:13px;font-weight:500}
-.remote-key-dialog .dialog-footer :deep(.button svg){width:16px;height:16px}
-@media(max-width:452px){.remote-key-dialog :is(.dialog-header,.dialog-body,.dialog-footer){padding-inline:16px}}
-@media(pointer:coarse){.remote-key-dialog .dialog-footer :deep(.button){min-height:44px}}
 
 .credential-overlay {
   background: light-dark(rgb(96 108 126 / 38%), var(--overlay));

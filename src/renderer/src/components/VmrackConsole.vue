@@ -60,7 +60,7 @@ const selectedItem=computed(()=>items.find(item=>item.id===section.value))
     <span class="region"><MapPin/>{{vmrackRegionLabel(account.region)}}</span>
   </header>
   <div class="console-layout">
-    <nav aria-label="VMRack 资源导航">
+    <nav class="console-nav" aria-label="VMRack 资源导航">
       <div v-for="group in groups" :key="group.title" :class="{transactions:group.title==='交易'}"><h2>{{group.title}}</h2>
         <button v-for="item in group.items" :key="item.id" type="button" :aria-current="section===item.id?'page':undefined" @click="navigate(item.id)"><component :is="item.icon"/>{{item.name}}</button>
       </div>
@@ -94,22 +94,9 @@ const selectedItem=computed(()=>items.find(item=>item.id===section.value))
   </div>
 </div>
 </template>
+<style scoped src="./ui/consoleLayout.css"></style>
 <style scoped>
-.vps-head,.vps-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}.vps-head{justify-content:space-between;margin-bottom:21px}.vps-actions{margin-left:auto;justify-content:flex-end}.vps-actions :deep(svg){width:15px;height:15px}
-.vm-console{container-type:inline-size;height:100%;display:flex;flex-direction:column}
-.console-head{display:flex;align-items:center;gap:10px;min-height:52px;padding:0 18px;border-bottom:1px solid var(--toolbar-divider);background:var(--card)}
-.console-head strong,.region{white-space:nowrap}.console-head svg{width:16px;height:16px}.head-divider{height:18px;border-left:1px solid var(--toolbar-divider)}.brand{color:var(--primary)}
-.account,.account-email{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted-foreground)}
-.account{flex-shrink:0}.region{display:flex;align-items:center;gap:5px;margin-left:auto;color:var(--muted-foreground);font-size:12px}
-.console-layout{display:grid;grid-template-columns:148px minmax(0,1fr);flex:1;min-height:0}
-nav{display:flex;flex-direction:column;overflow:auto;border-right:1px solid var(--toolbar-divider);padding:14px 9px}
-nav>div{flex:none}nav .transactions{margin-top:auto}
-nav h2{margin:14px 10px 5px;color:var(--muted-foreground);font-size:11px;font-weight:550}
-nav button{display:flex;align-items:center;gap:9px;width:100%;min-height:34px;padding:6px 10px;border-radius:6px;text-align:left}
-nav button svg{width:15px;height:15px}nav button:hover{background:var(--control-background)}nav button[aria-current]{color:var(--primary);background:color-mix(in srgb,var(--primary) 12%,transparent);font-weight:600}
-nav button:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}.console-content{min-width:0;overflow:auto;padding:22px}
-.console-content :deep(h1){font-size:20px;line-height:28px;margin:0;font-weight:600}
 .domain-unavailable{display:grid;justify-items:center;gap:12px;padding:48px 24px;margin-top:16px;border:1px solid var(--toolbar-divider);background:var(--card);border-radius:12px}
 .domain-unavailable>svg{width:30px;height:30px;color:var(--primary)}.domain-unavailable p{margin:0;color:var(--muted-foreground);font-size:14px}
-@container(max-width:760px){nav .transactions{margin-top:0}.console-layout{display:flex;flex-direction:column}nav{flex:none;display:flex;flex-flow:row nowrap;gap:9px;overflow-x:auto;padding:8px 12px;border:0;border-bottom:1px solid var(--toolbar-divider)}nav div{display:flex;flex:0 0 auto;gap:2px}nav h2{display:none}nav button{width:auto;white-space:nowrap}.console-content{flex:1;padding:16px}.console-head{padding:0 8px}.console-head .brand{display:none}}
+@container(max-width:760px){.console-nav .transactions{margin-top:0}.console-layout{display:flex;flex-direction:column}.console-nav{flex:none;display:flex;flex-flow:row nowrap;gap:9px;overflow-x:auto;padding:8px 12px;border:0;border-bottom:1px solid var(--toolbar-divider)}.console-nav div{display:flex;flex:0 0 auto;gap:2px}.console-nav h2{display:none}.console-nav button{width:auto;white-space:nowrap}.console-content{flex:1;padding:16px}.console-head{padding:0 8px}.console-head .brand{display:none}}
 </style>

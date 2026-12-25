@@ -28,6 +28,8 @@ export function notify(message: string, tone: TipTone = 'success', lockHost?: HT
   if (until) return showTip(message, tone, { host: lockHost, lock: !!lockHost, until })
   // The ordinary tips stack is inert while the workspace is locked.
   if (lockHost) return showLockTip(lockHost, message)
+  // Native modal dialogs sit above the ordinary tips stack.
+  if (typeof document !== 'undefined' && document.querySelector('dialog.fido-prompt[open]')) return showTip(message, tone)
   const previous = tips.value.find(tip => tip.message === message && tip.tone === tone)
   if (previous) dismissTip(previous.id)
   if (tips.value.length >= 3) dismissTip(tips.value[0]!.id)

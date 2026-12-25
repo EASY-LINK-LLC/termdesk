@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { terminalPaneVisible } from '../terminalContext'
+import { computed, inject, nextTick, ref, watch } from 'vue'
 import AccountAuthorizedKeys from './AccountAuthorizedKeys.vue'
 import ToolHeader from './operations/ToolHeader.vue'
 import { accountToolNames, type LoginTool } from './operations/accountToolNames'
@@ -15,16 +16,18 @@ import Input from './ui/Input.vue'
 import PasswordVisibilityButton from './ui/PasswordVisibilityButton.vue'
 import Select from './ui/Select.vue'
 
-const props = defineProps<{ tool:LoginTool; recovery?:LinuxAccountResult; host: Host; sessionId: string; visible: boolean; vaultRevision?: number; shellRevision?: number }>()
-const emit = defineEmits<{ recovery:[value?:LinuxAccountResult]; back: []; openAccount: [username:string, port:number, credentialId?:string]; portSaved:[port:number,finished:boolean]; loginSaved:[username:string,port:number,finished:boolean] }>()
+const props = defineProps<{ tool:LoginTool; recovery?:LinuxAccountResult; host: Host; sessionId: string; visible: boolean; vaultRevision?: number; shellRoot: boolean }>()
+const emit = defineEmits<{ checkShell: []; recovery:[value?:LinuxAccountResult]; back: []; openAccount: [username:string, port:number, credentialId?:string]; portSaved:[port:number,finished:boolean]; loginSaved:[username:string,port:number,finished:boolean] }>()
 const initializing=props.tool==='init'
 const managing=props.tool==='accounts'
 const initialized=ref<boolean>(false)
 const initChecked=ref(!initializing)
 const originalUser=()=>managing && props.host.username!=='root'?props.host.username:'devops'
 const username=ref(originalUser()), rootPassword=ref(''), revealed=ref(false), sudo=ref(initializing), credentialIds=ref<string[]>([])
+const paneVisible=inject(terminalPaneVisible,null)
+if(paneVisible)watch(paneVisible,shown=>{if(!shown)revealed.value=false})
 const directRoot=ref<boolean>()
-const shellRoot=ref(false)
+const shellRoot=computed(()=>props.shellRoot && props.visible && !securityState.locked)
 const existingMode=computed(()=>managing && props.host.username!=='root' && username.value===props.host.username)
 const createUser=ref(initializing)
 const saveLogin=ref(false)
@@ -63,15 +66,14 @@ watch(verificationOptions, options=>{
     verificationId.value=options.find(option=>option.value===bound?.id)?.value ?? (options.length===1?options[0].value:'')
   }
 })
-const usesRemoteKey = computed(()=>availableKeys.value.some(key=>key.remote && credentialIds.value.includes(key.id)))
 const keyOptions = computed(() => availableKeys.value.map(credentialOption))
 watch(username, () => { if (managing) sudo.value = false })
 watch(availableKeys, available=>{
   credentialIds.value=credentialIds.value.filter(id=>available.some(key=>key.id===id))
 }, {flush:'sync'})
 const portValid = computed(() => /^\d+$/.test(proposedPort.value) && validAccountSshPort(Number(proposedPort.value), props.host.port))
-const canEdit = computed(() => initChecked.value && !initialized.value && !permissionError.value && shellRoot.value)
-const canSubmit = computed(() => canEdit.value && !checkingPermission.value && !busy.value)
+const canEdit = computed(() => initChecked.value && !initialized.value && !permissionError.value && shellRoot.value && !checkingPermission.value)
+const canSubmit = computed(() => canEdit.value && !busy.value)
 const canApply = computed(() => {
   if(!canSubmit.value || existingMode.value || requiresAdmin.value || (needKeys.value && loading.value))return false
   if(editPort.value && (!portValid.value || (!initializing && !changingPort.value)))return false
@@ -109,30 +111,26 @@ async function readAdminState(sessionId: string) {
 }
 
 function refreshPermission() {
-  if (!busy.value && !checkingPermission.value) { permissionRefresh.value++; keyRefresh.value++ }
+  if (!busy.value && !checkingPermission.value) { emit('checkShell'); permissionRefresh.value++; keyRefresh.value++ }
 }
 
 function recheckAfterApply() {
-  shellRoot.value = false
   silentRefresh = ++permissionRefresh.value
 }
 
-watch([() => props.visible, () => props.sessionId, permissionRefresh, () => securityState.locked], async ([visible, sessionId, refresh, locked], previous, onCleanup) => {
+watch([() => props.visible, () => props.sessionId, permissionRefresh, () => securityState.locked, () => props.shellRoot], async ([visible, sessionId, refresh, locked], previous, onCleanup) => {
   let current = true
   onCleanup(() => { current = false })
   if (!visible || locked || previous[1] !== sessionId) {
     directRoot.value = undefined
-    shellRoot.value = false
     adminState.value = 'loading'
     permissionError.value = ''
   }
   checkingPermission.value = visible && !locked
   if (!visible || locked) return
-  const revision = props.shellRevision
   try {
     if(initializing && !result.value){
       initChecked.value=false
-      shellRoot.value=false
       const used=await window.termdesk!.ssh.initializationUsed(sessionId)
       if(!current)return
       initialized.value=used
@@ -141,37 +139,31 @@ watch([() => props.visible, () => props.sessionId, permissionRefresh, () => secu
     }
     const allowed = await window.termdesk!.ssh.isRootSession(sessionId)
     if (!current) return
-    const [verifiedRoot, admin] = await Promise.all([
-      window.termdesk!.ssh.terminalAccountRoot(sessionId),
-      managing && !allowed && !result.value ? readAdminState(sessionId) : 'loading' as const
-    ])
+    const admin = managing && !allowed && !result.value ? await readAdminState(sessionId) : 'loading' as const
     if (!current) return
-    let elevated=verifiedRoot
     if(props.tool==='policy' && !result.value){
       currentPolicy.value=undefined
       policyError.value=''
-      if(elevated){
+      if(shellRoot.value){
         try {
           const value=await window.termdesk!.ssh.rootLoginPolicy(sessionId)
           if(!current)return
           currentPolicy.value=value
           policy.value=isRootPolicy(value)?value:''
-          if(!allowed)elevated=await window.termdesk!.ssh.terminalAccountRoot(sessionId)
         }catch(error){if(current)policyError.value=message(error)}
       }
       if(!current)return
     }
     directRoot.value = allowed
-    shellRoot.value = elevated && props.shellRevision === revision
     adminState.value = admin
     permissionError.value = ''
     if (refresh && previous[2] !== refresh && refresh !== silentRefresh && !policyError.value) {
       const verified = shellRoot.value
       if (admin === 'unknown') {
-        const terminal = verified ? '当前终端已取得 root 权限' : '当前终端尚未取得 root 权限'
+        const terminal = verified ? '当前终端具备 root 权限' : '当前终端缺少 root 权限'
         notify(terminal + '，未能读取 ' + props.host.username + ' 的提权配置。', 'info')
       } else {
-        notify(verified ? '当前终端已取得 root 权限' : '请在当前终端提权后刷新', verified ? 'success' : 'info')
+        notify(verified ? '当前终端具备 root 权限' : '请在当前终端切换到 root', verified ? 'success' : 'info')
       }
     }
   } catch (e) {
@@ -199,13 +191,10 @@ watch(() => [props.visible, props.vaultRevision, securityState.locked], async (_
   } catch (e) { if (current) { keys.value = []; credentialIds.value = []; keyError.value = message(e) } }
   finally { if (current) loading.value = false }
 }, {immediate:true})
-watch([rotate, shellRoot, () => props.visible, () => securityState.locked], ([init, elevated, visible, locked]) => {
+watch([rotate, shellRoot, () => props.visible, () => securityState.locked, canEdit], ([init, elevated, visible, locked]) => {
   if (!elevated || !visible || !init) { revealed.value=false;rootPassword.value='' }
   if (init && elevated && visible && canEdit.value && !locked && !busy.value && !result.value && !rootPassword.value) rootPassword.value = generateRootPassword()
 })
-watch(() => securityState.locked, locked => { if (locked) { rootPassword.value = ''; revealed.value = false; shellRoot.value = false } }, {flush:'sync'})
-watch(() => props.shellRevision, () => { shellRoot.value = false })
-
 function requestInput():LinuxAccountInput{
   const port=changingPort.value ? Number(proposedPort.value) : props.host.port
   const rootPolicy=isRootPolicy(policy.value)?policy.value:undefined
@@ -251,7 +240,7 @@ async function submit() {
     const reason = message(e)
     if(initializing && reason===ALREADY_INITIALIZED)initialized.value=true
     else if (!result.value && reason === ROOT_SESSION_REQUIRED) {
-      shellRoot.value = false
+      emit('checkShell')
       await nextTick()
       permissionNotice.value?.scrollIntoView({block:'nearest'})
     } else notify(reason,'error')
@@ -261,13 +250,13 @@ async function submit() {
   }
 }
 async function enableSu() {
-  if (!canSubmit.value || !directRoot.value) return
+  if (!canSubmit.value) return
   busy.value = true
   try {
     await window.termdesk!.ssh.enableAccountSu(props.sessionId, username.value)
-    notify(username.value+' 已启用 su','success')
+    notify(username.value+' 已启用 su，已更新 su 和 sudo 验证脚本','success')
   } catch (e) { notify(message(e),'error') }
-  finally { busy.value = false }
+  finally { busy.value = false;recheckAfterApply() }
 }
 
 function resetForm() {
@@ -338,7 +327,7 @@ function back() {
               </Select>
             </div>
             <label v-if="creating" class="row admin">
-              <span>允许 sudo 和 su<small v-if="usesRemoteKey">请用「客户端授权」登录，每次提权时在 Mac 上确认</small><small v-else>开启后，{{ username || '该账号' }} 可用所选密钥提权</small></span>
+              <span>允许 sudo 和 su<small>开启后，{{ username || '该账号' }} 可用所选密钥提权</small></span>
               <input v-model="sudo" type="checkbox" role="switch" :disabled="busy || !canEdit || !credentialIds.length"/>
             </label>
             <label v-if="creating && managing" class="row admin">
@@ -348,14 +337,17 @@ function back() {
           </div>
           <p v-if="creating" class="hint">已启用 SSH 白名单（AllowUsers）时，自动加入新账号，保留原有规则。</p>
           <p v-if="requiresAdmin" class="field-error">禁止 root 登录前，需要为运维账号开启 sudo 和 su。</p>
-          <p v-if="initializing" class="hint">验证通过后，主机库将使用新账号和所选密钥登录。</p>
+          <p v-if="switchLogin" class="hint">全部所选公钥都会登记到服务器。验证登录成功后，主机只关联所选的 YubiKey，未选 YubiKey 时只关联第一把 SSH 密钥。</p>
           <p v-if="existingMode" class="hint">输入其他用户名可创建运维账号。</p>
           <p v-else-if="managing && host.username!=='root'" class="hint"><button type="button" class="restore" :disabled="busy" @click="resetForm">返回管理 {{ host.username }}</button></p>
           <p v-if="!existingMode && validLinuxUsername(username) && username!=='root' && !keyError && !loading && !keyOptions.length" class="hint">请先在密钥管理中登记用户名为 {{ username }} 的 SSH 密钥或 YubiKey。</p>
-          <Button v-if="creating && managing && directRoot" variant="ghost" :disabled="!canSubmit || username==='root' || !validLinuxUsername(username)" @click="enableSu">为已有账户启用 su</Button>
+          <template v-if="creating && managing && shellRoot">
+            <Button variant="ghost" :disabled="!canSubmit || username==='root' || !validLinuxUsername(username)" @click="enableSu">启用或更新 su 验证</Button>
+            <p class="hint">适用于已配置 TermDesk sudo 的账户。同时更新该账户的 sudo 验证脚本，保留已登记的密钥。</p>
+          </template>
         </section>
         <div v-if="existingMode">
-          <AccountAuthorizedKeys :session="sessionId" :username="host.username" :endpoint="host.username+'@'+host.address+':'+host.port" :visible="visible&&!securityState.locked" :refresh="keyRefresh" :permitted="shellRoot&&!permissionError" :checking="checkingPermission" :admin="adminState" :keys="availableKeys" :keys-loading="loading" @busy="busy=$event" @settled="recheckAfterApply"/>
+          <AccountAuthorizedKeys :temporary="host.id?.startsWith('quick-')" :session="sessionId" :username="host.username" :endpoint="host.username+'@'+host.address+':'+host.port" :visible="visible&&!securityState.locked" :refresh="keyRefresh" :permitted="shellRoot&&!permissionError" :checking="checkingPermission" :admin="adminState" :keys="availableKeys" :keys-loading="loading" @busy="busy=$event" @settled="recheckAfterApply"/>
         </div>
         <section v-if="editPort">
           <h3>SSH 端口</h3>

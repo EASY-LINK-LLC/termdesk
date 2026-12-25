@@ -1,8 +1,12 @@
-name: termdesk-ssh-lab
+name: opsdesk
+
+networks:
+  ssh: {}
 
 # The private cgroup namespace is remounted writable before systemd starts.
 x-lab: &lab
   pull_policy: never
+  networks: [ssh]
   cgroup: private
   cap_add: [NET_ADMIN, SYS_ADMIN]
   environment:

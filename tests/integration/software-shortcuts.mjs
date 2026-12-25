@@ -30,6 +30,10 @@ const listeners=new Set()
 const onEvent=event=>listeners.forEach(f=>f(event))
 window.sendLog=(token,text)=>onEvent({id:'second-session',type:'managed-log',token,text})
 window.reads=[]
+window.changeRoot=root=>{
+  window.shellRoot=root
+  onEvent({id:'fixture-session',type:'data',data:btoa(root?'\\r\\n# ':'\\r\\n$ '),bytes:4,prompt:true})
+}
 window.termdesk={vault:{available:async()=>false,list:async()=>[]},ssh:{
  initializationUsed:async()=>!!window.initialized,
  createAccount:async(id,request)=>{
@@ -40,11 +44,12 @@ window.termdesk={vault:{available:async()=>false,list:async()=>[]},ssh:{
  retryAccountKey:async(id,username,password)=>{
    if(password||username!=='devops')throw Error('不应再次提交密码')
    return {username,maintenance:true,sudo:false,credentialIds:[],port:22,keyStatus:'skipped',passwordSaved:true}
- }, isRootSession:async()=>true, terminalAccountRoot:async()=>true, rootLoginPolicy:async()=>'yes',
+ }, isRootSession:async()=>true, rootLoginPolicy:async()=>'yes',
  loginAccountAdminEnabled:async()=>false,listAuthorizedAccountKeys:async()=>({keys:[],revision:'a'.repeat(64)}),
  create:async()=>second?'second-session':'fixture-session',connect:async id=>onEvent({type:'state',id,state:'connected',message:''}),
- resize:async()=>{},close:async()=>{},history:async()=>[],onEvent:f=>{listeners.add(f);return ()=>listeners.delete(f)},
+ ack:()=>{},resize:async()=>{},close:async()=>{},history:async()=>[],onEvent:f=>{listeners.add(f);return ()=>listeners.delete(f)},
  operation:async(session,kind,input)=>{
+  if(kind==='terminalStatus')return {restricted:false,root:window.shellRoot??true}
   if(kind==='containers')return structuredClone(window.containers)
   if(kind==='dockerContainerAction'){
     window.containerActions.push(input)
@@ -59,7 +64,10 @@ window.termdesk={vault:{available:async()=>false,list:async()=>[]},ssh:{
     const following=!!input.token&&running
     if(following){
       window.activeLog=input.token
-      setTimeout(()=>window.sendLog(input.token,lines.join('\\n')),10)
+      setTimeout(()=>{
+        window.sendLog(input.token,lines.join('\\n'))
+        window.firstDockerLog=input.token
+      },10)
     }
     return {lines,following,running,restarts:2,exit:0}
   }
@@ -109,9 +117,10 @@ window.termdesk={vault:{available:async()=>false,list:async()=>[]},ssh:{
   if(kind==='tuningLimits')return {saved:[],soft:input.unit?'4096':'1024',hard:'1048576',target:input.unit||'devops',
     active:!!input.unit,pam:true,usePam:null,processes:[],processCount:0,version:'fixture'}
   if(kind==='applyTuning'){window.applied=input;return '操作完成'}
+  if(kind==='softwareRemove')return {command:"/usr/bin/apt-get remove 'supervisor'"}
   if(kind==='softwareInventory'){
     if(window.failRead)throw Error('读取安装状态失败')
-    return {manager:'apt',terminalRoot:second&&!window.readOnly,databases:structuredClone(window.databases),products:{docker:window.installed?{'docker.io':'26.0'}:{},supervisor:window.installed?{supervisor:'4.2'}:{},nginx:window.nginxInstalled?{nginx:'1.26'}:{},mysql:{},redis:{},postgresql:{}}}
+    return {manager:'apt',terminalRoot:window.shellRoot??(second&&!window.readOnly),databases:structuredClone(window.databases),products:{docker:window.installed?{'docker.io':'26.0'}:{},supervisor:window.installed?{supervisor:'4.2'}:{},nginx:window.nginxInstalled?{nginx:'1.26'}:{},mysql:{},redis:{},postgresql:{}}}
   }
   if(kind==='nginxOverview')return {state:'running',config:{path:'/etc/nginx/nginx.conf',directory:'/etc/nginx/conf.d',workers:'auto',sites:window.site?[{names:['shop.test'],listen:['443/tcp'],ssl:true,roots:['/srv/www'],proxies:[],file:window.site.path}]:[]}}
   if(kind==='nginxSiteWrite'){window.site=input;return {path:input.path}}
@@ -251,17 +260,26 @@ try {
   await button('返回运维工具').click()
   await panel.getByText('常用功能',{exact:true}).waitFor()
   await checkList()
+  await page.evaluate(()=>window.changeRoot(true))
+  await page.waitForTimeout(100)
+  await page.evaluate(()=>window.changeRoot(false))
+  await page.waitForTimeout(100)
   for(const installed of [true,false]){
     await page.evaluate(value=>window.installed=value,installed)
     for(const name of ['Docker','Supervisor']){
       await row(name).click()
-      await page.getByText('需要当前终端的 root 权限').waitFor()
+      await page.getByText('需要当前终端具备 root 权限').waitFor()
       if(name==='Docker')assert.equal(await button('生成配置').count(),0)
       if(installed){
         await panel.getByText(/^已安装 /).waitFor()
         if(name==='Docker')assert.equal(await button('重载').count(),0)
         if(name==='Supervisor'){
           assert(await button('重载').isDisabled())
+          await page.evaluate(()=>window.changeRoot(true))
+          await page.locator('.service-actions button.start:enabled').waitFor()
+          await page.evaluate(()=>window.changeRoot(false))
+          await page.getByText('需要当前终端具备 root 权限').waitFor()
+          assert(await button('启动').isDisabled())
           await button('生成配置').click()
           const dialog=page.getByRole('dialog',{name:'Supervisor 配置'})
           const first=dialog.getByRole('textbox',{name:'Supervisor 配置内容'})
@@ -412,9 +430,14 @@ try {
           await action('放弃修改').click()
           assert.equal(await other.evaluate(()=>window.remoteFile.text),updated)
           assert.equal(await other.evaluate(()=>window.reads.filter(k=>k==='serviceAction').length),1)
+          await action('卸载…').click()
+          await action('生成卸载命令').click()
+          await other.getByText("/usr/bin/apt-get remove 'supervisor'",{exact:true}).waitFor()
+          await action('复制命令').waitFor()
+          await other.getByRole('dialog',{name:'卸载 Supervisor'}).getByRole('button',{name:'关闭',exact:true}).click()
           await other.evaluate(()=>window.readOnly=true)
           await action('刷新服务状态').click()
-          await other.getByText('需要当前终端的 root 权限').waitFor()
+          await other.getByText('需要当前终端具备 root 权限').waitFor()
           assert(await action('启动 pingpong').isDisabled())
           await openFile.click()
           await other.getByRole('dialog',{name:'查看 Supervisor 配置'}).waitFor()
@@ -449,7 +472,10 @@ try {
           await other.getByLabel('日志行数',{exact:true}).click()
           await other.getByRole('option',{name:'最近 200 行'}).click()
           await other.waitForFunction(()=>window.logReads.at(-1).lines===200 && !!window.activeLog)
-          await other.waitForFunction(()=>document.querySelector('.process-log')?.textContent.includes('199ms'))
+          // The synchronous snapshot also ends in 199ms. Wait for the stream
+          // before appending or scrolling so its initial frame cannot replace either.
+          await other.waitForFunction(()=>window.activeLog && window.firstDockerLog===window.activeLog &&
+            document.querySelector('.process-log')?.textContent.includes('199ms'))
           await other.evaluate(()=>window.sendLog(window.activeLog,'\nnew docker output'))
           await other.waitForFunction(()=>document.querySelector('.process-log').textContent.endsWith('new docker output'))
           await other.waitForFunction(()=>{
@@ -578,7 +604,7 @@ try {
   for(const name of ['Nginx','MySQL','PostgreSQL','Redis']){
     await row(name).click()
     await page.locator('.ops-subpage .tool-header h2').filter({hasText:name}).waitFor()
-    await panel.getByText('需要当前终端的 root 权限').waitFor()
+    await panel.getByText('需要当前终端具备 root 权限').waitFor()
     if(name==='MySQL'){
       await panel.getByText('Docker 状态未知').waitFor()
       await page.evaluate(()=>window.databases={containers:{mysql:[],postgresql:[],redis:[{id:'3'.repeat(64),name:'fixture',state:'paused',managed:false,image:'redis'}]}})

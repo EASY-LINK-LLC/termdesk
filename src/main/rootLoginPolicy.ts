@@ -1,4 +1,4 @@
-import { isRootPolicy, validLinuxUsername, type RootPolicy } from '../shared/linuxAccount'
+import { ROOT_SESSION_REQUIRED, isRootPolicy, validLinuxUsername, type RootPolicy } from '../shared/linuxAccount'
 import type { TerminalRunner } from './linuxAccount'
 import rootScript from './ssh-root-policy.sh?raw'
 import allowScript from './ssh-allow-users.sh?raw'
@@ -8,7 +8,7 @@ async function loginPolicy(run:TerminalRunner, script:string, migratedPort?:numb
   if(migratedPort!==undefined && (!Number.isInteger(migratedPort)||migratedPort<20000||migratedPort>59999))throw new Error('无效的 SSH 端口')
   const {code,output}=await run('port='+(migratedPort??'')+'\n'+script+'\n'+updateScript,true)
   const errors:Record<number,string>={
-    20:'请先在当前终端取得 root 权限',
+    20:ROOT_SESSION_REQUIRED,
     31:'新账号身份已变化，请核对服务器上的本地账号和 UID',
     61:'请检查 SSH 主配置和当前连接信息',
     62:'SSH 配置或账号正在修改，请刷新后重试',

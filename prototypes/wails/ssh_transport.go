@@ -20,8 +20,6 @@ import (
 )
 
 type connection struct {
-	parent        *connection
-	route         string
 	hardwareLogin bool
 	sessionState
 	forward         *elevationAgent
@@ -68,11 +66,6 @@ func (s *service) closeSSH(id string) {
 		return
 	}
 	delete(s.sessions, id)
-	for childID, child := range s.sessions {
-		if child.parent == c {
-			s.closeSSH(childID)
-		}
-	}
 	c.cancel()
 	c.flow.Broadcast()
 	for _, t := range s.transfers {
@@ -106,13 +99,11 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 			return nil, invalid
 		}
 		id = uniqueID()
-		if len(p) > 2 && param(p, 2) == "" {
+		if len(p) > 2 || strings.HasPrefix(strings.TrimPrefix(str(h["id"]), "quick-"), "jump-") {
 			return nil, invalid
 		}
-		c, err := s.newSSH(w, id, h, mode, param(p, 2))
-		if err != nil {
-			return nil, err
-		}
+		ctx, cancel := context.WithCancel(s.ctx)
+		c := &connection{s: s, w: w, id: id, host: h, mode: mode, ctx: ctx, cancel: cancel}
 		c.flow = sync.NewCond(&s.mu)
 		c.cols, c.rows = 100, 30
 		c.input = make(chan []byte, 64)
@@ -124,8 +115,6 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 		return nil, errors.New("会话已结束")
 	}
 	switch ch {
-	case "ssh:prepare-jump":
-		return c.prepareJump()
 	case "ssh:connect":
 		if c.state != "" {
 			return nil, invalid
@@ -152,6 +141,9 @@ func (s *service) sshRequest(w int, ch string, p params) (any, error) {
 			go c.shell.WindowChange(rows, cols)
 		}
 	case "ssh:write":
+		if c.inputOwner != nil {
+			return nil, errors.New("正在执行运维操作，终端输入已暂停")
+		}
 		if c.state != "connected" || c.shell == nil || len(param(p, 1)) > 65536 {
 			return nil, invalid
 		}
@@ -228,9 +220,6 @@ func (c *connection) trust(address string, key ssh.PublicKey) error {
 	c.status("verifying", "正在校验服务器指纹")
 	if old != fp {
 		label := address
-		if c.parent != nil {
-			label = str(c.host["username"]) + "@" + sshAddress(str(c.host["address"]), number(c.host["port"])) + "（经 " + str(c.parent.host["name"]) + "）"
-		}
 		msg := "首次连接 " + label
 		detail := "服务器指纹：\n" + fp
 		accept := "信任并连接"
@@ -281,9 +270,6 @@ func (c *connection) connect(auth object) {
 	port := number(c.host["port"])
 	address := sshAddress(host, port)
 	endpoint := fmt.Sprintf("[%s]:%d", strings.ToLower(str(c.host["address"])), port)
-	if c.parent != nil {
-		endpoint += " via " + sshAddress(str(c.parent.host["address"]), number(c.parent.host["port"])) + " (" + c.route + ")"
-	}
 	var pinned []byte
 	var progress loginProgress
 	cfg := &ssh.ClientConfig{User: str(c.host["username"]), AuthCallback: progress.observe, HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
@@ -340,11 +326,7 @@ func (c *connection) connect(auth object) {
 	defer timer.Stop()
 	raw, err := c.dial(c.ctx, address)
 	if err != nil {
-		if c.parent != nil {
-			c.fail("上一跳无法连接目标，请检查目标地址、端口和 SSH TCP 转发权限")
-		} else {
-			c.fail(sshDialMessage(err))
-		}
+		c.fail(sshDialMessage(err))
 		return
 	}
 	defer raw.Close()
@@ -555,4 +537,8 @@ func (c *connection) sftp() (*sftp.Client, error) {
 		}()
 	}
 	return c.files, nil
+}
+
+func (c *connection) dial(ctx context.Context, address string) (net.Conn, error) {
+	return (&net.Dialer{KeepAlive: 15 * time.Second}).DialContext(ctx, "tcp", address)
 }

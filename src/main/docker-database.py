@@ -26,7 +26,7 @@ def write_config(path, text):
 
 def manage_database(product, action, config, container_id):
     if os.geteuid() != ROOT_UID or product not in ("mysql", "postgresql", "redis"):
-        raise SystemExit("请在 root 终端管理数据库容器")
+        raise SystemExit("请在当前终端切换到 root 后重试")
     os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
     os.umask(0o077)
     name = "termdesk-" + product

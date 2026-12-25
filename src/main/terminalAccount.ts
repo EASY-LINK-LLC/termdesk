@@ -1,51 +1,12 @@
 import accountKeysProgram from './account-keys.py?raw'
 import type { AccountKeySnapshot, AccountKeyChange } from '../shared/linuxAccount'
-import { createHash, randomUUID } from 'node:crypto'
-import type { Client, ClientChannel } from 'ssh2'
+import { createHash } from 'node:crypto'
+import type { Client } from 'ssh2'
 import { validLinuxUsername } from '../shared/linuxAccount'
 import { validAccountPublicKey, execute, installKeyCommand } from './linuxAccount'
 import { suSetup, sudoSetup } from './sudoSetup'
 import inheritAdminKeys from './inherit-admin-keys.sh?raw'
 import shellUid from './terminal-shell-uid.sh?raw'
-
-// A reply must be on its own line. The echoed printf command contains %s,
-// so even a terminal with local echo cannot satisfy the check.
-function terminalReply(channel: ClientChannel, command: string, timeout: number, signal?:AbortSignal, ready?:()=>void) {
-  signal?.throwIfAborted()
-  const tag = 'TD_' + randomUUID().replaceAll('-', '')
-  const reply = new RegExp('[\\r\\n]' + tag + ':(\\d{1,10})\\r?\\n')
-  return new Promise<number>((resolve, reject) => {
-    let tail = ''
-    const finish = (error?: Error, value?: number) => {
-      signal?.removeEventListener('abort',cancel)
-      clearTimeout(timer)
-      channel.off('data', data)
-      channel.off('close', closed)
-      channel.off('error', closed)
-      if (error) reject(error)
-      else resolve(value!)
-    }
-    const cancel = () => finish(new Error('账户操作已取消，请重新刷新'))
-    const closed = () => finish(new Error('终端已断开，请重新连接'))
-    const data = (chunk: Buffer) => {
-      const text = tail + chunk.toString('latin1')
-      const match = reply.exec(text)
-      if (match) finish(undefined, Number(match[1]))
-      else tail = text.slice(-100)
-    }
-    const timer = setTimeout(() => finish(new Error('未收到终端结果，请检查当前 Shell 后刷新')), timeout)
-    signal?.addEventListener('abort',cancel,{once:true})
-    channel.on('data', data)
-    channel.once('close', closed)
-    channel.once('error', closed)
-    // Configuration is placed on the input line. The administrator executes it
-    // at the foreground shell prompt.
-    channel.write(command.replace('__TD_REPLY__', tag), (err?: Error | null) => {
-      if (err) finish(err)
-      else if (!signal?.aborted) ready?.()
-    })
-  })
-}
 
 export async function foregroundShellUid(client: Client) {
   const {code,output} = await execute(client,'exec /bin/sh -s',Buffer.from(shellUid),128,5000)
@@ -54,10 +15,6 @@ export async function foregroundShellUid(client: Client) {
   if (code !== 0 || !/^(?:busy|[0-9]+)$/.test(output))
     throw new Error('无法确认当前终端的前台环境，请返回原主机的 Shell 后重试')
   return output
-}
-
-export async function terminalIsRoot(client: Client) {
-  return (await foregroundShellUid(client)) === '0'
 }
 
 // These root-managed records are readable by the SSH login user. The sudoers
@@ -171,37 +128,4 @@ fi
 ${steps && change!.remove.length ? 'if [ -e "$base" ]; then\n  [ "$(cat "$base/uid")" = "$uid" ] && [ "$(cat "$base/namespace")" = "$namespace" ] && [ -f "$base/signers" ] || exit 31\n'+steps('signers')+'\nfi' : ''}
 ${steps ? steps('apply') : ''}
 `
-}
-
-// The login user uploads public provisioning data. Root works on a bounded
-// private copy, verifies the exact bytes, and only then runs that copy.
-export async function withVerifiedTerminalScript<T>(client: Client, user: string, script: string, signal: AbortSignal, run:(command:string)=>Promise<T>) {
-  const digest = createHash('sha256').update(script).digest('hex')
-  const staged = await execute(client, `umask 077; f=$(mktemp /tmp/termdesk-account.XXXXXXXXXXXX) || exit 1; cat > "$f" && printf '%s' "$f" || { rm -f -- "$f"; exit 1; }`, Buffer.from(script))
-  const file = staged.output
-  if (staged.code !== 0 || !/^\/tmp\/termdesk-account\.[a-zA-Z0-9]{12}$/.test(file)) throw new Error('无法准备终端账户操作')
-  try {
-    signal.throwIfAborted()
-    const apply = [
-      'set -eu', 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin',
-      '[ "$(id -u)" = 0 ] || exit 20',
-      'work=$(mktemp /run/termdesk-account.XXXXXXXX)',
-      'trap "rm -f -- \\"$work\\"" EXIT',
-      `timeout 5 runuser -u "$1" -- head -c ${Buffer.byteLength(script)+1} ${file} > "$work"`,
-      `printf "%s  %s\\n" ${digest} "$work" | sha256sum -c --status || exit 31`,
-      '/bin/sh "$work"'
-    ].join('; ')
-    const loginArg = "'" + user.replaceAll("'", "'\\''") + "'"
-    const quotedApply = "'" + apply.replaceAll("'", "'\\''") + "'"
-    return await run(`/bin/sh -c ${quotedApply} sh ${loginArg}`)
-  } finally {
-    await execute(client, 'rm -f -- '+file, Buffer.alloc(0)).catch(() => {})
-  }
-}
-
-export function runTerminalAccountScript(client: Client, channel: ClientChannel, user: string, script: string, signal: AbortSignal, ready:()=>void, checkInput:()=>void) {
-  return withVerifiedTerminalScript(client,user,script,signal,command=>{
-    checkInput()
-    return terminalReply(channel, ` ${command}; printf '\\n__TD_REPLY__:%s\\n' "$?"`, 120000, signal, ready)
-  })
 }

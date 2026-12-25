@@ -14,7 +14,7 @@ import { createMoveBatcher, type PointerPosition } from './inputQueue'
 import { controlsTarget, independentSurface, mountControls, panelSelector } from './controlsWindow'
 
 const props = withDefaults(defineProps<{ embedded?:boolean; covered?:boolean; setupTarget?:HTMLElement|null; bridge?:RdpPrototypeApi; target?:{name:string;address:string;port:number;username:string;domain?:string}; visible?:boolean }>(),{embedded:false,visible:true})
-const emit=defineEmits<{state:[value:string];session:[id:string];close:[]}>()
+const emit=defineEmits<{state:[value:string];session:[id:string];close:[];reconnect:[];toolbarHidden:[]}>()
 const instanceId=useId(), elementId=(id:string)=>props.embedded?instanceId+'-'+id:id
 const api = props.bridge || window.rdpPrototype
 const state = shallowRef<PrototypeWorkspace>({ tabs: [], activeKey: '', formOpen: true, locked: false, info: null, notice: '' })
@@ -108,7 +108,7 @@ function revealToolbar() {
 function hideToolbarSoon() {
   clearTimeout(hideTimer)
   hideTimer = setTimeout(() => {
-    if (!pinned.value && !active.value?.diagnosticsVisible && !fullscreenTools()?.matches(':focus-within'))
+    if (!pinned.value && !props.covered && !active.value?.diagnosticsVisible && !fullscreenTools()?.matches(':hover, :focus-within'))
       toolbarOpen.value = false
   }, 450)
 }
@@ -130,11 +130,21 @@ const diagnosticRows = computed(() => {
   const rows: [string, string][] = [['平台', info?.platform || '—'], ['后端', info?.backend || '—'], ['绘制', info ? info.rendering === 'frames' ? 'Canvas RGBA 脏区（软件）' : '原生视图' : '—']]
   if (info?.versions) rows.push(...Object.entries(info.versions).map(([key, value]) => [key, value] as [string, string]))
   if (tab) {
-    const { nativeClipboard, clipboardActive, clipboardPause, clipboardProgress, desktopCursorChanged, ownedDesktop, rdpControlVersion, requestedDesktopScale, logicalSizeFallback, ...other } = tab.metrics
+    const { nativeClipboard, clipboardActive, clipboardPause, clipboardProgress, desktopCursorChanged, ownedDesktop, rdpControlVersion,
+      requestedDesktopScale, initialScaleAccepted, desktopWidth, desktopHeight, viewportWidth, viewportHeight,
+      requestedDesktopWidth, requestedDesktopHeight, remoteWidth, remoteHeight, pixelAligned,
+      displayUpdateAccepted, displayUpdateError, ...other } = tab.metrics
     rows.push(['状态', stateNames[tab.state]], ['远程地址', `${tab.host}:${tab.port}`])
     if (info?.platform === 'win32') {
       if (rdpControlVersion) rows.push(['RDP 控件', 'MsRdpClient' + rdpControlVersion])
-      if (requestedDesktopScale) rows.push(['请求桌面缩放', logicalSizeFallback ? '100%（本地放大）' : requestedDesktopScale + '%'])
+      if (requestedDesktopScale) rows.push(['请求桌面缩放', requestedDesktopScale + '%'])
+      if (initialScaleAccepted === false) rows.push(['初始缩放', '控件未接受'])
+      if (desktopWidth && desktopHeight) rows.push(['初始桌面', `${desktopWidth} × ${desktopHeight}`])
+      if (viewportWidth && viewportHeight) rows.push(['本地视口', `${viewportWidth} × ${viewportHeight}`])
+      if (remoteWidth && remoteHeight) rows.push(['远端回报', `${remoteWidth} × ${remoteHeight}`])
+      if (typeof pixelAligned === 'boolean') rows.push(['显示方式', (pixelAligned ? '1:1 原始像素' : '适应窗口') + (remoteWidth ? '' : '（按初始尺寸）')])
+      if (requestedDesktopWidth && requestedDesktopHeight) rows.push(['请求分辨率', `${requestedDesktopWidth} × ${requestedDesktopHeight}`])
+      if (typeof displayUpdateAccepted === 'boolean') rows.push(['分辨率更新', displayUpdateAccepted ? '控件已受理' : ('未受理 ' + (displayUpdateError || '')).trim()])
       rows.push(['桌面宿主', ownedDesktop === true ? '独立原生窗口' : '等待系统确认'])
       rows.push(['桌面指针', desktopCursorChanged === true ? '已检测到指针变化' : desktopCursorChanged === false ? '尚未检测到指针变化' : '等待鼠标移入远程桌面'])
       rows.push(['Windows 剪贴板', nativeClipboard === false ? '无法安全切换，已禁用' : clipboardActive ? '自动同步已开启' : clipboardPause ? '已暂停（' + clipboardPause + '）' : '已暂停'])
@@ -297,8 +307,14 @@ function toggleToolbar() {
     if (active.value?.toolbarVisible) return
   }
   model.toggleToolbar()
+  if (!active.value?.toolbarVisible) emit('toolbarHidden')
 }
-function toggleDiagnostics() { leaveViewport(); model.toggleDiagnostics() }
+function toggleDiagnostics() {
+  leaveViewport()
+  if (fullscreen.value && !active.value?.diagnosticsVisible) revealToolbar()
+  model.toggleDiagnostics()
+  if (fullscreen.value && !active.value?.diagnosticsVisible) hideToolbarSoon()
+}
 async function command(action: 'ctrl-alt-del' | 'fullscreen' | 'smartcard-on' | 'smartcard-off') {
   const tab = active.value
   if (!api || !tab?.id || !canCommand.value) return
@@ -458,7 +474,10 @@ function surfaceVisibility(value: boolean) {
     scheduleBounds()
   }
 }
-watch(()=>props.covered,invalidateBounds)
+watch(() => props.covered, covered => {
+  invalidateBounds()
+  if (!covered && fullscreen.value) hideToolbarSoon()
+})
 watch(()=>props.visible,surfaceVisibility,{flush:'sync'})
 watch(()=>props.setupTarget,target=>{if(!target&&!props.visible)form.password=''},{flush:'sync'})
 watch(()=>state.value.locked,value=>{if(value){form.password='';revealPassword.value=false;releaseAll()}})
@@ -467,7 +486,7 @@ async function windowsSecurity(id:string) {
   await syncBounds()
   if (active.value?.id === id && !props.covered && props.visible && canCommand.value) await command('ctrl-alt-del')
 }
-defineExpose({windowsSecurity,captureInputFocus,connect:async()=>{await model.loadInfo();await submitConnection()},openForm,showConnectionDetails:toggleDiagnostics,focusTerminal:()=>{if(active.value)focusViewport(active.value);return true},showSftpConnection:()=>{}})
+defineExpose({windowsSecurity,captureInputFocus,connect:async()=>{if(!state.value.info?.available)await model.loadInfo();await submitConnection()},openForm,showConnectionDetails:toggleDiagnostics,focusTerminal:()=>{if(active.value)focusViewport(active.value);return true},showSftpConnection:()=>{}})
 function unload() { form.password = ''; releaseAll(); model.dispose(); if(!props.embedded)clearTips() }
 onMounted(() => {
   observer = new ResizeObserver(scheduleBounds); for (const element of viewportElements.values()) observer.observe(element)
@@ -504,7 +523,7 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
       <div v-else-if="setupTarget&&active" class="file-empty-state" role="status">
         <Monitor v-if="active.state==='connecting'" class="rdp-state-icon" aria-hidden="true"/>
         <h2>{{stateNames[active.state]}}</h2><p v-if="active.message">{{active.message}}</p>
-        <Button v-if="active.state==='error'||active.state==='closed'" @click="openForm">重新连接</Button>
+        <Button v-if="active.state==='error'||active.state==='closed'" @click="emit('reconnect')">重新连接</Button>
         <Button variant="ghost" @click="emit('close')">取消</Button>
       </div>
       </Teleport>
@@ -519,13 +538,14 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
               <p v-if="tab.message">{{tab.message}}</p>
               <code v-if="tab.code && tab.state !== 'connecting'">{{tab.code}}</code>
               <Button v-if="loginOffer === tab.key && manualLogin !== tab.key" @click="manualLogin = tab.key">显示 Windows 登录界面</Button>
-              <div v-if="tab.state !== 'connecting'" class="rdp-state-actions"><Button @click="openForm"><RefreshCw/>{{embedded ? '重新连接' : '新建连接'}}</Button><Button @click="closeTab(tab.key)">关闭</Button></div>
+              <div v-if="tab.state !== 'connecting'" class="rdp-state-actions"><Button @click="embedded ? emit('reconnect') : openForm()"><RefreshCw/>{{embedded ? '重新连接' : '新建连接'}}</Button><Button @click="closeTab(tab.key)">关闭</Button></div>
             </div>
           </div>
           <Teleport :to="controlsRoot || 'body'" :disabled="!controlsRoot || state.activeKey !== tab.key">
           <div class="rdp-overlays" :class="{ 'is-floating': controlsRoot, 'is-fullscreen': fullscreen }">
             <button v-if="fullscreen && !pinned && !tab.diagnosticsVisible" v-observe-overlay type="button" class="rdp-reveal" aria-label="显示全屏工具栏" @pointerenter="revealToolbar" @pointerleave="hideToolbarSoon" @focus="releaseToTools(tab)" @click="releaseToTools(tab)"></button>
-            <nav v-observe-overlay v-if="fullscreen ? toolbarOpen : tab.toolbarVisible" @pointerenter="fullscreen && revealToolbar()" @pointerleave="fullscreen && hideToolbarSoon()" @focusout="fullscreen && hideToolbarSoon()" @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)" class="rdp-session-toolbar" aria-label="远程桌面工具栏" @pointerdown.capture="leaveViewport">
+            <template v-if="fullscreen ? toolbarOpen : tab.toolbarVisible">
+            <nav v-observe-overlay @pointerenter="fullscreen && revealToolbar()" @pointerleave="fullscreen && hideToolbarSoon()" @focusout="fullscreen && hideToolbarSoon()" @dragover="dragOver(tab, $event)" @drop="dropFiles(tab, $event)" class="rdp-session-toolbar" aria-label="远程桌面工具栏" @pointerdown.capture="leaveViewport">
               <span class="rdp-toolbar-address"><Monitor/>{{tab.host}}:{{tab.port}}</span><span class="rdp-toolbar-space"/><span class="rdp-fit-label"><Maximize/>适应窗口</span>
               <Button variant="ghost" :disabled="!canCommand" @click="command('ctrl-alt-del')"><Keyboard/>Ctrl + Alt + Del</Button><Button variant="ghost" :disabled="!canCommand" @click="command('fullscreen')"><Minimize v-if="fullscreen"/><Maximize v-else/>{{fullscreen ? '退出全屏' : '全屏'}}</Button>
               <Button v-if="state.info?.platform === 'darwin'" variant="ghost" class="rdp-smartcard"
@@ -539,6 +559,7 @@ onBeforeUnmount(() => { clearTimeout(hideTimer); disposed = true; form.password 
               <span v-if="tab.clipboardFiles.length && api?.startFileDrag && canUseClipboard(tab)" class="rdp-file-drag" draggable="true" title="拖到本机文件夹后才开始下载" @dragstart="startFileDrag(tab, $event)"><GripVertical/>拖到本机</span>
             </nav>
             <aside v-observe-overlay v-if="tab.diagnosticsVisible" :id="elementId('rdp-diagnostics')" class="rdp-diagnostics" aria-label="RDP 诊断" @pointerdown.capture="leaveViewport"><header><h2>诊断</h2><Button variant="ghost" size="icon-sm" aria-label="关闭诊断" @click="toggleDiagnostics"><X/></Button></header><dl><template v-for="([label, value], index) in diagnosticRows" :key="`${label}-${index}`"><dt>{{label}}</dt><dd>{{value}}</dd></template></dl><div v-if="tab.code" class="rdp-diagnostic-error"><strong>{{tab.code}}</strong><p>{{tab.message}}</p></div></aside>
+            </template>
           </div>
           </Teleport>
         </div>

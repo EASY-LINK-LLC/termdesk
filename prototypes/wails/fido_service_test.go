@@ -108,11 +108,6 @@ func TestServiceFIDO(t *testing.T) {
 		}
 		refs = append(refs, "fido:"+str(e["id"]))
 	}
-	device, _, _, _, err := ssh.ParseAuthorizedKey([]byte(str(stored[0]["publicKey"])))
-	if err != nil {
-		t.Fatal("fixture public key")
-	}
-	h.jumpPath(device, refs[0], pin)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

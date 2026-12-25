@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -21,7 +19,7 @@ func TestAccountTerminalResults(t *testing.T) {
 	}{
 		{"exists", 22, "账户已存在，请更换用户名", ""},
 		{"busy", 32, "服务器正在处理其他账户操作，请稍后重试", ""},
-		{"rootChanged", 20, "当前终端已退出 root，请重新提权并刷新", ""},
+		{"rootChanged", 20, "请在当前终端切换到 root 后重试", ""},
 		{"partial", 39, "", "keys"},
 		{"allowUsers", 0, "", "allowUsers"},
 		{"verify", 0, "", "verify"},
@@ -33,17 +31,16 @@ func TestAccountTerminalResults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &connection{s: &service{}, ctx: context.Background(), state: "connected"}
-			c.line = "root@fixture:/home/fixture# "
 			host := fixtureHost(22)
 			ids := []string{uniqueID(), uniqueID()}
-			if tc.name == "hardware" {
+			if tc.name == "hardware" || tc.name == "verify" {
 				ids = []string{"fido:" + strings.Repeat("a", 64), "fido:" + strings.Repeat("b", 64)}
 			}
 			input := object{"mode": "bind", "username": "devops", "credentialIds": ids, "port": 22, "sudo": true}
-			args := object{"action": "actions", "actionName": "ssh:create-account", "kind": "account", "params": []any{input}, "host": host, "verified": true}
+			args := object{"action": "actions", "actionName": "ssh:create-account", "kind": "account", "params": []any{input}, "host": host, "migrated": 22}
 			calls, saves := 0, 0
 			checks, logins, updates := 0, 0, 0
-			allow := false
+
 			configure := func(vm *goja.Runtime) error {
 				if err := c.actionVM(vm, c.ctx, 0, &job{}); err != nil {
 					return err
@@ -57,7 +54,7 @@ func TestAccountTerminalResults(t *testing.T) {
 							{"id": strings.TrimPrefix(ids[1], "fido:"), "username": "devops", "publicKey": "sk-ssh-ed25519@openssh.com Yg=="},
 						}}))
 					case vaultDoc:
-						if tc.name == "hardware" {
+						if tc.name == "hardware" || tc.name == "verify" {
 							return nil
 						}
 						return string(encode(object{"version": 1, "bindings": []any{}, "entries": []object{
@@ -88,7 +85,7 @@ func TestAccountTerminalResults(t *testing.T) {
 				})
 				vm.Set("accountLogin", func() loginResult {
 					logins++
-					if checks < 2 {
+					if checks < 1 || strings.HasPrefix(ids[0], "fido:") && checks < 2 {
 						t.Error("login started before both checks")
 					}
 					if logins == 1 && tc.name == "login" {
@@ -96,33 +93,19 @@ func TestAccountTerminalResults(t *testing.T) {
 					}
 					return loginOK
 				})
-				vm.Set("sessionRead", func(cmd, input string) string {
-					answer := "0"
-					if strings.Contains(cmd, "SSH_CONNECTION") {
-						answer = "192.0.2.1 44444 192.0.2.2 22"
+				return vm.Set("sessionRead", func(cmd, input string) string {
+					if cmd == "id -u" || strings.Contains(input, "parent=\"$PPID\"") {
+						return `{"code":0,"output":"0"}`
 					}
-					if strings.Contains(cmd, "mktemp") {
-						allow = strings.Contains(input, "policy=allowUsers")
+					if strings.HasPrefix(cmd, "printf") {
+						return `{"code":0,"output":"192.0.2.1 44444 192.0.2.2 22"}`
 					}
-					if cmd == "id -u" {
-						answer = "1000"
-					}
-					if strings.Contains(cmd, "mktemp") {
-						answer = "/tmp/termdesk-account.000000000000"
-					}
-					return string(encode(object{"code": 0, "output": answer}))
-				})
-				return vm.Set("sessionTerminal", func(cmd string, ms int, ready func(), step func(string) string) {
+					allow := strings.Contains(input, "policy=allowUsers")
 					if allow {
 						updates++
 					} else {
 						calls++
 					}
-					marker := regexp.MustCompile("TD_[a-f0-9]{32}").FindString(cmd)
-					if marker == "" {
-						t.Fatal("missing marker")
-					}
-					ready()
 					code := tc.code
 					if calls > 1 {
 						code = 0
@@ -134,8 +117,7 @@ func TestAccountTerminalResults(t *testing.T) {
 							code = 66
 						}
 					}
-					text := marker + "\r\n" + marker + "|" + output + "\r\n" + marker + "|" + marker + ":" + string(encode(code)) + "\r\n"
-					step(base64.StdEncoding.EncodeToString([]byte(text)))
+					return string(encode(object{"code": code, "output": output}))
 				})
 			}
 			raw, err := evaluate("sessionRules", args, configure)
@@ -291,15 +273,18 @@ func TestAccountPanelTransitions(t *testing.T) {
 		verified bool
 		want     string
 	}{
-		{"refresh", false, "请在当前终端切换到 root 后刷新"},
+		{"refresh", false, "请在当前终端切换到 root 后重试"},
 		{"alreadyInitialized", true, "此主机已执行过一键初始化，请使用对应的单独功能。"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := object{"mode": "maintenance", "oneClick": true, "username": "fixture", "rootPolicy": "yes", "sudo": false}
-			args := object{"action": "actions", "actionName": "ssh:create-account", "kind": "account", "params": []any{input}, "host": fixtureHost(22), "verified": tc.verified}
+			args := object{"action": "actions", "actionName": "ssh:create-account", "kind": "account", "params": []any{input}, "host": fixtureHost(22)}
 			_, err := evaluate("sessionRules", args, func(vm *goja.Runtime) error {
 				vm.Set("sessionStatus", func() string { return `{"state":"connected","revision":0}` })
 				return vm.Set("sessionRead", func(cmd, script string) string {
+					if !tc.verified {
+						return `{"code":0,"output":"1000"}`
+					}
 					if strings.HasPrefix(script, "action=claim\n") {
 						return `{"code":0,"output":"used"}`
 					}

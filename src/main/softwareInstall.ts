@@ -1,6 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
 import type { Client, ClientChannel } from 'ssh2'
-import { execute } from './linuxAccount'
 import { databaseCompose, isDockerDatabase, type DatabaseAction, type DockerDatabase } from '../shared/dockerDatabase'
 import databaseScript from './docker-database.py?raw'
 import officialSources from './official-software.py?raw'
@@ -50,7 +48,7 @@ export function officialInstallScript(plan:ReturnType<typeof reviewedInstall>) {
 
 // A direct root login can run the noninteractive package transaction without
 // typing into the user's PTY. The exec channel supplies the actual exit status.
-export function runRootInstall(client:Client, script:string, signal:AbortSignal, output:(text:string)=>void) {
+export function runRootInstall(client:Client, script:string, signal:AbortSignal, output:(text:string)=>void,label='软件安装') {
   signal.throwIfAborted()
   return new Promise<void>((resolve,reject)=>{
     let channel:ClientChannel|undefined, settled=false
@@ -66,13 +64,13 @@ export function runRootInstall(client:Client, script:string, signal:AbortSignal,
       finish(new Error(message))
       channel?.destroy()
     }
-    const cancel=()=>stop('安装回执中断，请刷新确认软件状态')
+    const cancel=()=>stop(label+'回执中断，请刷新确认状态')
     const disconnected=()=>finish(new Error('SSH 连接中断，请刷新确认软件状态'))
-    const timer=setTimeout(()=>stop('等待安装超时，请刷新确认软件状态'),30*60*1000)
+    const timer=setTimeout(()=>stop(label+'超时，请刷新确认状态'),30*60*1000)
     client.once('close',disconnected)
     signal.addEventListener('abort',cancel,{once:true})
     client.exec('exec /usr/bin/python3 -I -u - 2>&1',(error,stream)=>{
-      if(error){finish(new Error('SSH 服务器未能打开安装通道'));return}
+      if(error){finish(new Error('SSH 服务器未能打开'+label+'通道'));return}
       channel=stream
       stream.once('error',disconnected)
       if(settled){stream.destroy();return}
@@ -80,7 +78,7 @@ export function runRootInstall(client:Client, script:string, signal:AbortSignal,
       stream.on('data',(text:string)=>{if(!settled)output(text)})
       stream.stderr.resume()
       stream.once('close',(code:number|null)=>finish(code===0?undefined:new Error(
-        typeof code==='number'?'软件安装失败（退出码 '+code+'），请查看安装输出':'未收到安装退出状态，请刷新确认软件状态')))
+        typeof code==='number'?label+'失败（退出码 '+code+'）'+(label==='软件安装'?'，请查看安装输出':'，请刷新确认状态'):'未收到'+label+'退出状态，请刷新确认状态')))
       stream.end(script)
     })
   })
@@ -94,55 +92,6 @@ export function databaseActionScript(input:DatabaseAction) {
     throw new Error('请刷新后重新选择要移除的容器')
   const args=[input.product, input.action, config, input.action==='remove'?input.containerId:'']
   return databaseScript+'\nmanage_database(*'+JSON.stringify(args)+')\n'
-}
-
-export async function submitSoftwareScript(client:Client,script:string,submit:(command:string)=>Promise<void>) {
-  const bytes=Buffer.byteLength(script)
-  const hash=createHash('sha256').update(script).digest('hex')
-  const staged=await execute(client,'umask 077; f=$(mktemp /tmp/termdesk-software.XXXXXXXXXXXX) || exit 1; cat > "$f" && printf "%s" "$f" || { rm -f -- "$f"; exit 1; }',Buffer.from(script))
-  if(staged.code||!/^\/tmp\/termdesk-software\.[A-Za-z0-9]{12}$/.test(staged.output))throw new Error('无法准备软件操作脚本')
-  const file=staged.output
-  // Read once into memory and verify exactly those bytes before running with administrator privileges.
-  const loader=[
-    'import os,sys,hashlib,stat',
-    'p=sys.argv[1]',
-    'f=os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),"rb")',
-    'stat.S_ISREG(os.fstat(f.fileno()).st_mode) or sys.exit("安装程序不是普通文件")',
-    'b=f.read('+String(bytes+1)+')',
-    'f.close()', 'os.unlink(p)',
-    'hashlib.sha256(b).hexdigest()=="'+hash+'" or sys.exit("安装程序校验失败")',
-    'exec(compile(b,"<TermDesk>","exec"))'
-  ].join(';')
-  try{await submit("/usr/bin/python3 -I -c '"+loader+"' "+file)}
-  catch(e){await execute(client,'rm -f -- '+file,Buffer.alloc(0)).catch(()=>{});throw e}
-}
-
-export function waitForInstall(channel:ClientChannel,command:string,write:(line:string)=>void,signal:AbortSignal) {
-  signal.throwIfAborted()
-  const marker='TD_INSTALL_'+randomUUID().replaceAll('-','')
-  const shell=command+'; printf "\\n%s:%d\\n" '+marker+' "$?"'
-  const status=new RegExp('[\\r\\n]'+marker+':(\\d{1,3})\\r?\\n')
-  return new Promise<void>((resolve,reject)=>{
-    let tail=''
-    const finish=(error?:Error)=>{
-      clearTimeout(timer)
-      channel.off('data',read);channel.off('close',closed);channel.off('error',closed)
-      signal.removeEventListener('abort',closed)
-      if(error)reject(error);else resolve()
-    }
-    const closed=()=>finish(new Error('安装回执中断，请在终端核对安装结果'))
-    const read=(chunk:Buffer)=>{
-      const text=tail+chunk.toString('latin1')
-      const result=status.exec(text)
-      if(result){finish(result[1]==='0'?undefined:new Error('软件安装失败或容器操作未完成，请查看终端输出'));return}
-      tail=text.slice(-100)
-    }
-    const timer=setTimeout(closed,30*60*1000)
-    channel.on('data',read);channel.once('close',closed);channel.once('error',closed)
-    signal.addEventListener('abort',closed,{once:true})
-    try{write("/bin/sh -c '"+shell.replaceAll("'","'\\''")+"'")}
-    catch(e){finish(e instanceof Error?e:new Error('无法提交安装'))}
-  })
 }
 
 export const managedPackages: Record<SoftwareId,string> = {

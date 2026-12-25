@@ -78,6 +78,21 @@ function validateConfiguration(value:unknown):Configuration{
  minutes(config.lockMinutes);decoded(config.kdf.salt,16);validateSealed(config.wrappedKey,true)
  return config
 }
+type KeyRecord={kind:string;fingerprint?:string;username?:string}
+export function validKeyGroup(primary:unknown,others:unknown,entries:Map<string,KeyRecord>){
+ if(isFidoReference(primary))return validFidoAlternates(primary,others)
+ if(typeof primary!=='string'||!Array.isArray(others)||others.length>=entries.size)return false
+ const first=entries.get(primary)
+ if(first?.kind!=='key')return false
+ const fingerprints=new Set<string>()
+ for(const id of [primary,...others]){
+  const entry=entries.get(id)
+  if(isFidoReference(id)||entry?.kind!=='key'||!entry.fingerprint||fingerprints.has(entry.fingerprint)||
+     (others.length&&(!entry.username||entry.username!==first.username)))return false
+  fingerprints.add(entry.fingerprint)
+ }
+ return true
+}
 function validateLegacy(plain:string,file:string){
  if(Buffer.byteLength(plain)>MAX_PLAIN)throw Error()
  const data=JSON.parse(plain)
@@ -85,15 +100,15 @@ function validateLegacy(plain:string,file:string){
  if(basename(file).includes('credential')){
   if(!Array.isArray(data.bindings)||data.entries.length>256||data.bindings.length>5000)throw Error()
   const text=(value:unknown,max:number)=>typeof value==='string'&&value.length<=max
-  const ids=new Set<string>(),bound=new Set<string>()
+  const ids=new Map<string,KeyRecord>(),bound=new Set<string>()
   for(const entry of data.entries){
    if(!entry||!text(entry.id,64)||ids.has(entry.id)||!text(entry.name,120)||!['password','key'].includes(entry.kind)||!Number.isFinite(entry.created))throw Error()
    if(entry.revision!==undefined&&(!Number.isSafeInteger(entry.revision)||entry.revision<0))throw Error()
    if(entry.username!==undefined&&(!text(entry.username,256)||!entry.username.trim()))throw Error()
    if(entry.kind==='password'&&!text(entry.password,8192)||entry.kind==='key'&&(!text(entry.privateKey,1048576)||!text(entry.publicKey,16384)||!text(entry.fingerprint,128)||!text(entry.algorithm,128))||entry.passphrase!==undefined&&!text(entry.passphrase,8192))throw Error()
-   ids.add(entry.id)
+   ids.set(entry.id,entry)
   }
-  for(const binding of data.bindings){if(!binding||!text(binding.hostId,256)||binding.alternates!==undefined&&!validFidoAlternates(binding.credential,binding.alternates)||bound.has(binding.hostId)||!text(binding.endpoint,64)||(!ids.has(binding.credential)&&!isFidoReference(binding.credential))||!text(binding.name,256)||!text(binding.address,256))throw Error();bound.add(binding.hostId)}
+  for(const binding of data.bindings){if(!binding||!text(binding.hostId,256)||binding.alternates!==undefined&&!validKeyGroup(binding.credential,binding.alternates,ids)||bound.has(binding.hostId)||!text(binding.endpoint,64)||(!ids.has(binding.credential)&&!isFidoReference(binding.credential))||!text(binding.name,256)||!text(binding.address,256))throw Error();bound.add(binding.hostId)}
  }else parseSnippets(data.entries)
 }
 

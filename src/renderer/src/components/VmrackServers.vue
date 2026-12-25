@@ -2,12 +2,13 @@
 import {TooltipProvider} from 'reka-ui'
 import ActionTip from './ui/ActionTip.vue'
 import {computed,onMounted,onDeactivated,onBeforeUnmount,ref,watch} from 'vue'
-import {ArrowRight,KeyRound,Copy,Pencil,MapPin,Cloud,RotateCw,Trash2,Search,Plus,Check,ExternalLink} from '@lucide/vue'
+import {ArrowRight,KeyRound,Copy,Pencil,MapPin,Cloud,RotateCw,Trash2,Plus,Check,ExternalLink} from '@lucide/vue'
 import {vmrackDev,vmrackRegionLabel,type VmrackRegion,serverStates as labels,formatVmrackBalance,indexPlatformHosts,type VmrackAccounts,type VmrackAccountSummary,type VmrackServer} from '../../../shared/vmrack'
 import type {Host} from '../../../shared/model'
 import Button from './ui/Button.vue'
 import Dialog from './ui/Dialog.vue'
 import Select from './ui/Select.vue'
+import VmrackSearch from './VmrackSearch.vue'
 import Input from './ui/Input.vue'
 import VmrackVpsAddresses from './VmrackVpsAddresses.vue'
 import VmrackConsole from './VmrackConsole.vue'
@@ -233,34 +234,34 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
   <Button :disabled="busy||!api" @click="openSetup"><Plus aria-hidden="true"/>添加账号</Button>
 </header>
 <p v-if="error&&!profile" class="op-error" role="alert">{{error}}</p>
-<section v-if="!profile" class="vm-accounts" aria-labelledby="vm-accounts-title">
+<section v-if="!profile" class="saved-cards" aria-labelledby="vm-accounts-title">
   <h1 id="vm-accounts-title">已保存账号（{{accountList.length}}）</h1>
-  <ul v-if="accountList.length" class="vm-account-list">
-    <li v-for="{account,summary} in cards" :key="account.revision" class="vm-account-card">
-      <div class="vm-card-head">
-        <span class="vm-cloud"><Cloud aria-hidden="true"/></span>
-        <div class="vm-card-tools">
+  <ul v-if="accountList.length" class="saved-card-list">
+    <li v-for="{account,summary} in cards" :key="account.revision" class="vm-account-card saved-card">
+      <div class="saved-card-head">
+        <span class="saved-card-icon"><Cloud aria-hidden="true"/></span>
+        <div class="saved-card-tools">
           <Button size="sm" variant="ghost" :disabled="busy" @click="editAccount(account.revision)"><Pencil aria-hidden="true"/>编辑备注</Button>
           <ActionTip label="刷新邮箱和余额"><Button size="icon-sm" variant="ghost" :disabled="busy||summary?.loading" :aria-label="'刷新 '+account.account+' 的邮箱和余额'" @click="readCard(account.revision,cardEpoch,true)"><RotateCw/></Button></ActionTip>
         </div>
       </div>
       <h2 :title="account.alias||'VMRack 账号'">{{account.alias||'VMRack 账号'}}</h2>
       <code>{{account.maskedAccessKey}}</code>
-      <dl v-if="summary?.info" class="vm-card-info">
+      <dl v-if="summary?.info" class="saved-card-info">
         <dt>账号邮箱</dt><dd>{{summary.info.email||'未提供'}}</dd>
         <dt>可用余额</dt><dd title="上次保存的余额，点击卡片刷新按钮可更新">{{formatVmrackBalance(summary.info.balanceCents)}}</dd>
         <dt>上次更新时间</dt><dd><time v-if="summary.info.updatedAt" :datetime="summary.info.updatedAt">{{updateTimeFormat.format(new Date(summary.info.updatedAt))}}</time><span v-else>暂无记录</span></dd>
       </dl>
-      <div v-if="summary?.error" class="vm-card-status">
+      <div v-if="summary?.error" class="saved-card-status">
         <span class="op-error">{{summary.error}}</span>
         <Button size="sm" variant="ghost" :aria-label="'重新读取 '+account.account+' 的账号信息'" @click="readCard(account.revision,cardEpoch,true)">重试</Button>
       </div>
-      <p v-else-if="!summary?.info" class="vm-card-status" role="status">{{summary?.loading?'正在读取邮箱和余额…':'暂无已保存的邮箱和余额，点击刷新获取。'}}</p>
-      <div class="vm-card-actions">
+      <p v-else-if="!summary?.info" class="saved-card-status" role="status">{{summary?.loading?'正在读取邮箱和余额…':'暂无已保存的邮箱和余额，点击刷新获取。'}}</p>
+      <div class="saved-card-actions">
         <Button size="sm" variant="ghost" :disabled="busy" @click="showToken(account.revision)"><KeyRound aria-hidden="true"/>查看资源转移 Token</Button>
-        <Button size="sm" variant="ghost" class="vm-remove" :disabled="busy" @click="confirmRemoval(account.revision)"><Trash2 aria-hidden="true"/>移除账号</Button>
+        <Button size="sm" variant="ghost" class="saved-card-remove" :disabled="busy" @click="confirmRemoval(account.revision)"><Trash2 aria-hidden="true"/>移除账号</Button>
       </div>
-      <div class="vm-card-foot">
+      <div class="saved-card-foot">
         <span><MapPin aria-hidden="true"/>{{vmrackRegionLabel(account.region)}}</span>
         <button type="button" :disabled="busy" :aria-label="'进入 '+account.account+' 的控制台'" @click="selectAccount(account.revision)">进入控制台<ArrowRight aria-hidden="true"/></button>
       </div>
@@ -275,7 +276,10 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
 <p v-if="error" class="op-error" role="alert">{{error}}</p>
 <div v-if="busy&&!loaded" class="feature-empty" role="status">正在读取服务器…</div>
 <div v-else-if="loaded" class="vm-list">
-<div class="vm-filter"><label class="vm-search"><Search/><input v-model="query" aria-label="搜索服务器名称或公网 IP" placeholder="搜索服务器名称或公网 IP" autocorrect="off" autocapitalize="off" spellcheck="false"/></label><span>{{visible.length}} 台服务器</span></div>
+<div class="vm-filter">
+  <VmrackSearch v-model="query" placeholder="搜索服务器名称或公网 IP" clear-label="清空服务器搜索"/>
+  <span>{{visible.length}} 台服务器</span>
+</div>
 <div class="vm-table"><table><thead><tr><th class="tick"><input type="checkbox" aria-label="选择当前筛选结果" :indeterminate="some&&!all" :checked="all" :disabled="busy||!candidates.length" @change="toggleAll"/></th><th>服务器名称</th><th>公网 IP</th><th>镜像 ID</th><th>状态</th><th>本地主机库</th></tr></thead><tbody>
 <tr v-for="{server,added,selectable} in visible" :key="server.id" :class="{chosen:selectable&&chosen.has(server.id)}"><td class="tick"><input v-model="selection" type="checkbox" :aria-label="'选择 '+server.name" :value="server.id" :disabled="!selectable||busy" :title="added?'已加入主机库':!server.address?'没有可连接的公网 IP':''"/></td>
 <td><button type="button" class="vm-name" :aria-label="'查看服务器详情 '+server.name" :disabled="busy" @click="openDetails(server)"><HostSystemIcon/><strong :title="server.name">{{server.name}}</strong></button></td><td class="ip"><VmrackVpsAddresses :server="server" :query="query"/></td><td>{{server.imageId||'—'}}</td><td><span class="state"><i :class="{off:server.status!==1}"/>{{labels[server.status]??'状态未知'}}</span></td><td><span v-if="added" class="added"><Check/>{{added}}</span><span v-else class="subtle">未添加</span></td>
@@ -311,57 +315,24 @@ onBeforeUnmount(()=>{epoch++;clearCards();clearInfo();unlisten?.();secret.value=
 </TooltipProvider>
 </template>
 
+<style scoped src="./ui/consoleList.css"></style>
+<style scoped src="./ui/savedCards.css"></style>
 <style scoped>
 .vm-page{padding:26px 28px;overflow:auto;height:100%;color:var(--foreground);font-size:13px}
-.vm-actions,.vm-foot>div,.vm-name,.state,.added,.vm-help{display:flex;align-items:center;gap:8px}
-.vm-actions .button,.vm-foot .button{height:32px;padding:0 12px;font-size:12px}.vm-actions svg,.vm-foot svg{width:14px;height:14px}
+.vm-actions,.added,.vm-help{display:flex;align-items:center;gap:8px}
+.vm-actions .button{height:32px;padding:0 12px;font-size:12px}.vm-actions svg{width:14px;height:14px}
 .vm-page:not(.vm-account-page){padding:0;overflow:hidden}.vm-token{user-select:text;overflow-wrap:anywhere}
-.vm-card-tools{display:flex;align-items:center;gap:3px}.vm-card-tools svg{width:15px;height:15px}
-.vm-list{border:1px solid var(--toolbar-divider);border-radius:12px;overflow:hidden;background:var(--card)}
-.vm-filter{display:flex;align-items:center;justify-content:space-between;padding:14px 17px;color:var(--muted-foreground);font-size:12px}
-.vm-search{display:flex;align-items:center;gap:9px;padding:0 10px;height:32px;width:275px;border-radius:7px;background:var(--control-background)}
-.vm-search svg{width:15px;height:15px}.vm-search input{width:100%;background:transparent;color:var(--foreground);font:inherit;border:0;outline:0}
-.vm-list table{width:100%;border-collapse:collapse;table-layout:auto}.vm-list thead{background:var(--control-background)}
-.vm-list td,.vm-list th{text-align:left;padding:0 14px;font-size:13px;font-weight:400;height:56px;border-top:1px solid var(--toolbar-divider);white-space:nowrap}
-.vm-list th{height:35px;color:var(--muted-foreground);font-size:12px}
-.vm-list .tick{width:42px;padding-left:16px;padding-right:4px}
-.vm-list tr.chosen{background:color-mix(in srgb,var(--primary) 9%,var(--card))}
-.vm-name{gap:10px;color:var(--primary);max-width:100%;border-radius:4px}.vm-name:hover strong{text-decoration:underline}.vm-name:focus-visible{outline:2px solid var(--primary)}.vm-name strong{font-weight:550}.vm-name :deep(.system-icon){width:30px;height:30px;border-radius:8px}.vm-name :deep(img){width:19px;height:19px}
 .ip{font-family:'Source Code Pro',ui-monospace,monospace;font-variant-numeric:tabular-nums}
-.state{gap:7px}.state i{width:6px;height:6px;background:var(--success);border-radius:50%}.state i.off{background:var(--muted-foreground)}.subtle,.added{color:var(--muted-foreground)}.added svg{width:14px;height:14px}
-.vm-foot{display:flex;align-items:center;justify-content:space-between;gap:15px;padding:14px 16px;border-top:1px solid var(--toolbar-divider);font-size:12px}.vm-foot b{font-weight:600}.vm-foot label{color:var(--muted-foreground)}.vm-foot :deep(.termdesk-select-trigger){width:112px;height:32px;font-size:12px}
+.subtle,.added{color:var(--muted-foreground)}.added svg{width:14px;height:14px}
+
 .vm-help{font-size:12px;line-height:18px;color:var(--primary)}.vm-help svg{width:13px;height:13px}.vm-form{gap:16px}
 .op-error{white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh;overflow:auto}
-.vm-table{overflow:auto}.vm-page{min-width:0;flex:1}
+.vm-page{min-width:0;flex:1}
 .tick input{width:15px;height:15px;accent-color:var(--primary);vertical-align:middle}
-.vm-empty{padding:18px;text-align:center;color:var(--muted-foreground)}
+
 .vm-account-page{display:flex;flex-direction:column;padding:0;min-height:0;overflow:hidden}
 .vm-account-page>.op-error{margin:12px 22px 0}
-.vm-accounts{flex:1;overflow:auto;padding:16px 22px 22px}
-.vm-accounts h1{margin:0 0 12px;font-size:13px;font-weight:500;line-height:20px;color:var(--muted-foreground)}
-.vm-account-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:14px;list-style:none;margin:0;padding:0}
-.vm-account-card{min-width:0;border:1px solid var(--toolbar-divider);border-radius:12px;background:var(--card);padding:16px 20px 10px}
-.vm-card-head,.vm-card-foot{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.vm-card-head{align-items:flex-start}
-.vm-card-head .button{color:var(--muted-foreground)}
-.vm-cloud{display:grid;place-items:center;width:46px;height:46px;border-radius:10px;color:var(--primary);background:color-mix(in srgb,var(--primary) 14%,var(--card))}
-.vm-cloud svg{width:24px;height:24px}
-.vm-account-card h2{margin:12px 0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:17px;line-height:24px;font-weight:600}
-.vm-account-card code{font:13px/20px 'Source Code Pro',ui-monospace,monospace;color:var(--muted-foreground)}
-.vm-card-info,.vm-card-status{margin:12px 0 0;min-height:40px;font-size:13px;line-height:18px}
-.vm-card-info{display:grid;grid-template-columns:auto minmax(0,1fr);align-content:center;gap:4px 12px}
-.vm-card-info dt,.vm-card-status{color:var(--muted-foreground)}.vm-card-info dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-.vm-card-status{display:flex;align-items:center;justify-content:space-between;gap:8px}.vm-card-status .op-error{color:var(--destructive)}
-.vm-card-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:12px}
-.vm-card-actions .button{padding-inline:6px;font-size:12px}.vm-card-actions svg{width:14px;height:14px}
-.vm-card-actions .vm-remove{color:var(--destructive)}
-.vm-card-foot{border-top:1px solid var(--toolbar-divider);margin-top:8px;padding-top:4px}
-.vm-card-foot span,.vm-card-foot button{display:inline-flex;align-items:center;gap:6px;font-size:13px}
-.vm-card-foot span{color:var(--muted-foreground)}
-.vm-card-foot button{min-height:34px;color:var(--primary);border-radius:5px}
-.vm-card-foot button:hover{ text-decoration:underline }
-.vm-card-foot svg{width:14px;height:14px}
 .vm-back.button{margin:0 0 8px;padding-left:0;color:var(--muted-foreground)}.vm-back svg{width:14px;height:14px}
-.vm-name strong{max-width:30ch;overflow:hidden;text-overflow:ellipsis}.vm-help{align-self:flex-start}
-.vm-foot{flex-wrap:wrap}
+.vm-help{align-self:flex-start}
+
 </style>

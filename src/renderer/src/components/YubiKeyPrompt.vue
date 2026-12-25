@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { Fingerprint, KeyRound, X } from '@lucide/vue'
 import { keyRoles, type PivChoice, type YubiKeyPromptEvent, type YubiKeyRole } from '../../../shared/security'
 import Button from './ui/Button.vue'
+import Input from './ui/Input.vue'
+import type { FidoDevice, FidoAction } from '../../../shared/fido'
 import FidoCredentialForm from './FidoCredentialForm.vue'
 import { securityState } from '../security'
 import { notify } from '../tips'
@@ -21,15 +23,19 @@ const instructions: Record<YubiKeyRole,string> = {
   'backup-file': '请插入一把与此备份配对的 YubiKey。',
 }
 const state = ref<{
-  id: string; stage: 'insert' | 'choose' | 'connecting' | 'reading' | 'touch' | 'failed' | 'rdp-public'
-  action?:'read'|'create'
+  id: string; stage: 'insert' | 'choose' | 'connecting' | 'reading' | 'login-pin' | 'touch' | 'failed' | 'rdp-public'
+  action?:FidoAction
+  devices?:FidoDevice[]
   login?:string
+  loginTarget?:string
+  keyName?:string
   serials?:number[]
-  role:YubiKeyRole; message:string; removalSerial?:number; elevationTarget?:string; choices?:PivChoice[]; selected?:number
+  role:YubiKeyRole|'piv'; message:string; removalSerial?:number; elevationTarget?:string; choices?:PivChoice[]; selected?:number
 }>()
-const titles = {insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败','rdp-public':'等待客户端发送 SSH 公钥'}
+const titles = {'login-pin':'输入 FIDO2 PIN',insert:'等待插入 YubiKey',choose:'选择 YubiKey',connecting:'正在连接 YubiKey',reading:'正在读取 YubiKey',touch:'等待 YubiKey 确认',failed:'YubiKey 操作失败','rdp-public':'等待客户端发送 SSH 公钥'}
 const title = computed(() => {
   const current=state.value
+  if(current?.role==='piv'&&current.stage==='touch')return '请触摸 YubiKey'
   if(current?.stage==='choose'&&current.login)return current.elevationTarget?'授权本次提权':'授权 SSH 登录'
   if(current?.stage==='choose'&&current.role==='fido')return current.action==='create'?'新增 FIDO2 SSH 密钥':'读取 YubiKey 凭据'
   return titles[current?.stage??'insert']
@@ -46,9 +52,13 @@ function choiceLabel(key: PivChoice) {
 const container = shallowRef<HTMLElement>()
 const dialog = ref<HTMLDialogElement>()
 const cancelling = ref(false)
+const loginPin=ref('')
+const submitting=ref(false)
 let unsubscribe: (() => void) | undefined
 
 function clear() {
+  loginPin.value=''
+  submitting.value=false
   dialog.value?.close()
   state.value = undefined
   cancelling.value = false
@@ -59,13 +69,19 @@ async function receive(event: YubiKeyPromptEvent) {
     notify('YubiKey 正在准备', 'info', host, event.until)
     return
   }
-  if (event.stage === 'insert') {
+  if (event.stage === 'insert' || event.stage === 'piv-touch') {
+    if (event.stage === 'piv-touch' && (props.blocked || securityState.locked)) return
     clear()
     // Keep the top layer inside the active focus trap, including the lock screen.
     container.value = document.querySelector<HTMLElement>('.security-gate')
       ?? Array.from(document.querySelectorAll<HTMLElement>('.dialog-content[data-state="open"]')).at(-1)
       ?? document.body
-    state.value = { id: event.id, role:event.role, stage: 'insert', message: instructions[event.role], removalSerial:event.removalSerial, elevationTarget:event.elevationTarget }
+    if (event.stage === 'piv-touch') {
+      const action = { csr:'签署证书申请', renew:'续期自签证书', selfsign:'生成自签证书' }[event.operation]
+      state.value = { id:event.id, role:'piv', stage:'touch', message:`槽位 ${event.slot} · ${action}\n指示灯闪烁时，请触摸钥匙上的金属触点。` }
+    } else {
+      state.value = { id: event.id, role:event.role, stage: 'insert', loginTarget:event.loginTarget, keyName:event.keyName, message: instructions[event.role], removalSerial:event.removalSerial, elevationTarget:event.elevationTarget }
+    }
     await nextTick()
     const prompt = dialog.value
     if (state.value?.id === event.id && prompt && !prompt.open) {
@@ -85,12 +101,21 @@ async function receive(event: YubiKeyPromptEvent) {
     }
     cancelling.value = false
     state.value = { id: event.id, role:state.value.role, stage: 'failed', message: event.message }
+  } else if (event.stage === 'login-pin') {
+    if(!state.value.loginTarget)return
+    state.value.stage='login-pin'
+    state.value.message=''
+    loginPin.value=''
+    submitting.value=false
+    await nextTick()
+    dialog.value?.querySelector<HTMLInputElement>('.login-pin input')?.focus()
   } else if (event.stage === 'fido-devices') {
     if(state.value.role!=='fido'||!['insert','connecting','choose','touch'].includes(state.value.stage))return
     state.value.stage='choose'
     state.value.action=event.action
     state.value.login=event.login
     state.value.serials=event.serials
+    state.value.devices=event.devices
     state.value.message=event.login&&!state.value.elevationTarget?'正在授权 '+event.login:''
   } else if (event.stage === 'fido') {
     if(state.value.role!=='fido'||state.value.stage==='failed')return
@@ -98,13 +123,14 @@ async function receive(event: YubiKeyPromptEvent) {
     if(state.value.serials&&event.phase!=='reading')return
     state.value.stage=event.phase==='waiting'?'insert':event.phase
     if(event.phase==='rdp-public'){
-      state.value.message='请在两分钟内到发起远程桌面连接的电脑上确认授权并输入 PIN。若未弹窗，请在远程桌面工具栏点击「发送公钥」。本次仅接收公钥。'
+      state.value.message='请保持 Mac 上的当前远程桌面标签在前台，并在两分钟内确认授权、输入 PIN。若未弹窗，请取消后重新点击「读取钥匙」。'
       return
     }
     state.value.message=event.phase==='waiting'?instructions.fido:event.phase==='connecting'
       ?'已检测到 YubiKey，正在连接 FIDO2 接口。':'正在读取 FIDO2 凭据，请保持钥匙连接。'
   } else if (event.stage === 'devices') {
     const current=state.value
+    if(current.role==='piv')return
     current.choices=event.choices
     current.selected=event.selected
     if (!event.choices.length) {
@@ -126,6 +152,26 @@ async function receive(event: YubiKeyPromptEvent) {
     state.value.message = state.value.selected ? '请触摸序列号为 '+state.value.selected+' 的 YubiKey。' : '已识别 YubiKey，请触摸钥匙上的金属触点。'
   }
 }
+async function submitLoginPin(){
+  const current=state.value
+  if(current?.stage!=='login-pin'||cancelling.value||submitting.value||!loginPin.value)return
+  if(new TextEncoder().encode(loginPin.value).length>63){
+    notify('PIN 不能超过 63 字节','error',dialog.value)
+    return
+  }
+  submitting.value=true
+  const pin=loginPin.value
+  loginPin.value=''
+  try{
+    await window.termdesk!.security!.submitLoginPin(current.id,pin)
+    if(state.value===current&&current.stage==='login-pin'){
+      current.stage='connecting'
+      current.message='正在验证 YubiKey'
+    }
+  }catch{
+    if(state.value===current&&!cancelling.value)notify('无法提交 PIN，请重试','error',dialog.value)
+  }finally{if(state.value===current)submitting.value=false}
+}
 async function selectDevice(serial:number) {
   const current=state.value
   if(!current || cancelling.value || current.selected===serial)return
@@ -136,6 +182,7 @@ async function dismiss() {
   const active = state.value
   if (!active || cancelling.value) return
   if (active.stage === 'failed') { clear(); return }
+  loginPin.value=''
   cancelling.value = true
   try { await window.termdesk!.security!.cancelOperation(active.id) }
   catch {
@@ -149,6 +196,7 @@ function keydown(event: KeyboardEvent) {
   if (!dialog.value?.open) return
   if (event.shiftKey && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'l') return
   event.stopImmediatePropagation()
+  if (event.key === 'Enter' && event.repeat && state.value?.role === 'fido') event.preventDefault()
   if (event.key === 'Escape') { event.preventDefault(); void dismiss() }
   if (event.key === 'Tab') {
     event.preventDefault()
@@ -189,9 +237,14 @@ onBeforeUnmount(() => {
       <p v-if="state.role==='original'">验证已配对钥匙</p>
       <p v-if="state.role==='new-primary' || state.role==='new-backup'">读取新钥匙</p>
       <p v-if="state.removalSerial">将移除序列号为 {{ state.removalSerial }} 的钥匙</p>
+      <p v-if="state.loginTarget">{{ state.keyName }} · {{ state.loginTarget }}</p>
+      <form v-if="state.stage==='login-pin'&&!cancelling" class="login-pin" @submit.prevent="submitLoginPin">
+        <Input v-model="loginPin" label="FIDO2 PIN" placeholder="FIDO2 PIN" type="password" autocomplete="off" maxlength="63" :disabled="submitting"/>
+        <Button type="submit" variant="primary" :disabled="submitting||!loginPin">确认</Button>
+      </form>
       <p v-if="state.elevationTarget">提权验证 · {{ state.elevationTarget }}</p>
-      <p v-if="cancelling || state.message" id="key-prompt-message" :class="{failed: state.stage === 'failed'}" role="status">{{ cancelling ? '正在取消…' : state.message }}</p>
-      <FidoCredentialForm v-if="state.stage==='choose' && state.action && state.serials && !cancelling" :key="state.id" :prompt-id="state.id" :action="state.action" :login="Boolean(state.login)" :serials="state.serials" @cancel="dismiss"/>
+      <p v-if="cancelling || state.message" id="key-prompt-message" :class="{failed: state.stage === 'failed', 'piv-message': state.role==='piv'}" role="status">{{ cancelling ? '正在取消…' : state.message }}</p>
+      <FidoCredentialForm v-if="state.stage==='choose' && state.action && state.serials && !cancelling" :key="state.id" :prompt-id="state.id" :action="state.action" :login="Boolean(state.login)" :serials="state.serials" :devices="state.devices" @cancel="dismiss"/>
       <Button v-if="alternatives.length===1" :key="alternatives[0].serial" class="device-choice alternate" size="sm" :disabled="cancelling" @click="selectDevice(alternatives[0].serial)">
         {{ choiceLabel(alternatives[0]) }}
       </Button>
@@ -206,12 +259,14 @@ onBeforeUnmount(() => {
   color:var(--foreground); font-family:var(--font-ui); text-align:center; box-shadow:0 18px 56px var(--overlay);
   pointer-events:auto; -webkit-app-region:no-drag;
 }
+.login-pin { display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;margin-top:16px;align-items:center; }
 .key-prompt::backdrop { background:var(--overlay); }
 .key-prompt:focus { outline:none; }
 .key-prompt h2 { margin:0; padding:0 28px; font-size:21px; line-height:29px; }
 .key-prompt .key-close { position:absolute; right:12px; top:12px; }
 .key-prompt p { margin:12px 0 0; font-size:14px; line-height:1.6; color:var(--muted-foreground); overflow-wrap:anywhere; }
 .key-prompt p.failed { color:var(--destructive); }
+.key-prompt p.piv-message { white-space:pre-line; color:var(--foreground); }
 .key-prompt.fido-prompt { width:min(440px,calc(100vw - 32px)); border-radius:16px; text-align:left; padding:clamp(16px,4vw,24px); overflow:auto; }
 .fido-prompt h2 { display:flex; align-items:center; gap:12px; font-size:18px; line-height:1.4; padding:0 32px 0 0; }
 .fido-mark { display:grid; place-items:center; width:36px; height:36px; flex:none; border-radius:11px; color:var(--primary); background:var(--primary-soft); }
