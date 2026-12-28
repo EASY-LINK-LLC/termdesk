@@ -23,6 +23,7 @@
     "../tests/**/*.ts",
     "../prototypes/rdp/renderer/model.ts",
     "../prototypes/rdp/renderer/frames.ts",
+    "../src/renderer/src/apiRequest.ts",
     "../src/renderer/src/quickConnect.ts",
     "../src/renderer/src/connectionSetup.ts",
     "../src/renderer/src/rdpConnection.ts",

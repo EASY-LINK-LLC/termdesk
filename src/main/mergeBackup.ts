@@ -3,6 +3,9 @@ import { createRequire } from 'node:module'
 import { createEmptyWorkspace, parseWorkspace } from '../shared/model'
 import { groupRows, type HostGroup } from '../shared/hostGroups'
 import { parseSnippets } from '../shared/snippets'
+import { apiVariablesDocument } from './apiVariables'
+import { apiDocument, readApiLibrary } from './apiLibrary'
+import { readSources, sourcesDocument } from './dataSources/profiles'
 import { readTeamProfiles, teamDocument, workspaceKey } from './team/profiles'
 import { readVmrackRecord, vmrackAccountKey, vmrackDocument } from './vmrack'
 import { credentialEndpoint } from './hostEndpoint'
@@ -217,6 +220,17 @@ export function mergeBackupDocument(name:FileName, local:string|undefined, incom
       const merged=JSON.stringify({version:1,systems})
       parseHostSystems(Buffer.from(merged))
       return merged
+    }
+    case apiVariablesDocument: return local ?? '[]'
+    case apiDocument: {
+      const target=readApiLibrary(local), source=readApiLibrary(incoming)
+      target.groups=[...new Set([...target.groups,...source.groups])]
+      target.saved=appendMissing(target.saved,source.saved,row=>row.id)
+      return JSON.stringify(target)
+    }
+    case sourcesDocument: {
+      const items=appendMissing(readSources(local),readSources(incoming),row=>row.id)
+      return JSON.stringify({version:1,items})
     }
     case teamDocument: {
       const target=readTeamProfiles(local)

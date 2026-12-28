@@ -13,7 +13,11 @@ import type { SnippetApi } from './snippets'
 import type { SecurityApi } from './security'
 import type { HostSystemsApi } from './hostSystems'
 export interface WorkspaceSnapshot { imported?:boolean; revision:number; data:Workspace|null }
-export interface DesktopApi { pivCard?:import("./pivCard").PivCard; team?:import('./team').TeamApi; terminalSettings?: {read():string|null;write(value:string):boolean}; vmrack?:import("./vmrack").VmrackApi; serial?:SerialApi; fido?:import("./fido").FidoApi; rdp?:import('./rdp').RdpApi; window?:WindowApi; snippets?:SnippetApi; security?:SecurityApi; hostSystems?:HostSystemsApi; vault:VaultApi; files: FileApi; ssh: SshApi; load(): Promise<Workspace | null>; snapshot():Promise<WorkspaceSnapshot>; onWorkspaceChange(callback:(snapshot:WorkspaceSnapshot)=>void):()=>void; onVaultChange(callback:()=>void):()=>void; save(data:Workspace,base:Workspace):Promise<WorkspaceSnapshot> }
+export interface DesktopApi {
+  apiClient?: import('./apiClient').ApiClient
+  toolbox?: import('./toolbox').ToolboxApi
+  dataSources?: import('./dataSources').DataSourcesApi
+  pivCard?:import("./pivCard").PivCard; team?:import('./team').TeamApi; terminalSettings?: {read():string|null;write(value:string):boolean}; vmrack?:import("./vmrack").VmrackApi; serial?:SerialApi; fido?:import("./fido").FidoApi; rdp?:import('./rdp').RdpApi; window?:WindowApi; snippets?:SnippetApi; security?:SecurityApi; hostSystems?:HostSystemsApi; vault:VaultApi; files: FileApi; ssh: SshApi; load(): Promise<Workspace | null>; snapshot():Promise<WorkspaceSnapshot>; onWorkspaceChange(callback:(snapshot:WorkspaceSnapshot)=>void):()=>void; onVaultChange(callback:()=>void):()=>void; save(data:Workspace,base:Workspace):Promise<WorkspaceSnapshot> }
 export function parseWorkspace(value: unknown): Workspace {
   if (!value || typeof value !== 'object') throw new Error('配置格式无效')
   const data = value as Workspace

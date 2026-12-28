@@ -45,6 +45,9 @@ import { Vault } from './vault'
 import { takeVaultPrivateKey } from './vaultInput'
 import { SecureNative, workspaceChanged, validPair, type HardwareKey, type PivPrompt } from './secureNative'
 import { WorkspaceDatabase } from './workspaceDatabase'
+import { ApiSession } from './apiClient'
+import { ToolSession } from './toolbox'
+import { DataSources } from './dataSources'
 import { SecurityManager } from './security'
 import { maxWorkspaceKeys, validKeyName, taskLabels, YUBIKEY_ERROR_PRESENTED, type YubiKeyPromptEvent, type YubiKeyRole, type SecurityTask, type SecurityState } from '../shared/security'
 import { Snippets } from './snippets'
@@ -62,6 +65,9 @@ app.setName('TermDesk')
 if(process.platform==='win32')configureWindowsDisplay(app,process.env.SESSIONNAME)
 const MAX_WINDOWS=8,MAX_PROCESS_SESSIONS=128
 interface WindowContext {
+ apiClient:ApiSession
+ toolbox:ToolSession
+ dataSources:DataSources
  window:BrowserWindow; team:TeamWorkspace; rdp:RdpRuntime; rdpPorts:RdpPortSettings; serial:SerialSessions; selectionEpoch:number; rendererObstructed:boolean; modalDepth:number; sessions:SshSessions; files:FileService; finderDrag?:FinderDragController; keyFiles:Map<string,Buffer>; sessionIds:Set<string>; revision:number; windowTransitioning:boolean; bootstrap:WindowBootstrap
 }
 const signedSessions=new Set<string>()
@@ -149,7 +155,7 @@ function stopTeam(context:WindowContext){
  void exit.finally(()=>cleanupTasks.delete(exit))
 }
 function cancelSecurityRequests(){
- for(const context of contexts.values())stopTeam(context)
+ for(const context of contexts.values()){context.apiClient.dispose();context.toolbox.dispose();context.dataSources.disconnect();stopTeam(context)}
  cardReferences=new WeakMap()
  platformAccess.abort();platformAccess=new AbortController()
  securityOwner?.fidoAbort?.abort();securityOwner=undefined
@@ -226,7 +232,7 @@ function guardedHandle(channel:string,listener:(event:Electron.IpcMainInvokeEven
   try{
    const result=await listener(event,...args)
    if(request?.cancelled)throw new Error('YubiKey 验证已取消')
-   if(epochBoundChannels.has(channel))requireCurrent(context,revision,accessRevision)
+   if(epochBoundChannels.has(channel)||channel.startsWith('sources:')||channel.startsWith('api:')||channel.startsWith('tools:'))requireCurrent(context,revision,accessRevision)
    if(vaultMutations.has(channel))notifyVaultChanged(context)
    if(request?.promptId)sendKeyPrompt(request,{id:request.promptId,stage:'closed'})
    return result
@@ -475,7 +481,16 @@ function createServices(owner:()=>WindowContext,window:BrowserWindow,revision:nu
  const team=new TeamWorkspace(window,event=>{
    if(current(owner(),revision)&&!security.status().locked)window.webContents.send('team:event',event)
  },()=>vault,new TeamProfiles(security),(entry,target,signal)=>teamHardwareLogin(owner(),revision,entry,target,signal))
- return{sessions,files,finderDrag,rdp,rdpPorts,serial,team}
+ const dataSources=new DataSources(security,id=>{
+   if(current(owner(),revision)&&!security.status().locked)window.webContents.send('sources:closed',id)
+ })
+ const toolbox=new ToolSession(update=>{
+   if(current(owner(),revision)&&!security.status().locked)window.webContents.send('tools:socket',update)
+ })
+ const apiClient=new ApiSession(security,message=>{
+   if(current(owner(),revision)&&!security.status().locked)window.webContents.send('api:grpc-message',message)
+ })
+ return{sessions,files,finderDrag,rdp,rdpPorts,serial,team,dataSources,toolbox,apiClient}
 }
 function cancelWindowSecurity(context:WindowContext){
  context.selectionEpoch++
@@ -492,6 +507,9 @@ function clearResources(context:WindowContext){
  const {files,sessions,keyFiles,sessionIds}=context
  context.rdpPorts.dispose()
  const rdpTask=context.rdp.dispose().catch(()=>{});cleanupTasks.add(rdpTask);void rdpTask.finally(()=>cleanupTasks.delete(rdpTask))
+ context.apiClient.dispose()
+ context.toolbox.dispose()
+ context.dataSources.disconnect()
  context.serial.closeAll()
  context.finderDrag?.dispose()
  files.cancelAll();sessions.closeAll();releaseAccountOperations(sessionIds);sessionIds.clear()
@@ -1157,6 +1175,33 @@ app.whenReady().then(async () => {
     })
   }
   const snippetStore=(event:Electron.IpcMainInvokeEvent)=>{check(event);if(quitCleanupStarted)throw new Error('应用正在退出，暂不能操作命令片段');return snippets}
+  guardedHandle('api:variables',event=>check(event).apiClient.variables.list())
+  guardedHandle('api:update-variables',(event,origin,values)=>check(event).apiClient.variables.update(origin,values))
+  guardedHandle('api:list',event=>check(event).apiClient.library.list())
+  guardedHandle('api:change',(event,change)=>check(event).apiClient.library.change(change))
+  guardedHandle('api:grpc-methods',(event,request)=>check(event).apiClient.grpcMethods(request))
+  guardedHandle('api:send',(event,request)=>check(event).apiClient.send(request))
+  guardedHandle('api:cancel',event=>check(event).apiClient.cancel())
+  guardedHandle('tools:probe',(event,kind,fields)=>check(event).toolbox.probe(kind,fields))
+  guardedHandle('tools:cancel',event=>check(event).toolbox.cancel())
+  guardedHandle('tools:connect',(event,address)=>check(event).toolbox.connect(address))
+  guardedHandle('tools:send',(event,text)=>check(event).toolbox.send(text))
+  guardedHandle('tools:disconnect',event=>check(event).toolbox.disconnect())
+  guardedHandle('sources:list',event=>check(event).dataSources.profiles.list())
+  guardedHandle('sources:save',(event,input)=>{
+    const profile=check(event).dataSources.profiles.save(input)
+    for(const context of contexts.values())context.dataSources.disconnect(profile.id)
+    return profile
+  })
+  guardedHandle('sources:remove',(event,id,revision)=>{
+    check(event).dataSources.profiles.remove(id,revision)
+    for(const context of contexts.values())context.dataSources.disconnect(id)
+  })
+  guardedHandle('sources:test',(event,input)=>check(event).dataSources.test(input))
+  guardedHandle('sources:connect',(event,id,revision)=>check(event).dataSources.connect(id,revision))
+  guardedHandle('sources:catalog',(event,id,search,cursor)=>check(event).dataSources.catalog(id,search,cursor))
+  guardedHandle('sources:browse',(event,id,request)=>check(event).dataSources.browse(id,request))
+  guardedHandle('sources:disconnect',event=>check(event).dataSources.disconnect())
   guardedHandle('snippets:list',event=>snippetStore(event).list())
   guardedHandle('snippets:save',(event,value:unknown)=>snippetStore(event).save(value))
   guardedHandle('snippets:remove',(event,id:unknown,updatedAt?:number)=>snippetStore(event).remove(id,updatedAt))

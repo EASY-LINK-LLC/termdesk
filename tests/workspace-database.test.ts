@@ -1,3 +1,5 @@
+import { ApiVariables, apiVariablesDocument } from '../src/main/apiVariables'
+import { SourceProfiles } from '../src/main/dataSources/profiles'
 import { afterEach,beforeEach,describe,expect,it,vi } from 'vitest'
 import { mkdtempSync,readFileSync,truncateSync,rmSync,writeFileSync,mkdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -41,6 +43,52 @@ function workspace(directory=dir){
 beforeEach(()=>{dir=mkdtempSync(join(tmpdir(),'td-db-test-'));native=new TestNative(nativeFile)})
 afterEach(()=>rmSync(dir,{force:true,recursive:true}))
 describe('SQLCipher portable workspace',()=>{
+ it('keeps API variables encrypted across locks and excludes them from exported backups',async()=>{
+  const db=workspace().db
+  await db.initialize();await db.setup(pass,5)
+  const variables=new ApiVariables(db)
+  variables.update('https://example.test',[{key:'token',value:'local-only-test-value'}])
+  expect(readFileSync(db.file).includes('local-only-test-value')).toBe(false)
+  db.lock()
+  expect(()=>variables.list()).toThrow()
+  await db.unlock(pass)
+  const file=join(dir,'api-backup.db')
+  await db.exportFile(file)
+  expect(variables.list()).toHaveLength(1)
+  const target=workspace(join(dir,'second')).db
+  await target.initialize()
+  const backup=target.inspectBackup(file)
+  expect(backup.documents[apiVariablesDocument]).toBeUndefined()
+  await target.importBackup(backup,pass)
+  expect(new ApiVariables(target).list()).toEqual([])
+  await target.importBackup(target.inspectBackup(db.file),pass)
+  expect(new ApiVariables(target).list()).toEqual([])
+ })
+ it('protects database profiles across lock, password rotation and repeated backup merge',async()=>{
+  const source=workspace().db
+  await source.initialize();await source.setup(pass,5)
+  const profiles=new SourceProfiles(source)
+  const saved=profiles.save({engine:'mysql',host:'db.example.test',port:3306,user:'demo',database:'shop',tls:true,name:'shop',password:'fixture-only-secret'})
+  expect(saved).not.toHaveProperty('password')
+  expect(readFileSync(source.file).includes('fixture-only-secret')).toBe(false)
+  expect(()=>profiles.resolve({...saved,host:'other.example.test'})).toThrow('重新输入密码')
+  source.lock()
+  expect(()=>profiles.list()).toThrow()
+  await source.unlock(pass)
+  await source.changePassword(pass,next)
+  const target=workspace(join(dir,'second')).db
+  await target.initialize();await target.setup(pass,5)
+  const backup=target.inspectBackup(source.file)
+  await target.importBackup(backup,next)
+  const restored=new SourceProfiles(target)
+  expect(restored.get(saved.id,saved.revision).password).toBe('fixture-only-secret')
+  const edited=restored.save({...saved,name:'renamed'})
+  await target.importBackup(backup,next)
+  expect(restored.list()).toEqual([edited])
+  expect(()=>restored.remove(saved.id,saved.revision)).toThrow()
+  restored.remove(edited.id,edited.revision)
+  expect(restored.list()).toEqual([])
+ })
  it('rejects stale saves after another desktop replaces the same workspace',async()=>{
   const a=workspace().db,b=workspace().db
   await a.initialize();await a.setup(pass,5)

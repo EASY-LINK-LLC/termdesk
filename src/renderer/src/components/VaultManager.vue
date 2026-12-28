@@ -434,7 +434,7 @@ onMounted(()=>{document.addEventListener('keydown',shortcut);void refresh()})
 .keychain-page.secondary-page{display:flex;flex-direction:column;min-height:0;min-width:0;padding:0;overflow:hidden}
 .keychain-page{container:keychain / inline-size}
 .keychain-group-menu.button{display:none}
-.keychain-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:14px 22px;border-bottom:1px solid var(--border);background:var(--surface);flex-shrink:0}
+.keychain-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:14px 22px;border-bottom:1px solid var(--border);flex-shrink:0}
 .keychain-create,.keychain-tools{display:flex;align-items:center;gap:8px;min-width:0}.keychain-create{flex-wrap:wrap;column-gap:20px}.keychain-action-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.keychain-tools{margin-left:auto}
 .keychain-action-group>.button{height:34px;min-height:34px;padding:0 12px;font-size:12px;white-space:nowrap}.keychain-action-group>.button>svg{width:16px;height:16px}
 .keychain-tools>.button,.keychain-views>.button{height:32px;width:32px;min-height:32px;padding:0}.keychain-tools svg{width:16px;height:16px}

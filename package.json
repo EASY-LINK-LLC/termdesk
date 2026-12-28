@@ -1,7 +1,7 @@
 {
   "name": "termdesk",
   "productName": "TermDesk",
-  "version": "0.2.23",
+  "version": "0.2.24",
   "private": true,
   "description": "Local-first SSH desktop workspace",
   "author": "Work",
@@ -34,29 +34,50 @@
     "rdp:prototype:build": "node prototypes/rdp/run.mjs --build-only"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "^2.17.0",
+    "@grpc/grpc-js": "^1.14.7",
     "@serialport/bindings-cpp": "^13.0.1",
     "@serialport/stream": "^13.0.0",
-    "ssh2": "1.17.0"
+    "ioredis": "^5.11.1",
+    "mysql2": "^3.27.0",
+    "pg": "^8.23.1",
+    "pg-cursor": "^2.22.1",
+    "protobufjs": "^7.6.6",
+    "ssh2": "1.17.0",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@lucide/vue": "^1.31.0",
     "@types/guacamole-common-js": "1.5.5",
+    "@types/markdown-it": "^14.2.0",
     "@types/node": "^24.3.0",
+    "@types/pg": "^8.23.1",
+    "@types/pg-cursor": "^2.7.2",
     "@types/ssh2": "^1.15.6",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-vue": "^6.0.8",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
     "@xterm/xterm": "^6.0.0",
+    "cron-parser": "^5.12.1",
+    "diff": "^8.0.4",
     "electron": "43.8.10",
     "electron-builder": "26.15.3",
     "electron-vite": "^5.0.0",
+    "entities": "^7.0.1",
     "guacamole-common-js": "1.6.0",
+    "jsqr": "^1.4.0",
+    "markdown-it": "^14.4.1",
+    "mime": "^4.1.2",
+    "prettier": "^3.10.3",
     "reka-ui": "^2.6.0",
+    "sql-formatter": "^15.10.1",
     "typescript": "5.9.2",
     "uqr": "^0.1.2",
     "vite": "^7.3.6",
     "vitest": "^4.1.10",
     "vue": "^3.5.41",
-    "vue-tsc": "^3.3.9"
+    "vue-tsc": "^3.3.9",
+    "xml-formatter": "^3.8.1"
   }
 }

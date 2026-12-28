@@ -7,7 +7,7 @@ import {signTeam,withTeamSignature} from '../src/main/team/signer'
 
 const fixture=vi.hoisted(()=>({
   approve:false,preview:'',closed:false,stop:()=>{},reply:()=>{},kill:vi.fn(),sent:vi.fn(),
-  requestPin:false,enterPin:false,prompt:'',unplug:()=>{},purpose:'grant.issue',blocked:'',instance:'',policy:'',
+  requestPin:false,enterPin:false,prompt:'',unplug:()=>{},purpose:'access.approve',blocked:'',instance:'',policy:'',
   keepOriginal:false,action:'',digest:''
 }))
 vi.mock('electron',()=>({
@@ -71,14 +71,14 @@ const begin=(signal:AbortSignal,role='system')=>signTeam({} as BrowserWindow,{..
 beforeEach(()=>{
   fixture.closed=false;fixture.approve=false;fixture.preview=''
   fixture.requestPin=fixture.enterPin=false;fixture.prompt=''
-  fixture.purpose='grant.issue'
+  fixture.purpose='access.approve'
   fixture.blocked=''
   fixture.instance=fixture.policy=''
   fixture.keepOriginal=false
   fixture.action=fixture.digest=''
   fixture.sent.mockClear();fixture.kill.mockClear()
 })
-it.each(['member.create','member.disable','member.remove','member.role','member.require-piv','organization.create'])('rejects retired signing purpose %s',async purpose=>{
+it.each(['grant.issue','safety.recover','signer.recover','member.create','member.disable','member.remove','member.role','member.require-piv','organization.create'])('rejects retired signing purpose %s',async purpose=>{
   fixture.purpose=purpose
   await expect(begin(new AbortController().signal)).rejects.toThrow(/不支持/)
   expect(fixture.preview).toBe('')
@@ -200,31 +200,15 @@ it.each(['digest','action','ineligible'])('refuses an inconsistent or ineligible
   expect(fixture.sent).not.toHaveBeenCalled()
   expect(finish).not.toHaveBeenCalled()
 })
-it('restricts offline and signed-in flows to their own purposes',async()=>{
-  await expect(signTeam({} as BrowserWindow,undefined,'','e30=',new AbortController().signal,{flow:'emergency'})).rejects.toThrow(/用途/)
-  fixture.purpose='safety.recover'
-  await expect(begin(new AbortController().signal)).rejects.toThrow(/用途/)
-  fixture.purpose='signer.recover'
-  await expect(begin(new AbortController().signal)).rejects.toThrow(/用途/)
-  fixture.purpose='host.recover'
-  await expect(begin(new AbortController().signal)).rejects.toThrow(/用途/)
-  await expect(signTeam({} as BrowserWindow,undefined,'','e30=',new AbortController().signal,{flow:'emergency'})).rejects.toThrow(/用途/)
+it('rejects signing without an authenticated identity',async()=>{
+  await expect(signTeam({} as BrowserWindow,undefined,'','e30=',new AbortController().signal)).rejects.toThrow(/签署权限/)
   expect(fixture.preview).toBe('')
   expect(fixture.sent).not.toHaveBeenCalled()
 })
-it.each(['true','false',''])('distinguishes inspection under a safety block from normal recovery (%s)',async blocked=>{
+it.each(['true','false',''])('rejects retired host recovery regardless of safety block (%s)',async blocked=>{
   fixture.purpose='host.recover'
   fixture.blocked=blocked
-  const pending=signTeam({} as BrowserWindow,undefined,'','e30=',new AbortController().signal,
-    {flow:'host',actor:'reviewer',instance:'f'.repeat(32)})
-  if(!blocked){
-    await expect(pending).rejects.toThrow(/熔断状态/)
-    expect(fixture.preview).toBe('')
-  }else{
-    await vi.waitFor(()=>expect(fixture.preview).toContain(blocked==='true'?'熔断期间核实处置 · 保持阻断':'解除故障主机隔离'))
-    if(blocked==='true')expect(fixture.preview).not.toContain('解除故障主机隔离')
-    fixture.stop()
-    await expect(pending).rejects.toThrow(/取消/)
-  }
+  await expect(begin(new AbortController().signal)).rejects.toThrow(/不支持的签署用途/)
+  expect(fixture.preview).toBe('')
   expect(fixture.sent).not.toHaveBeenCalled()
 })

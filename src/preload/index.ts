@@ -5,6 +5,47 @@ import type { SshEvent } from '../shared/ssh'
 import type { RdpListing } from '../shared/rdp'
 let fileListSequence=0
 const api: DesktopApi = {
+  toolbox: {
+    probe:(kind,fields)=>ipcRenderer.invoke('tools:probe',kind,fields),
+    cancel:()=>ipcRenderer.invoke('tools:cancel'),
+    connect:address=>ipcRenderer.invoke('tools:connect',address),
+    send:text=>ipcRenderer.invoke('tools:send',text),
+    disconnect:()=>ipcRenderer.invoke('tools:disconnect'),
+    onSocket:callback=>{
+      const listener=(_event:Electron.IpcRendererEvent,update:import('../shared/toolbox').SocketUpdate)=>callback(update)
+      ipcRenderer.on('tools:socket',listener)
+      return ()=>ipcRenderer.off('tools:socket',listener)
+    }
+  },
+  apiClient: {
+    grpcMethods:request=>ipcRenderer.invoke('api:grpc-methods',request),
+    onGrpcMessage:callback=>{
+      const listener=(_event:Electron.IpcRendererEvent,message:string)=>callback(message)
+      ipcRenderer.on('api:grpc-message',listener)
+      return ()=>ipcRenderer.off('api:grpc-message',listener)
+    },
+    variables:()=>ipcRenderer.invoke('api:variables'),
+    updateVariables:(origin,values)=>ipcRenderer.invoke('api:update-variables',origin,values),
+    list:()=>ipcRenderer.invoke('api:list'),
+    change:change=>ipcRenderer.invoke('api:change',change),
+    send:request=>ipcRenderer.invoke('api:send',request),
+    cancel:()=>ipcRenderer.invoke('api:cancel')
+  },
+  dataSources: {
+    list:()=>ipcRenderer.invoke('sources:list'),
+    save:input=>ipcRenderer.invoke('sources:save',input),
+    remove:(id,revision)=>ipcRenderer.invoke('sources:remove',id,revision),
+    test:input=>ipcRenderer.invoke('sources:test',input),
+    connect:(id,revision)=>ipcRenderer.invoke('sources:connect',id,revision),
+    catalog:(id,search,cursor)=>ipcRenderer.invoke('sources:catalog',id,search,cursor),
+    browse:(id,request)=>ipcRenderer.invoke('sources:browse',id,request),
+    disconnect:()=>ipcRenderer.invoke('sources:disconnect'),
+    onClose:callback=>{
+      const listener=(_event:Electron.IpcRendererEvent,id:string)=>callback(id)
+      ipcRenderer.on('sources:closed',listener)
+      return ()=>ipcRenderer.removeListener('sources:closed',listener)
+    }
+  },
   team:{
     profiles:()=>ipcRenderer.invoke('team:profiles'),
     renameProfile:(id,note)=>ipcRenderer.invoke('team:renameProfile',id,note),

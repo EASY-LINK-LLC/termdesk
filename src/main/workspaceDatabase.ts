@@ -1,4 +1,7 @@
 import { mergeBackupDocument, MergeKeys } from './mergeBackup'
+import { apiVariablesDocument, readVariables } from './apiVariables'
+import { apiDocument, readApiLibrary } from './apiLibrary'
+import { readSources, sourcesDocument } from './dataSources/profiles'
 import { teamDocument, readTeamProfiles } from './team/profiles'
 import { vmrackDocument, readVmrackRecord } from './vmrack'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -14,7 +17,7 @@ import { fidoDocument, parseFidoCredentials } from './fidoCredentials'
 
 import { rdpKeysDocument, parseRdpKeyProfiles } from '../shared/rdpKeys'
 
-const files=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json', fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument, teamDocument] as const
+const files=['workspace-v1.json','credentials-v1.json','snippets-v1.json','known-hosts-v1.json','known-rdp-certificates-v1.json','host-systems-v1.json', fidoDocument, rootPasswordDocument, vmrackDocument, rdpKeysDocument, teamDocument, sourcesDocument, apiDocument, apiVariablesDocument] as const
 export type FileName=typeof files[number]
 type PasswordAuth={mode:'password';salt:string;key:Sealed}
 type HardwareAuth={mode:'yubikey';keys:Pair;key:string;names?:Sealed;primaryVacant?:true}
@@ -68,6 +71,9 @@ function checkContent(name:FileName,text:string){
  if(Buffer.byteLength(text)>16_000_000)throw new Error('工作区记录超过容量限制')
  if(name==='credentials-v1.json'||name==='snippets-v1.json')validateLegacy(text,name)
  else if(name===rdpKeysDocument)parseRdpKeyProfiles(text)
+ else if(name===apiVariablesDocument)readVariables(text)
+ else if(name===apiDocument)readApiLibrary(text)
+ else if(name===sourcesDocument)readSources(text)
  else if(name===teamDocument)readTeamProfiles(text)
  else if(name===vmrackDocument)readVmrackRecord(text)
  else if(name===rootPasswordDocument)parseRootPasswords(text)
@@ -451,7 +457,11 @@ export class WorkspaceDatabase implements DocumentStore {
   this.assertUnlocked()
   const snapshot=this.snapshot!
   verifyIntegrity(snapshot,this.dataKey!)
-  this.native.write(destination,JSON.stringify(snapshot),true)
+  // Session variables stay local even when the saved request templates are exported.
+  const backup={...snapshot,documents:{...snapshot.documents}}
+  delete backup.documents[apiVariablesDocument]
+  backup.mac=sign(backup,this.dataKey!).toString('base64')
+  this.native.write(destination,JSON.stringify(backup),true)
  })}
  importBackup(s:Snapshot,value:string){
   if(this.importing)throw new Error('正在导入数据库')

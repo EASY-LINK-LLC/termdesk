@@ -28,7 +28,8 @@ import {refreshSnippets} from './snippets'
 import TeamWorkspace from './components/TeamWorkspace.vue'
 import type { TeamTerminalTab } from './teamView'
 import { Database, PanelLeftClose, PanelLeftOpen, Send, UsersRound, Wrench } from '@lucide/vue'
-import LibraryPreview from './components/LibraryPreview.vue'
+import DatabaseManager from './components/DatabaseManager.vue'
+import ApiManager from './components/ApiManager.vue'
 import ToolsPreview from './components/ToolsPreview.vue'
 import VmrackServers from './components/VmrackServers.vue'
 import {platformHost,indexPlatformHosts,type VmrackServer} from '../../shared/vmrack'
@@ -654,7 +655,10 @@ async function importPlatformServers(servers:VmrackServer[],target:string,protoc
  return added
 }
 function selectGroup(value: string) {
-  if (value && branches.value.has(value)) expandedGroups.value.add(value)
+  if (value && branches.value.has(value)) {
+    toggleGroup(value)
+    if (group.value === value) return
+  }
   group.value = value
   selected.value = ''
   navigate('hosts')
@@ -1022,6 +1026,12 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
       <KeepAlive v-if="!securityState.locked">
         <VmrackServers v-if="!active && page==='vmrack'" :hosts="workspace.hosts" :groups="hostGroupOptions" :commit="importPlatformServers" :readonly="loadFailed"/>
       </KeepAlive>
+      <KeepAlive v-if="!securityState.locked">
+        <DatabaseManager v-if="!active && page==='database'"/>
+      </KeepAlive>
+      <KeepAlive v-if="!securityState.locked" :key="securityState.lockEpoch">
+        <ApiManager v-if="!active && page==='api'"/>
+      </KeepAlive>
       <template v-if="!active && page === 'hosts'">
         <div class="library-controls">
           <HostSearchConnect ref="hostSearch" v-model="query" :can-connect="Boolean(query.trim())" @connect="connectSearch"/>
@@ -1046,12 +1056,16 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
                 :class="{'group-child':row.parent,'group-dragging':draggedGroup===row.id}" :data-drop="groupDrop?.target===row.id ? groupDrop.placement : undefined"
                 @dragover="overGroup($event,row.id)" @dragleave="leaveGroup($event,row.id)" @drop="dropGroup($event,row.id)"
                 :style="{'--group-indent':(row.lineage.length-1)*12+'px'}">
-                <button v-if="branches.has(row.id)" class="group-fold" :aria-label="(expandedGroups.has(row.id)?'收起':'展开')+row.path" :aria-expanded="expandedGroups.has(row.id)" @click="toggleGroup(row.id)"><ChevronRight :class="{expanded:expandedGroups.has(row.id)}"/></button>
                 <DropdownMenu context appearance="hosts"
                   :items="[{id:'child',label:'新建子分组',icon:Plus,disabled:loadFailed || row.lineage.length >= MAX_GROUP_DEPTH,reason:'分组最多支持五级'}, {id:'rename',label:'编辑分组',icon:Pencil,disabled:loadFailed}, {id:'remove',label:'删除分组',icon:Trash2,danger:true,separatorBefore:true,disabled:loadFailed}]"
                   @select="groupMenuAction(row,$event)" @close-auto-focus="event => { if (groupDialog || removingGroup) event.preventDefault() }">
                   <button class="group-select" :draggable="canDragGroup" @dragstart="startGroupDrag($event,row.id)" @dragend="resetGroupDrag"
-                    :class="{ selected: group === row.id }" :aria-current="group === row.id ? 'true' : undefined" :title="row.path" aria-haspopup="menu" aria-keyshortcuts="Shift+F10" @click="selectGroup(row.id)"><Folder/><span class="group-text">{{ row.name }}</span><span class="count">{{ groupCounts.get(row.id) || 0 }}</span></button>
+                    :class="{ selected: group === row.id }" :aria-current="group === row.id ? 'true' : undefined"
+                    :aria-expanded="branches.has(row.id) ? expandedGroups.has(row.id) : undefined"
+                    :title="row.path" aria-haspopup="menu" aria-keyshortcuts="Shift+F10" @click="selectGroup(row.id)">
+                    <Folder/><span class="group-text">{{ row.name }}</span><span class="count">{{ groupCounts.get(row.id) || 0 }}</span>
+                    <ChevronRight v-if="branches.has(row.id)" class="group-chevron" aria-hidden="true"/>
+                  </button>
                 </DropdownMenu>
               </div>
             </nav>
@@ -1065,7 +1079,7 @@ function closeTab(id: string) { stopSplitResize();for(const side of filePaneIds)
       </KeepAlive>
 
       <ToolsPreview v-else-if="!active && !securityState.locked && page==='tools'"/>
-      <LibraryPreview v-else-if="!active && !securityState.locked && (page==='database' || page==='api')" :key="page" :page="page"/>
+
       <section v-else-if="!active && page==='settings'" class="secondary-page settings-page"><h1>设置</h1><SecuritySettings/><AppearanceSettings/><div class="setting-card"><div><h2>关于 TermDesk</h2><p>{{ appVersion }} · SSH、SFTP、RDP、串口与加密凭据库。</p></div><Terminal /></div></section>
       <FileManager ref="fileManagerView" @prepare-plugin="prepareWindowsPlugin" v-show="!active && page==='sftp'" :active="!securityState.locked&&!active&&page==='sftp'" :sessions="fileSessions" :hosts="fileHosts" :rdp-panes="paneRdp" :groups="rows" :connecting="sftpConnecting" @connection-target="setSftpConnectionTarget" @release-session="releaseFileSession" @select-session="selectSftpSession" @local="selectSftpLocal" @close-target="clearSftpTarget" @connect-host="connectSftpHost"/>
     </main>
